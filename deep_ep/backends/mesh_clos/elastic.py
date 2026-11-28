@@ -44,6 +44,14 @@ _PERSISTENT = (
 )
 
 
+def _require_low_latency_dispatch_impl():
+    """Validate the selected LL implementation before notify and output allocation."""
+    implementation = os.environ.get("DEEPEP_LL_DISPATCH_IMPL", "default")
+    if implementation not in ("default", "ubx"):
+        raise ValueError("DEEPEP_LL_DISPATCH_IMPL must be default or ubx")
+    return implementation
+
+
 def _collective_check(runtime, error, signature, operation, phase=0):
     """Validate locally, or exchange fixed-size preflight records in debug mode."""
     if not runtime.debug_collectives or runtime.group is None:
@@ -465,6 +473,7 @@ class ElasticBuffer:
     def _dispatch_low_latency(
         self, x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
     ):
+        dispatch_implementation = _require_low_latency_dispatch_impl()
         import torch
         from ...utils.event import EventHandle, EventOverlap
 
@@ -547,6 +556,8 @@ class ElasticBuffer:
                         None,
                         is_low_latency=True,
                     )
+                    result.dispatch_implementation = dispatch_implementation
+                    result.dispatch_only = dispatch_implementation == "ubx"
                     result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
                     result.relay_read_index = tensors["relay_read_index"]
@@ -1057,6 +1068,8 @@ class ElasticBuffer:
         Both return (output, None, event) and keep the handle reusable. No
         backend fallback is performed by combine.
         """
+        if getattr(handle, "dispatch_only", False):
+            raise NotImplementedError("UBX Dispatch handles do not support Combine")
         require_native("ElasticBuffer.combine")
         import torch
         from ...utils.event import EventHandle, EventOverlap

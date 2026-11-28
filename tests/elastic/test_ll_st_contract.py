@@ -451,7 +451,7 @@ def _profiler_csv(path, rows):
 
 
 def test_profiler_admits_both_aot_and_jit_dispatch_names(tmp_path):
-    for name in ("dispatch_server_dedup_kernel", "dispatch_jit"):
+    for name in ("dispatch_server_dedup_kernel", "dispatch_jit", "dispatch_ubx_jit"):
         rows = []
         for index in range(100):
             rows.append(f"clock_wait_table,1,{index * 200}")

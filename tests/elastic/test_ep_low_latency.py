@@ -298,7 +298,7 @@ def make_parser():
 DISPATCH_LOGICAL_NAME = "dispatch_server_dedup_kernel"
 # AOT and JIT expose different task names for the same logical Dispatch. Both
 # are admitted here, once, so the ordinary and graph extraction paths agree.
-DISPATCH_PROFILER_ENTRIES = ("dispatch_server_dedup_kernel", "dispatch_jit")
+DISPATCH_PROFILER_ENTRIES = ("dispatch_server_dedup_kernel", "dispatch_jit", "dispatch_ubx_jit")
 WAIT_PROFILER_ENTRY = "clock_wait_table"
 PROFILER_LOGICAL_NAMES = {name: DISPATCH_LOGICAL_NAME for name in DISPATCH_PROFILER_ENTRIES}
 
@@ -1458,7 +1458,7 @@ def replay_with_profile(graph, stream, directory, iterations, operation):
 def graph_replay_perf(root, iterations, operation):
     """Extract Dispatch durations and prove the wait -> Dispatch order.
 
-    Both AOT and JIT task names map to the same logical Dispatch, so the same
+    AOT and both JIT task names map to the same logical Dispatch, so the same
     extraction works for either build; nothing outside the two admitted names
     is merged into the samples.
     """
