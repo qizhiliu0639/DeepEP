@@ -11,7 +11,7 @@ struct WorkspaceLayout {
     uint64_t controlBase, routeBase, routeLandingBase, relayBase, recvBase, planningBase, requiredBytes;
     uint64_t routeStride, remoteTokenStride, localTokenStride, capacityRows;
     uint32_t maxBatchSize, ep;
-    constexpr explicit WorkspaceLayout(const Shape& s)
+    DEEPEP_UBX_CONSTEXPR explicit WorkspaceLayout(const Shape& s)
         : controlBase(2ULL * 1024 * 1024), routeBase(controlBase + 64U * 512U + 32U * 512U + 64U * 32U),
           routeLandingBase(routeBase + uint64_t(s.ep) * ((uint64_t(s.maxBatchSize) * s.topK * 4 + 32 + 479) / 480 * 512)),
           relayBase(routeLandingBase + 4U * ((uint64_t(s.maxBatchSize) * s.topK * 4 + 32 + 479) / 480 * 512)),
@@ -26,24 +26,24 @@ struct WorkspaceLayout {
           maxBatchSize(s.maxBatchSize), ep(s.ep) {}
     // Control records are bank-relative and single-writer owned. Acks must
     // remain banked: a fast next round must not erase an earlier completion.
-    constexpr uint64_t EpochOffset(uint32_t core = 0) const { return controlBase + uint64_t(core) * 512U; }
-    constexpr uint64_t ConsumedOffset(uint32_t consumer) const {
+    DEEPEP_UBX_CONSTEXPR uint64_t EpochOffset(uint32_t core = 0) const { return controlBase + uint64_t(core) * 512U; }
+    DEEPEP_UBX_CONSTEXPR uint64_t ConsumedOffset(uint32_t consumer) const {
         return controlBase + 64U * 512U + uint64_t(consumer) * 512U;
     }
-    constexpr uint64_t CoreDoneOffset(uint32_t core) const {
+    DEEPEP_UBX_CONSTEXPR uint64_t CoreDoneOffset(uint32_t core) const {
         return controlBase + 64U * 512U + 32U * 512U + uint64_t(core) * 32U;
     }
-    constexpr uint64_t RouteOffset(uint32_t source) const {
+    DEEPEP_UBX_CONSTEXPR uint64_t RouteOffset(uint32_t source) const {
         return routeBase + uint64_t(source) * routeStride;
     }
-    constexpr uint64_t RouteDataOffset(uint32_t source) const { return RouteOffset(source) + 32U; }
-    constexpr uint64_t RouteLandingOffset(uint32_t sourceSlot) const {
+    DEEPEP_UBX_CONSTEXPR uint64_t RouteDataOffset(uint32_t source) const { return RouteOffset(source) + 32U; }
+    DEEPEP_UBX_CONSTEXPR uint64_t RouteLandingOffset(uint32_t sourceSlot) const {
         return routeLandingBase + uint64_t(sourceSlot) * routeStride;
     }
-    constexpr uint64_t RelayOffset(uint32_t sourceRank, uint32_t token) const {
+    DEEPEP_UBX_CONSTEXPR uint64_t RelayOffset(uint32_t sourceRank, uint32_t token) const {
         return relayBase + (uint64_t((sourceRank % 16U) / 8U) * maxBatchSize + token) * remoteTokenStride;
     }
-    constexpr uint64_t RecvOffset(uint32_t localExpert, uint32_t sourceRank, uint32_t token) const {
+    DEEPEP_UBX_CONSTEXPR uint64_t RecvOffset(uint32_t localExpert, uint32_t sourceRank, uint32_t token) const {
         return recvBase + ((uint64_t(localExpert) * ep + sourceRank) * maxBatchSize + token) * localTokenStride;
     }
 };

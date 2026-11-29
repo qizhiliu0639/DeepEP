@@ -13,8 +13,8 @@ namespace deep_ep::ubx {
 // Epoch zero denotes initialized memory. Caller starts at one and rebuilds the
 // Session before uint32 wrap; it must not publish epoch zero as a valid round.
 struct BankEpoch {
-    static constexpr uint32_t Bank(uint32_t epoch) { return (epoch - 1U) & 1U; }
-    static constexpr uint32_t Previous(uint32_t epoch) { return epoch > 2U ? epoch - 2U : 0U; }
+    static constexpr DEEPEP_UBX_SYNC_INLINE uint32_t Bank(uint32_t epoch) { return (epoch - 1U) & 1U; }
+    static constexpr DEEPEP_UBX_SYNC_INLINE uint32_t Previous(uint32_t epoch) { return epoch > 2U ? epoch - 2U : 0U; }
 
     // Called by each sender for its owned peers before writing their bank.
     // ReadConsumed(peer) reads this rank's local consumer-owned ack slot.

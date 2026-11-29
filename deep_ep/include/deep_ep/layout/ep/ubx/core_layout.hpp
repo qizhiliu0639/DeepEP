@@ -7,7 +7,7 @@ namespace deep_ep::ubx {
 struct CoreLayout {
     uint64_t remoteBegin, localBegin, relayBegin, recvBegin, end;
     uint64_t relayWorkers, recvWorkers;
-    constexpr explicit CoreLayout(const UBXDispatchConfig& c)
+    DEEPEP_UBX_CONSTEXPR explicit CoreLayout(const UBXDispatchConfig& c)
         : remoteBegin(0), localBegin(c.remoteSendCores),
           relayBegin(localBegin + c.localSendCores), recvBegin(relayBegin + c.relayCores),
           end(recvBegin + c.recvCores),

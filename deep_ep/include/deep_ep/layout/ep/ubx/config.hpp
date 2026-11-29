@@ -9,6 +9,12 @@
 #include <string>
 #endif
 
+#if defined(__CCE_AICORE__) || defined(__CCE__) || defined(__NPU_ARCH__)
+#define DEEPEP_UBX_CONSTEXPR constexpr __aicore__
+#else
+#define DEEPEP_UBX_CONSTEXPR constexpr
+#endif
+
 namespace deep_ep::ubx {
 struct Shape {
     uint32_t ep = 32;
@@ -35,7 +41,7 @@ struct UBXDispatchConfig {
     uint32_t payloadGroupSize = 8;
     uint32_t routeGroupSize = 4;
 
-    constexpr uint64_t TotalCores() const {
+    DEEPEP_UBX_CONSTEXPR uint64_t TotalCores() const {
         return uint64_t(remoteSendCores) + localSendCores + relayCores + recvCores;
     }
 #if !defined(__CCE_AICORE__) && !defined(__CCE__) && !defined(__NPU_ARCH__)

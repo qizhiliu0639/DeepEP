@@ -7,14 +7,14 @@
 #include <deep_ep/layout/ep/ubx/config.hpp>
 
 namespace deep_ep::ubx {
-constexpr uint64_t Align(uint64_t value, uint64_t alignment) {
+DEEPEP_UBX_CONSTEXPR uint64_t Align(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 struct TokenLayout {
     uint64_t hiddenBytes, scaleBytes, scalePaddingBytes, weightBytes;
     uint64_t scaleOffset, weightOffset, payloadBytes;
     uint64_t remoteFlagOffset, remoteTokenStride, localTokenStride;
-    constexpr explicit TokenLayout(const Shape& s)
+    DEEPEP_UBX_CONSTEXPR explicit TokenLayout(const Shape& s)
         : hiddenBytes(uint64_t(s.hiddenSize) * (s.prequantized ? 1 : 2)),
           scaleBytes(s.prequantized ? ((uint64_t(s.hiddenSize) + 127) / 128) * 4 : 0),
           scalePaddingBytes(Align(scaleBytes,32)-scaleBytes),
