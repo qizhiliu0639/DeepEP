@@ -70,6 +70,7 @@ static void __instantiate_kernel() {{
     (void)ptr;
 }}
 )", shape, call_args);
+    source = std::string("#define DEEPEP_UBX_STAGE_PROFILE ") + (profile_out ? "1\n" : "0\n") + source;
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
     const auto kernel = jit->compile("dispatch_ubx", source, options);

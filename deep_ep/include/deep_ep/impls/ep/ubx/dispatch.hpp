@@ -12,8 +12,10 @@
 #include <deep_ep/impls/ep/ubx/planning/vector_plan.hpp>
 #include <deep_ep/impls/ep/ubx/planning/packet_shape.hpp>
 
+#include <deep_ep/impls/ep/ubx/stage_profile.hpp>
 namespace deep_ep::ubx {
 template<class T> struct DeviceDispatch {
+    StageProfile timing;
     comm::TransportView view;
     UBXTransportAdapter transport;
     __ubuf__ uint8_t *routes, *work, *slots, *sdk;
@@ -71,6 +73,7 @@ template<class T> struct DeviceDispatch {
         return reinterpret_cast<__ubuf__ uint32_t*>(routes)[0];
     }
     __aicore__ inline void PrepareOwnRoute() {
+        StageProfile::Scope timed(timing,1);
         auto raw=routes;
         ClearPacket(raw,T::RouteRawStride);
         ReadBytes(raw+32,ids,bs*T::TopK*4);ReadFence();
@@ -165,6 +168,7 @@ template<class T> struct DeviceDispatch {
         return planning::BuildPacketShapes<T::MaxTokens>(Pending(),batch,ShapeFirst(),ShapeLength(),ShapeTail());
     }
     __aicore__ inline void RemoteSend() {
+        StageProfile::Scope timed(timing,5);
         const uint32_t group=core/T::RemoteSendCoresPerGroup;
         auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
         const uint32_t first=((1-rank/T::RanksPerServer)*T::RanksPerServer+group*T::PayloadGroupSize)*T::ExpertsPerRank;
@@ -259,6 +263,7 @@ template<class T> struct DeviceDispatch {
     // Each source has one receiver owner, independent of physical core count.
     // Publish counts and retained routes before any worker waits for Prefix.
     __aicore__ inline void PublishSourceCounts(uint32_t worker) {
+        StageProfile::Scope timed(timing,2);
         const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
         for(uint32_t source=owned.first;source<owned.first+owned.count;++source) {
             AcquireSource(source);
@@ -272,6 +277,7 @@ template<class T> struct DeviceDispatch {
         }
     }
     __aicore__ inline void BuildPrefix() {
+        StageProfile::Scope timed(timing,3);
         // Only the small EP x ExpertsPerRank count table is serialized here.
         for(uint32_t source=0;source<T::EP;++source) {
             while(ReadWord(bank+layout.CountReadyOffset(source))!=epoch) Progress();
@@ -357,9 +363,10 @@ template<class T> struct DeviceDispatch {
         WriteBytes(relayIndex+t.outputRow*T::TopK*8,aux+zeroOffset,T::TopK*8);
     }
     __aicore__ inline void Receive(uint32_t worker) {
+        StageProfile::Scope timed(timing,8);
         PublishSourceCounts(worker);
         if(worker==0) BuildPrefix();
-        while(ReadWord(bank+layout.EpochOffset(0)+32)!=epoch) Progress();
+        { StageProfile::Scope timed(timing,4); while(ReadWord(bank+layout.EpochOffset(0)+32)!=epoch) Progress(); }
         ReadBytes(reinterpret_cast<__ubuf__ uint8_t*>(Prefix()),view.local_ptr()+bank+layout.planningBase,T::NumExperts*4);ReadFence();
         const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
         for(uint32_t source=owned.first;source<owned.first+owned.count;++source) {
@@ -382,7 +389,7 @@ template<class T> struct DeviceDispatch {
         bank=uint64_t(BankEpoch::Bank(epoch))*kEpServerDedupWindowBytes;
         // Every role waits for all consumers before touching the bank; no role
         // can race a previous remote writer while resetting its core controls.
-        BankEpoch::WaitReusable<T::EP>(*this,epoch,0,1);
+        { StageProfile::Scope timed(timing,0); BankEpoch::WaitReusable<T::EP>(*this,epoch,0,1); }
         WriteWord(layout.EpochOffset(core),epoch);
         transport.Init(view,T::MaxPacketBytes,sdk);
         if(core<T::RemoteSendCores) {
@@ -398,7 +405,7 @@ template<class T> struct DeviceDispatch {
             PrepareOwnRoute();
             const uint32_t worker=core-T::RemoteSendCores;
             const auto owned=planning::OwnedTasks(bs,worker,T::LocalSendCores);
-            LocalIO io{*this,owned.first,owned.count};RunLocalSender<8>(io,owned.count*T::TopK);
+            LocalIO io{*this,owned.first,owned.count};{ StageProfile::Scope timed(timing,6); RunLocalSender<8>(io,owned.count*T::TopK); }
             if constexpr(T::LocalSendReuseRelay) {
                 RunRelayWorker(T::RelayCores+worker);
             }
@@ -409,10 +416,17 @@ template<class T> struct DeviceDispatch {
             const uint32_t worker=core-T::RemoteSendCores-T::LocalSendCores-T::RelayCores;
             Receive(worker);
         }
-        BankEpoch::CoreDone(*this,core,epoch);
-        if(core==0) BankEpoch::FinishRank<T::EP>(*this,rank,T::TotalCores,epoch);
+        { StageProfile::Scope timed(timing,9); BankEpoch::CoreDone(*this,core,epoch); }
+        if(core==0) {
+            { StageProfile::Scope timed(timing,10);
+              for(uint32_t c=0;c<T::TotalCores;++c) while(ReadCoreDone(c)!=epoch) Progress(); }
+            { StageProfile::Scope timed(timing,11);
+              for(uint32_t source=0;source<T::EP;++source) PublishConsumed(source,rank,epoch);
+              Drain(); }
+        }
     }
     __aicore__ inline void RunRelayWorker(uint32_t worker) {
+        StageProfile::Scope timed(timing,7);
         for(uint32_t group=0;group<T::NumPayloadGroups;++group) {
             const uint32_t source=(1-rank/T::RanksPerServer)*T::RanksPerServer+
                 group*T::PayloadGroupSize+rank%T::PayloadGroupSize;
@@ -452,6 +466,6 @@ __aicore__ inline void dispatch_body(
     d.output=output;d.outputScales=outputScales;d.expertCounts=expertCounts;d.sendCounts=sendCounts;
     d.types=types;d.identity=identity;d.relayIndex=relayIndex;d.sourceMask=sourceMask;d.sourceWeights=sourceWeights;
     d.dispatchRoutes=dispatchRoutes;d.rowWeights=rowWeights;d.rowExperts=rowExperts;
-    d.rank=rank;d.bs=bs;d.core=asc_get_block_idx();d.Run();
+    d.rank=rank;d.bs=bs;d.core=asc_get_block_idx();d.Run();d.timing.Save(profile,d.core);
 }
 } // namespace deep_ep::ubx

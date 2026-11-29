@@ -431,6 +431,14 @@ void bind_low_latency(py::module_& module)
         void* profile_out = reference_profile(tensors, cores);
         if (use_ubx && profile_out)
             throw std::invalid_argument("UBX per-role reference tracing is not implemented; use kernel event timing");
+        if (use_ubx && tensors.contains("ubx_stage_profile")) {
+            auto stage = py::reinterpret_borrow<py::object>(tensors["ubx_stage_profile"]);
+            if (!stage.attr("device").attr("__eq__")(tensors["input"].attr("device")).cast<bool>())
+                throw std::invalid_argument("UBX stage profile must be on input device");
+            profile_out = tensor(stage, {cores, 12, 4}, "int64");
+            if (reinterpret_cast<uintptr_t>(profile_out) % 64U)
+                throw std::invalid_argument("UBX stage profile requires 64-byte alignment");
+        }
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.

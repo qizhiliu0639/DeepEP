@@ -535,6 +535,11 @@ class ElasticBuffer:
                         )
                         tensors["row_weights"] = torch.empty((c, k), dtype=torch.float32, device=hidden.device)
                         tensors["row_experts"] = torch.empty((c,), dtype=torch.int32, device=hidden.device)
+                    if dispatch_implementation == "ubx" and os.environ.get("DEEPEP_UBX_STAGE_PROFILE", "0") == "1":
+                        stage_cores = sum(int(os.environ.get("DEEPEP_UBX_" + key + "_CORES", default))
+                                          for key, default in (("REMOTE_SEND", "16"), ("LOCAL_SEND", "8"),
+                                                               ("RELAY", "16"), ("RECV", "16")))
+                        tensors["ubx_stage_profile"] = torch.empty((stage_cores, 12, 4), dtype=torch.int64, device=hidden.device)
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -569,6 +574,7 @@ class ElasticBuffer:
                         result.row_weights = tensors["row_weights"]
                         result.row_experts = tensors["row_experts"]
                         result.ubx_expert_recv_counts = tensors["expert_recv_counts"]
+                        result.ubx_stage_profile = tensors.get("ubx_stage_profile")
                     result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
                     result.relay_read_index = tensors["relay_read_index"]
