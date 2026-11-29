@@ -8,10 +8,10 @@
 namespace deep_ep::ubx::planning::register_scan {
 constexpr uint16_t kLanes=64;
 template<uint16_t Step, bool Sum=false> struct Scan {
-    __simd_callee__ inline static void Run(AscendC::MicroAPI::RegTensor<uint32_t>& prefix,
-        AscendC::MicroAPI::RegTensor<uint32_t>& lane, AscendC::MicroAPI::RegTensor<uint32_t>& wrap,
-        AscendC::MicroAPI::RegTensor<uint32_t>& zero, AscendC::MicroAPI::MaskReg& all) {
-        namespace R=AscendC::MicroAPI;
+    __simd_callee__ inline static void Run(AscendC::Reg::RegTensor<uint32_t>& prefix,
+        AscendC::Reg::RegTensor<uint32_t>& lane, AscendC::Reg::RegTensor<uint32_t>& wrap,
+        AscendC::Reg::RegTensor<uint32_t>& zero, AscendC::Reg::MaskReg& all) {
+        namespace R=AscendC::Reg;
         R::RegTensor<uint32_t> index,shifted;
         R::MaskReg hasPrevious;
         R::Adds(index,lane,uint32_t(kLanes-Step),all);R::And(index,index,wrap,all);
@@ -28,9 +28,9 @@ template<uint16_t Step, bool Sum=false> struct Scan {
     }
 };
 template<bool Sum> struct Scan<64,Sum> {
-    __simd_callee__ inline static void Run(AscendC::MicroAPI::RegTensor<uint32_t>&,
-        AscendC::MicroAPI::RegTensor<uint32_t>&,AscendC::MicroAPI::RegTensor<uint32_t>&,
-        AscendC::MicroAPI::RegTensor<uint32_t>&,AscendC::MicroAPI::MaskReg&) {}
+    __simd_callee__ inline static void Run(AscendC::Reg::RegTensor<uint32_t>&,
+        AscendC::Reg::RegTensor<uint32_t>&,AscendC::Reg::RegTensor<uint32_t>&,
+        AscendC::Reg::RegTensor<uint32_t>&,AscendC::Reg::MaskReg&) {}
 };
 }
 #endif

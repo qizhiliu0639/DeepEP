@@ -14,7 +14,7 @@ namespace deep_ep::ubx::planning {
 template<uint32_t MaxTokens>
 __simd_vf__ inline void PacketShapeVector(__ubuf__ uint32_t* hits,uint32_t bs,
     __ubuf__ uint32_t* first,__ubuf__ uint32_t* lengths,__ubuf__ uint32_t* tails) {
-    namespace R=AscendC::MicroAPI;
+    namespace R=AscendC::Reg;
     R::RegTensor<uint32_t> lane,wrap,zero,one,carry;
     R::RegTensor<int32_t> signedLane;
     R::Arange(signedLane,0);
