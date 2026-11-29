@@ -42,8 +42,9 @@ public:
         if(batchRemaining_ || !count || count>RemoteBatchCapacity() || peer>=32U ||
            !comm::RemoteWrite(view_,peer)) {trap();return;}
         FlushRemote();
-        batchState_ = comm::PutBatchState{};
-        batchPeer_=peer;batchRemaining_=count;aggregatePending_=true;
+        // Diagnostic control: retain packet planning and chunk boundaries, but
+        // submit each complete packet through ordinary Put with separate scratch.
+        // Token aggregation and delayed Quiet remain unchanged.
     }
 
     // One call posts exactly one WR. Planning must merge consecutive token

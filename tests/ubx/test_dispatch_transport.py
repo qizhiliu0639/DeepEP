@@ -101,9 +101,9 @@ int main() {
     a.BeginRemoteBatch(16,3);
     a.SendRemoteAsync(16,0,packet,4096);
     a.SendRemoteAsync(16,4096,packet,8192);
-    assert(comm::doorbells==oldBells && comm::defers==2);
+    assert(comm::doorbells==oldBells+2 && comm::defers==0);
     a.SendRemoteAsync(16,12288,packet,4096);
-    assert(comm::puts==oldPuts+3 && comm::doorbells==oldBells+1 && comm::submits==1);
+    assert(comm::puts==oldPuts+3 && comm::doorbells==oldBells+3 && comm::submits==0);
     assert(comm::quiets==oldQuiet); // CQ retirement intentionally delayed.
     a.FlushRemote(); assert(comm::pending.empty() && comm::quiets==oldQuiet+1);
     // A normal route Put retires before the next batch borrows its workspace.
@@ -111,11 +111,11 @@ int main() {
     a.BeginRemoteBatch(16,1);
     assert(comm::pending.empty() && comm::quiets==oldQuiet+2);
     a.SendRemoteAsync(16,0,packet,4096);
-    assert(comm::submits==2);
-    // Starting another batch retires the previous aggregate workspace.
+    assert(comm::submits==0);
+    // Starting another chunk retires the previous ordinary Put workspace.
     a.BeginRemoteBatch(16,16);
     for(unsigned i=0;i<16;++i)a.SendRemoteAsync(16,0,packet,8192);
-    assert(comm::pending.empty() && comm::submits==3);
+    assert(comm::pending.empty() && comm::submits==0);
     packet[0]=42; a.SendLocal(1,0,packet,512); assert(remote[0]==42);
 }
 ''')
