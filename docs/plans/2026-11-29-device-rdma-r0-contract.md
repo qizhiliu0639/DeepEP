@@ -15,7 +15,7 @@ Sources: product P2 f9771b49b594058dc7bc813cfba16405629f1ac8; Choasp eec8f3339a8
 | Queue accounting | QueueState separates SQ blocks, WRs and CQ entries; Pending stores batch end boundaries | No SDK quiet after new sends, even after queue drain |
 | SGID | Choasp takes explicit gid_index; SQ context has no corresponding field | Verify selected local GID and actual product Doorbell before launch |
 | Doorbell mode | imported build uses HNS_1825 PI_ON_CHIP=1 | Must match installed working SDK; not assumed from the gitlink |
-| Max SGE | API supports up to 16; binder parameter does not query QP capability | R1 executes one SGE; R2 requires actual QP capability evidence |
+| Max SGE | API supports up to 16; binder parameter does not query QP capability | R1 executes one SGE; R0 must record actual QP creation request/returned max_send_sge (or SDK equivalent) on both hosts; R2 tests 4/8 only when supported |
 | Consumer completion | Quiet retires NIC requests, not remote readers | Probe Host barrier protects source reuse; product Bank protocol retained for R3 |
 
 Imported code is isolated in new unused communication headers and tests/ubx/device_rdma. Product Dispatch remains on existing Put/Quiet. CPU test omits only native Host-view normalization, since that runtime is outside scope. Hardware probe runs only the first single-SGE case (32 writes, four launches); R1 wrap/stress acceptance remains outstanding after this initial case.
