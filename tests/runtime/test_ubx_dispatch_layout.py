@@ -45,6 +45,10 @@ int main() {
     static_assert(w.RelayOffset(0,0)==w.RelayOffset(16,0));
     static_assert(w.RelayOffset(0,0)!=w.RelayOffset(8,0));
     static_assert(w.RecvOffset(11,31,127)+token.localTokenStride==w.planningBase);
+    static_assert(w.countBase >= w.planningBase + s.numExperts*4);
+    static_assert(w.CountOffset(31)+w.countStride==w.countReadyBase);
+    static_assert(w.CountReadyOffset(31)+32<=w.requiredBytes);
+    static_assert(w.countStride==64);
     Validate({}, s, 32, 56, Default::UbBytes, 4ULL*1024*1024*1024, 128*1024);
     try { Validate({},s,32,56,Default::UbBytes-1,4ULL*1024*1024*1024,128*1024); assert(false); }
     catch(const std::invalid_argument&) {}

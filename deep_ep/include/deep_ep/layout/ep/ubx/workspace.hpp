@@ -8,9 +8,9 @@
 
 namespace deep_ep::ubx {
 struct WorkspaceLayout {
-    uint64_t controlBase, routeBase, routeLandingBase, relayBase, recvBase, planningBase, requiredBytes;
+    uint64_t controlBase, routeBase, routeLandingBase, relayBase, recvBase, planningBase, countBase, countReadyBase, requiredBytes;
     uint64_t routeStride, remoteTokenStride, localTokenStride, capacityRows;
-    uint32_t maxBatchSize, ep;
+    uint32_t maxBatchSize, ep, countStride;
     DEEPEP_UBX_CONSTEXPR explicit WorkspaceLayout(const Shape& s)
         : controlBase(2ULL * 1024 * 1024), routeBase(controlBase + 64U * 512U + 32U * 512U + 64U * 32U),
           routeLandingBase(routeBase + uint64_t(s.ep) * ((uint64_t(s.maxBatchSize) * s.topK * 4 + 32 + 479) / 480 * 512)),
@@ -19,11 +19,15 @@ struct WorkspaceLayout {
           // group. On that rank, s/8 selects one of two independent slots.
           recvBase(relayBase + 2U * s.maxBatchSize * TokenLayout(s).remoteTokenStride),
           planningBase(recvBase + uint64_t(s.numExperts) * s.maxBatchSize * TokenLayout(s).localTokenStride),
-          requiredBytes(Align(planningBase + Align(uint64_t(s.numExperts) * 4, 512), 512)),
+          countBase(planningBase + Align(uint64_t(s.numExperts) * 4, 512)),
+          countReadyBase(countBase + s.ep * Align(uint64_t(s.numExperts / s.ep) * 4, 32)),
+          requiredBytes(Align(countReadyBase + s.ep * 32U, 512)),
           routeStride(((uint64_t(s.maxBatchSize) * s.topK * 4 + 32 + 479) / 480 * 512)),
           remoteTokenStride(TokenLayout(s).remoteTokenStride), localTokenStride(TokenLayout(s).localTokenStride),
           capacityRows(uint64_t(s.ep) * s.maxBatchSize * (s.topK < s.numExperts / s.ep ? s.topK : s.numExperts / s.ep)),
-          maxBatchSize(s.maxBatchSize), ep(s.ep) {}
+          maxBatchSize(s.maxBatchSize), ep(s.ep), countStride(Align(uint64_t(s.numExperts / s.ep) * 4, 32)) {}
+    DEEPEP_UBX_CONSTEXPR uint64_t CountOffset(uint32_t source) const { return countBase + uint64_t(source) * countStride; }
+    DEEPEP_UBX_CONSTEXPR uint64_t CountReadyOffset(uint32_t source) const { return countReadyBase + uint64_t(source) * 32U; }
     // Control records are bank-relative and single-writer owned. Acks must
     // remain banked: a fast next round must not erase an earlier completion.
     DEEPEP_UBX_CONSTEXPR uint64_t EpochOffset(uint32_t core = 0) const { return controlBase + uint64_t(core) * 512U; }

@@ -255,27 +255,34 @@ template<class T> struct DeviceDispatch {
         __aicore__ inline void Record(uint32_t s) {d.RecordSlot(s);}
         __aicore__ inline void Finish() {d.FinishSlots();}
     };
-    __aicore__ inline void BuildPrefix() {
-        for(uint32_t source=0;source<T::EP;++source) {
+    // Each source has one receiver owner, independent of physical core count.
+    // Publish counts and retained routes before any worker waits for Prefix.
+    __aicore__ inline void PublishSourceCounts(uint32_t worker) {
+        const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
+        for(uint32_t source=owned.first;source<owned.first+owned.count;++source) {
             AcquireSource(source);
             ScalarPublish();WriteBytes(dispatchRoutes+uint64_t(source)*T::MaxBS*T::TopK*4,
                 routes+32,T::MaxBS*T::TopK*4);WriteFence();
-            for(uint32_t expert=0;expert<T::ExpertsPerRank;++expert) {
-                auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
-                const uint32_t id=rank*T::ExpertsPerRank+expert;
-                planning::RouteHits(flags,Route(source),SourceBS(source)*T::TopK,id,id+1);
-                uint32_t count=0;
-                for(uint32_t i=0;i<SourceBS(source)*T::TopK;++i)count+=flags[i];
-                Prefix()[expert*T::EP+source]=count;
-            }
+            ClearPacket(Raw(),layout.countStride);
+            planning::SourceCounts(reinterpret_cast<__ubuf__ uint32_t*>(Raw()),Route(source),
+                SourceBS(source)*T::TopK,rank*T::ExpertsPerRank,T::ExpertsPerRank);
+            ScalarPublish();WriteBytes(view.local_ptr()+bank+layout.CountOffset(source),Raw(),layout.countStride);
+            WriteFence();WriteWord(bank+layout.CountReadyOffset(source),epoch);
         }
+    }
+    __aicore__ inline void BuildPrefix() {
+        // Only the small EP x ExpertsPerRank count table is serialized here.
+        for(uint32_t source=0;source<T::EP;++source) {
+            while(ReadWord(bank+layout.CountReadyOffset(source))!=epoch) Progress();
+            ReadBytes(Raw(),view.local_ptr()+bank+layout.CountOffset(source),layout.countStride);ReadFence();
+            for(uint32_t expert=0;expert<T::ExpertsPerRank;++expert)
+                Prefix()[expert*T::EP+source]=reinterpret_cast<__ubuf__ uint32_t*>(Raw())[expert];
+        }
+        planning::InclusivePrefix32(Prefix(),T::ExpertsPerRank);
         uint32_t row=0;
         for(uint32_t expert=0;expert<T::ExpertsPerRank;++expert) {
             const uint32_t start=row;
-            for(uint32_t source=0;source<T::EP;++source) {
-                const uint32_t index=expert*T::EP+source;
-                row+=Prefix()[index];Prefix()[index]=row;
-            }
+            row=Prefix()[(expert+1)*T::EP-1];
             ClearPacket(Raw(),32);reinterpret_cast<__ubuf__ uint64_t*>(Raw())[0]=row-start;
             ScalarPublish();WriteBytes(expertCounts+expert*8,Raw(),8);WriteFence();
         }
@@ -335,6 +342,8 @@ template<class T> struct DeviceDispatch {
         WriteBytes(relayIndex+t.outputRow*T::TopK*8,aux+zeroOffset,T::TopK*8);
     }
     __aicore__ inline void Receive(uint32_t worker) {
+        PublishSourceCounts(worker);
+        if(worker==0) BuildPrefix();
         while(ReadWord(bank+layout.EpochOffset(0)+32)!=epoch) Progress();
         ReadBytes(reinterpret_cast<__ubuf__ uint8_t*>(Prefix()),view.local_ptr()+bank+layout.planningBase,T::NumExperts*4);ReadFence();
         const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
@@ -366,7 +375,6 @@ template<class T> struct DeviceDispatch {
             PublishLocalRoutes();
             RemoteSend();
             if constexpr(!T::RemoteSendReuseRecv) transport.FlushRemote();
-            if(core==0) BuildPrefix();
             if constexpr(T::RemoteSendReuseRecv) {
                 Receive(T::RecvCores+core);
             }

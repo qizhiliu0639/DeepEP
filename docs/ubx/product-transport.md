@@ -56,10 +56,9 @@ clock/performance path for the eventual same-method performance comparison;
 correctness acceptance does not require clock calibration. CPU transport
 models validate routing, bytes, prefixes and staging lifetime, but do not prove
 NPU synchronization or RDMA visibility. Device compilation and EP32 execution
-must be reported separately. Previous ReceiverReady failures remain unresolved
-until the new candidate passes hardware checks.
+must be reported separately. Hardware evidence below is tied to exact candidate revisions.
 
-## Current evidence
+## Initial integration evidence
 
 The unchanged 433ecd2 EP32 BS32/M128 FP8 Sync0 Dispatch-only baseline passed on
 both servers (exit 0, no clock/performance run). This establishes a working
@@ -73,3 +72,36 @@ existing low-latency test contract suites passed 56 tests. The actual UBX body
 was exercised by CPU transport doubles across four rounds, changed routes,
 1/2-token packets, reuse variants, payload sizes and capacity 256. These are
 CPU-model results, not device correctness or performance measurements.
+
+## P1: distributed Count and Prefix
+
+The fa10cd2 Python / 09d9943a native candidate subsequently passed the complete
+EP32 output oracle, including every Prefix value, row identity, expert count,
+Hidden and Scale. Its measured BS32 Kernel duration was 1419.54 us mean and
+1428.58 us P95, versus 39.80 / 51.43 us for product 433ecd2. These are the
+pre-P1 comparison values, not results for the changes below.
+
+P1 moves source counting from SEND core 0 to the receiver worker that owns each
+source. It adapts Choasp CountSource's register histogram to runtime route
+lengths and accumulates each block into 32-bit counts. A receiver coordinator
+reads the small source count records and computes the product's inclusive
+expert/source Prefix with a register scan. Route retention is distributed to
+the same owners. Source ownership continues to follow the configured receiver
+worker count, including SEND-to-RECV reuse.
+
+Count records have separate, banked ready epochs. Each owner completes its
+count write before publishing readiness, and every worker publishes all its
+counts before waiting for Prefix. Payload SEND and Relay do not wait for
+Prefix; receiver payload loading and Copyout still do. Receiver prefetch and
+Copyout pipeline changes belong to the next stage.
+
+The extra count records change the workspace layout. Start a fresh Session and
+use a fresh JIT cache for this candidate. The communication protocol, SHMEM
+runtime, staging and product transport calls are unchanged.
+
+Local P1 validation: 72 focused layout, actual-body CPU transport model,
+planning, pipeline, transport and Python contract tests passed. CPU doubles
+execute scalar histogram/scan references; they cannot validate CANN register
+instructions. Device compilation and EP32 BS32 full-oracle/performance checks
+are pending. A non-64-multiple route count must also exercise the histogram
+tail mask on hardware before accepting the stage.
