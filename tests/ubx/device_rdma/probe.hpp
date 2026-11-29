@@ -12,10 +12,11 @@ constexpr uint32_t kRdmaProbeSgeBytes[4] = {32, 64, 32, 128};
 
 struct RdmaProbeArgs {
     uint64_t region, state, pending, result;
-    uint32_t peer, qp_idx, num_sges, first, count, gid_index;
+    uint32_t peer, qp_idx, num_sges, first, count, gid_index, batch_writes;
 };
 struct alignas(64) RdmaProbeResult {
     deep_ep::rdma::QueueState state;
     uint32_t status, qpn, sq_depth, cq_depth;
+    uint32_t cq_snapshot, cq_dw0, cq_dw1, cq_dw7, expected_wr_end, expected_sq_end;
 };
 }  // namespace ubx

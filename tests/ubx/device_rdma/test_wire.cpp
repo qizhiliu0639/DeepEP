@@ -219,6 +219,51 @@ int main()
         }
         assert(quiet(nic.queue, state, nic, 0) == Status::success);
     }
+    {
+        // The P6 minimal packet: two 4-SGE WRs, one Doorbell and only the tail CQE.
+        Nic nic;
+        QueueState state;
+        for (uint32_t batch = 0; batch < 32784; ++batch) {
+            for (uint32_t w = 0; w < 2; ++w) {
+                const uint32_t value = batch * 2 + w;
+                const uint32_t base = w * 1024;
+                for (uint32_t offset : {0U, 256U, 512U, 768U})
+                    std::memcpy(nic.local.data() + base + offset, &value, sizeof(value));
+                const Sge sges[]{{base, 32, 0}, {base + 256, 64, 0},
+                                {base + 512, 32, 0}, {base + 768, 128, 0}};
+                encode_write(nic.queue, nic, w * 128, state.sq_head + w * 2,
+                             state.wr_head + w, w * 256, sges, 4, 256, w == 1);
+            }
+            assert(post_send_batch(nic.queue, state, nic, 0, 2, 4) == Status::success);
+            nic.execute();
+            assert(quiet(nic.queue, state, nic, 10) == Status::success);
+            assert(state.sq_completed == (batch + 1) * 4);
+            assert(state.wr_completed == (batch + 1) * 2 && state.cq_completed == batch + 1);
+            assert(nic.order.back() == 3); // one publish_sq per prepared batch
+            for (uint32_t w = 0; w < 2; ++w) {
+                uint32_t target = w * 256;
+                const uint32_t offsets[]{0, 256, 512, 768}, bytes[]{32, 64, 32, 128};
+                for (uint32_t j = 0; j < 4; ++j) {
+                    assert(!std::memcmp(nic.remote.data() + target, nic.local.data() + w * 1024 + offsets[j], bytes[j]));
+                    target += bytes[j];
+                }
+            }
+            nic.order.clear(); nic.published_addresses.clear();
+        }
+    }
+    {
+        Nic nic;
+        QueueState state;
+        const Sge sges[]{{0, 32, 0}, {256, 64, 0}, {512, 32, 0}, {768, 128, 0}};
+        encode_write(nic.queue, nic, 0, 0, 0, 0, sges, 4, 256, false);
+        encode_write(nic.queue, nic, 128, 2, 1, 256, sges, 4, 256, true);
+        assert(post_send_batch(nic.queue, state, nic, 0, 2, 4) == Status::success);
+        nic.execute();
+        nic.cq[0][1] = 30U << 27;
+        nic.cq[0][7] |= 5U;
+        assert(quiet(nic.queue, state, nic, 10) == Status::completion_error);
+        assert(state.syndrome == 5 && state.sq_completed == 0 && state.wr_completed == 0);
+    }
     for (uint32_t failure = 0; failure < 4; ++failure) {
         Nic nic;
         QueueState state;

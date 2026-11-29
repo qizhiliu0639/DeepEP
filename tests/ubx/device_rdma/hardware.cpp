@@ -78,7 +78,8 @@ struct Kernel {
 };
 
 void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoint, const char* elf,
-         uint32_t total_writes, uint32_t launch_writes, uint32_t qp_count, uint32_t qp_index)
+         uint32_t total_writes, uint32_t launch_writes, uint32_t qp_count, uint32_t qp_index,
+         uint32_t num_sges, uint32_t batch_writes)
 {
     check(aclInit(nullptr), "aclInit");
     check(aclrtSetDevice(device), "aclrtSetDevice");
@@ -113,11 +114,13 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
     Kernel kernel(elf);
     check(aclrtMemset(state, 64, 0, 64), "initialize queue state");
     ubx::RdmaProbeResult observed{};
-    uint32_t launches = 0;
+    uint32_t launches = 0, expected_cq = 0;
+    const uint32_t blocks_per_wr = deep_ep::rdma::wqe_blocks(num_sges);
     auto launch = [&](uint32_t first, uint32_t count, uint32_t expected) {
         ubx::RdmaProbeArgs args{reinterpret_cast<uint64_t>(region), reinterpret_cast<uint64_t>(state),
                                reinterpret_cast<uint64_t>(pending), reinterpret_cast<uint64_t>(result),
-                               1U - rank, qp_index, 1, first, count, gid_index};
+                               1U - rank, qp_index, num_sges, first, count, gid_index, batch_writes};
+        expected_cq += (count + batch_writes - 1) / batch_writes;
         check(aclrtMemcpy(arguments, sizeof(args), &args, sizeof(args), ACL_MEMCPY_HOST_TO_DEVICE), "copy args");
         kernel.launch(arguments, stream);
         ++launches;
@@ -125,12 +128,16 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
               "read probe result");
         if (observed.status) {
             std::cerr << "probe rank=" << rank << " expected=" << expected << " status=" << observed.status
-                      << " syndrome=" << observed.state.syndrome << std::endl;
+                      << " syndrome=" << observed.state.syndrome
+                      << " cq_snapshot=" << observed.cq_snapshot << " dw0=" << observed.cq_dw0
+                      << " dw1=" << observed.cq_dw1 << " dw7=" << observed.cq_dw7
+                      << " expected_wr_end=" << observed.expected_wr_end
+                      << " expected_sq_end=" << observed.expected_sq_end << std::endl;
             throw std::runtime_error("Device RDMA API failed");
         }
         const auto& s = observed.state;
-        if (s.sq_head != expected || s.sq_completed != expected || s.wr_head != expected ||
-            s.wr_completed != expected || s.cq_head != expected || s.cq_completed != expected)
+        if (s.sq_head != expected * blocks_per_wr || s.sq_completed != expected * blocks_per_wr || s.wr_head != expected ||
+            s.wr_completed != expected || s.cq_head != expected_cq || s.cq_completed != expected_cq)
             throw std::runtime_error("SQ/WR/CQ counters differ");
     };
     barrier();
@@ -138,7 +145,8 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
     std::cerr << "queue rank=" << rank << " qpn=" << observed.qpn << " qp_index=" << qp_index
               << " sq_depth=" << observed.sq_depth << " cq_depth=" << observed.cq_depth << std::endl;
     // Keep each launch below the actual SQ/CQ and Pending capacities.
-    if (launch_writes >= observed.sq_depth || launch_writes > observed.cq_depth)
+    if (launch_writes * blocks_per_wr >= observed.sq_depth ||
+        (launch_writes + batch_writes - 1) / batch_writes > observed.cq_depth)
         throw std::runtime_error("Launch size exceeds actual queue capacity");
     uint32_t verified = 0, round = 0;
     while (verified < total_writes) {
@@ -159,10 +167,15 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
         for (uint32_t packet = 0; packet < packets; ++packet) {
             const uint32_t source = packet * ubx::kRdmaProbeSourceStride;
             const uint32_t target = ubx::kRdmaProbeTargetOffset + packet * ubx::kRdmaProbeTransferBytes;
-            for (uint32_t i = 0; i < ubx::kRdmaProbeTransferBytes; ++i)
-                if (data[target + i] != pattern(1U - rank, round, source + i))
-                    throw std::runtime_error("Received payload differs at round " + std::to_string(round) +
-                                             " packet " + std::to_string(packet) + " byte " + std::to_string(i));
+            uint32_t output = target;
+            for (uint32_t j = 0; j < num_sges; ++j) {
+                const uint32_t offset = source + (num_sges == 1 ? 0 : ubx::kRdmaProbeSgeOffsets[j]);
+                const uint32_t bytes = num_sges == 1 ? ubx::kRdmaProbeTransferBytes : ubx::kRdmaProbeSgeBytes[j];
+                for (uint32_t i = 0; i < bytes; ++i)
+                    if (data[output++] != pattern(1U - rank, round, offset + i))
+                        throw std::runtime_error("Received payload differs at round " + std::to_string(round) +
+                            " packet " + std::to_string(packet) + " SGE " + std::to_string(j) + " byte " + std::to_string(i));
+            }
         }
         verified += packets;
         ++round;
@@ -171,13 +184,15 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
         if (round % 256 == 0) std::cerr << "progress rank=" << rank << " verified_writes=" << verified << std::endl;
     }
     launch(0, 0, verified); // Empty Quiet after completed traffic, no state reset.
-    std::cout << "{\"rank\":" << rank << ",\"sges\":1,\"writes\":" << verified
+    std::cout << "{\"rank\":" << rank << ",\"sges\":" << num_sges << ",\"writes\":" << verified
+              << ",\"batch_writes\":" << batch_writes << ",\"cqes\":" << expected_cq
+              << ",\"doorbell_posts\":" << expected_cq << ",\"sq_blocks\":" << verified * blocks_per_wr
               << ",\"verified_rounds\":" << round << ",\"launches\":" << launches
               << ",\"qp_count\":" << qp_count << ",\"qp_index\":" << qp_index
               << ",\"qpn\":" << observed.qpn << ",\"sq_depth\":" << observed.sq_depth
               << ",\"cq_depth\":" << observed.cq_depth
-              << ",\"sq_wrap_covered\":" << (verified > observed.sq_depth ? "true" : "false")
-              << ",\"cq_wrap_covered\":" << (verified > observed.cq_depth ? "true" : "false")
+              << ",\"sq_wrap_covered\":" << (verified * blocks_per_wr > observed.sq_depth ? "true" : "false")
+              << ",\"cq_wrap_covered\":" << (expected_cq > observed.cq_depth ? "true" : "false")
               << ",\"wr16_wrap_covered\":" << (verified > 65536 ? "true" : "false")
               << ",\"empty_quiet_checks\":2,\"passed\":true}" << std::endl;
     barrier();
@@ -196,16 +211,18 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
 int main(int argc, char** argv)
 {
     try {
-        if (argc < 6 || argc > 10)
-            throw std::runtime_error("Usage: deepep_rdma_hardware RANK DEVICE GID_INDEX tcp://IP:PORT PROBE_ELF [TOTAL_WRITES [WRITES_PER_LAUNCH [QP_COUNT [QP_INDEX]]]]");
+        if (argc < 6 || argc > 12)
+            throw std::runtime_error("Usage: deepep_rdma_hardware RANK DEVICE GID_INDEX tcp://IP:PORT PROBE_ELF [TOTAL_WRITES [WRITES_PER_LAUNCH [QP_COUNT [QP_INDEX [SGES [BATCH_WRITES]]]]]]");
         const auto rank = number(argv[1], 1), device = number(argv[2], 15), gid_index = number(argv[3], 127);
         const uint32_t writes = argc > 6 ? number(argv[6], 16777216) : 32;
         const uint32_t per_launch = argc > 7 ? number(argv[7], 32) : 8;
         const uint32_t qps = argc > 8 ? number(argv[8], 56) : 3;
         const uint32_t qp = argc > 9 ? number(argv[9], 55) : 1;
-        if (!writes || !per_launch || !qp || qp >= qps)
+        const uint32_t sges = argc > 10 ? number(argv[10], 4) : 1;
+        const uint32_t batch = argc > 11 ? number(argv[11], 2) : 1;
+        if (!writes || !per_launch || !qp || qp >= qps || (sges != 1 && sges != 4) || !batch)
             throw std::runtime_error("Invalid writes/launch size or QP selection (QP0 is reserved)");
-        run(rank, device, gid_index, argv[4], argv[5], writes, per_launch, qps, qp);
+        run(rank, device, gid_index, argv[4], argv[5], writes, per_launch, qps, qp, sges, batch);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;
