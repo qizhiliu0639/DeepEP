@@ -435,7 +435,7 @@ void bind_low_latency(py::module_& module)
             auto stage = py::reinterpret_borrow<py::object>(tensors["ubx_stage_profile"]);
             if (!stage.attr("device").attr("__eq__")(tensors["input"].attr("device")).cast<bool>())
                 throw std::invalid_argument("UBX stage profile must be on input device");
-            profile_out = tensor(stage, {cores, 12, 4}, "int64");
+            profile_out = tensor(stage, {cores, 16, 4}, "int64");
             if (reinterpret_cast<uintptr_t>(profile_out) % 64U)
                 throw std::invalid_argument("UBX stage profile requires 64-byte alignment");
         }

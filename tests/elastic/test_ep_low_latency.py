@@ -2089,7 +2089,7 @@ def run_case(buffer, args, rank, world, m, mode):
     trace_call(args, "dispatch.batch.synchronize", torch.npu.synchronize)
 
     def check_dispatch_batch():
-        for payload, public_idx, public_weights, result_handle, expected_entries, expected_routes in pending_checks:
+        for check_round, (payload, public_idx, public_weights, result_handle, expected_entries, expected_routes) in enumerate(pending_checks):
             # Never allow --skip-check to hide an HT fallback.
             if not result_handle.is_low_latency or public_idx is not None or public_weights is not None:
                 raise AssertionError("ST did not execute the LL backend or returned unexpected public weights")
@@ -2097,6 +2097,21 @@ def run_case(buffer, args, rank, world, m, mode):
                 raise AssertionError("LL handle lost its native tables/weights")
             if not args.skip_check:
                 verify_dispatch(payload, result_handle, expected_entries, args, world, m, expected_routes)
+                stage = getattr(result_handle, "ubx_stage_profile", None)
+                if stage is not None:
+                    from deep_ep.utils.ubx_stage_profile import decode_stage_profile
+                    records = stage.cpu().tolist()
+                    directory = Path(args.run_directory) / f"case_{args.case_id:05d}" / mode
+                    directory.mkdir(parents=True, exist_ok=True)
+                    destination = directory / f"ubx_stages_rank_{rank:03d}.jsonl"
+                    record = dict(schema="ubx-stage-v1", rank=rank, world_size=world,
+                                  check_round=check_round, run_id=Path(args.run_directory).name,
+                                  case_id=args.case_id, seed=args.seed, config=case_config(args, m),
+                                  route_sha256=hashlib.sha256(json.dumps(expected_routes, separators=(',', ':')).encode()).hexdigest(),
+                                  correctness="passed", units="cycles", records=records,
+                                  stages=decode_stage_profile(records))
+                    with destination.open("a") as output:
+                        output.write(json.dumps(record) + "\n")
 
     agree_check(check_dispatch_batch, args, rank)
     del pending_checks

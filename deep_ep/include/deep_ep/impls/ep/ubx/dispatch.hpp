@@ -43,7 +43,8 @@ template<class T> struct DeviceDispatch {
         ScalarPublish(); WriteBytes(view.local_ptr()+offset,Raw(),32); WriteFence();
     }
     __aicore__ inline void Progress() {}
-    __aicore__ inline void Drain() { WriteFence(); transport.FlushRemote(); }
+    __aicore__ inline void FlushRemote() { StageProfile::Scope timed(timing,14); transport.FlushRemote(); }
+    __aicore__ inline void Drain() { WriteFence(); FlushRemote(); }
     __aicore__ inline uint32_t ReadConsumed(uint32_t peer) { return ReadWord(bank+layout.ConsumedOffset(peer)); }
     __aicore__ inline void PublishCoreDone(uint32_t c,uint32_t e) { WriteWord(bank+layout.CoreDoneOffset(c),e); }
     __aicore__ inline uint32_t ReadCoreDone(uint32_t c) { return ReadWord(bank+layout.CoreDoneOffset(c)); }
@@ -115,10 +116,12 @@ template<class T> struct DeviceDispatch {
     // Four dedicated relay workers exchange one route replica per route group,
     // then forward each landed source within their four-rank local group.
     __aicore__ inline void PublishLocalRoutes() {
+        StageProfile::Scope timed(timing,13);
         for(uint32_t lane=core;lane<T::RanksPerServer;lane+=T::RemoteSendCores)
             PublishRoute(rank/T::RanksPerServer*T::RanksPerServer+lane,rank,bs,epoch);
     }
     __aicore__ inline void ReplicateRoutes(uint32_t worker) {
+        StageProfile::Scope timed(timing,13);
         if(worker>=T::NumRouteGroups)return;
         PrepareOwnRoute();
         Encode(Raw(),routes,T::RouteRawStride,T::RouteWireStride,epoch);
@@ -138,7 +141,7 @@ template<class T> struct DeviceDispatch {
             const uint32_t localPeer=rank/T::RanksPerServer*T::RanksPerServer+localGroup*T::RouteGroupSize+lane;
             Send(localPeer,bank+layout.RouteOffset(source),Raw(),T::RouteWireStride);
         }
-        transport.FlushRemote();
+        FlushRemote();
     }
     __aicore__ inline void PackToken(uint32_t sourceToken,uint32_t slot) {
         ClearPacket(Raw(),token.payloadBytes);
@@ -368,6 +371,7 @@ template<class T> struct DeviceDispatch {
         if(worker==0) BuildPrefix();
         { StageProfile::Scope timed(timing,4); while(ReadWord(bank+layout.EpochOffset(0)+32)!=epoch) Progress(); }
         ReadBytes(reinterpret_cast<__ubuf__ uint8_t*>(Prefix()),view.local_ptr()+bank+layout.planningBase,T::NumExperts*4);ReadFence();
+        StageProfile::Scope payloadTiming(timing,15);
         const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
         for(uint32_t source=owned.first;source<owned.first+owned.count;++source) {
             AcquireSource(source);
@@ -384,6 +388,7 @@ template<class T> struct DeviceDispatch {
         }
     }
     __aicore__ inline void Run() {
+        StageProfile::Scope timed(timing,12);
         epoch=ReadWord(layout.EpochOffset(core))+1;
         if(!epoch) trap();
         bank=uint64_t(BankEpoch::Bank(epoch))*kEpServerDedupWindowBytes;
@@ -396,11 +401,11 @@ template<class T> struct DeviceDispatch {
             PrepareOwnRoute();
             PublishLocalRoutes();
             RemoteSend();
-            if constexpr(!T::RemoteSendReuseRecv) transport.FlushRemote();
+            if constexpr(!T::RemoteSendReuseRecv) FlushRemote();
             if constexpr(T::RemoteSendReuseRecv) {
                 Receive(T::RecvCores+core);
             }
-            transport.FlushRemote();
+            FlushRemote();
         } else if(core<T::RemoteSendCores+T::LocalSendCores) {
             PrepareOwnRoute();
             const uint32_t worker=core-T::RemoteSendCores;

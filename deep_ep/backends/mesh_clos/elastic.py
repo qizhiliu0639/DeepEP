@@ -539,7 +539,7 @@ class ElasticBuffer:
                         stage_cores = sum(int(os.environ.get("DEEPEP_UBX_" + key + "_CORES", default))
                                           for key, default in (("REMOTE_SEND", "16"), ("LOCAL_SEND", "8"),
                                                                ("RELAY", "16"), ("RECV", "16")))
-                        tensors["ubx_stage_profile"] = torch.empty((stage_cores, 12, 4), dtype=torch.int64, device=hidden.device)
+                        tensors["ubx_stage_profile"] = torch.empty((stage_cores, 16, 4), dtype=torch.int64, device=hidden.device)
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:

@@ -2,7 +2,8 @@
 PHASES = (
     "wait_reusable", "prepare_route", "publish_counts", "build_prefix", "wait_prefix",
     "remote_send", "local_send", "relay", "receive_inclusive", "core_done",
-    "finish_join", "finish_ack",
+    "finish_join", "finish_ack", "run_inclusive", "route_publication_inclusive",
+    "rdma_quiet", "receive_payload",
 )
 
 
@@ -17,7 +18,7 @@ def decode_stage_profile(records, *, frequency_hz=None):
     rows = []
     for core, stages in enumerate(records):
         if len(stages) != len(PHASES):
-            raise ValueError("UBX profile requires 12 stages per core")
+            raise ValueError("UBX profile requires 16 stages per core")
         for phase, record in zip(PHASES, stages):
             if len(record) != 4:
                 raise ValueError("UBX profile requires four fields per stage")
