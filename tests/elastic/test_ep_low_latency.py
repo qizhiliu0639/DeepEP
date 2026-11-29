@@ -1032,10 +1032,12 @@ def clock_window(state, args, operation, window, keep_rows=False):
     args._clock_alignment_generation = generation
     operation_id = 1 if operation == "dispatch" else 2
     magic = 0xC10C000000000000 | (int(args.case_id + 1) << 24) | (operation_id << 16) | generation
-    samples = torch.empty(
-        (args.clock_align_samples, 8), dtype=torch.int64, device=f"npu:{runtime.device}"
-    )
     with torch.npu.stream(runtime.stream):
+        # Timeout exits write only the current row. Clear recycled allocations
+        # on this stream so unwritten rows cannot masquerade as a prior window.
+        samples = torch.zeros(
+            (args.clock_align_samples, 8), dtype=torch.int64, device=f"npu:{runtime.device}"
+        )
         state["native"].low_latency_clock_sync(
             runtime.native,
             runtime.low_latency_comm_args,

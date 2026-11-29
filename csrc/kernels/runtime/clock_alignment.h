@@ -51,6 +51,10 @@ struct alignas(32) Protocol {
 };
 static_assert(sizeof(Protocol) == kSlotBytes, "clock protocol must occupy one slot");
 
+// Success rows contain four timestamps and derived values. Timeout rows keep
+// this ABI but contain diagnostic words: [now, observed magic, observed seq,
+// observed state, observed t1, observed t2, (status<<32)|output index,
+// (expected state<<32)|internal sequence]. Raw JSON retains these values.
 struct alignas(32) Sample {
     uint64_t t0 = 0U;
     uint64_t t1 = 0U;
