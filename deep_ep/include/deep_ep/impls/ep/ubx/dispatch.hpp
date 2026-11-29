@@ -301,9 +301,9 @@ template<class T> struct DeviceDispatch {
         WriteFence();WriteWord(bank+layout.EpochOffset(0)+32,epoch);
     }
     struct ReceiveIO {
-        DeviceDispatch& d;uint32_t expert,source,start;
+        DeviceDispatch& d;uint32_t expert,source,start,directoryBegin;
         __aicore__ inline planning::ReceiveTask Task(uint32_t i) {
-            const uint32_t v=d.Indices()[i];
+            const uint32_t v=d.Directory()[directoryBegin+i];
             return {expert,source,v/T::TopK,v%T::TopK,uint64_t(start)+i};
         }
         static constexpr uint32_t FlagBytes=planning::ReceiverSampleTasks*(token.localTokenStride/512U)*32U;
@@ -365,24 +365,46 @@ template<class T> struct DeviceDispatch {
         WriteBytes(types+t.outputRow*4,aux+zeroOffset,4);
         WriteBytes(relayIndex+t.outputRow*T::TopK*8,aux+zeroOffset,T::TopK*8);
     }
+    // Separate from Raw/Prefix/receiver queues: survives Prefix polling and payload DMA.
+    __aicore__ inline __ubuf__ uint32_t* Directory() {
+        return reinterpret_cast<__ubuf__ uint32_t*>(work+T::DirectoryOffset);
+    }
+    __aicore__ inline __ubuf__ uint32_t* DirectoryOffsets() {
+        return reinterpret_cast<__ubuf__ uint32_t*>(work+T::DirectoryOffset+Align(uint64_t(T::MaxBS)*T::TopK*4U,32));
+    }
+    __aicore__ inline void PlanReceiveSource(uint32_t source) {
+        uint32_t end=0;
+        DirectoryOffsets()[0]=0;
+        for(uint32_t expert=0;expert<T::ExpertsPerRank;++expert) {
+            auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
+            const uint32_t id=rank*T::ExpertsPerRank+expert;
+            planning::RouteHits(flags,Route(source),SourceBS(source)*T::TopK,id,id+1);
+            for(uint32_t i=0;i<SourceBS(source)*T::TopK;++i)
+                if(flags[i]) Directory()[end++]=i;
+            DirectoryOffsets()[expert+1]=end;
+        }
+    }
     __aicore__ inline void Receive(uint32_t worker) {
         StageProfile::Scope timed(timing,8);
         PublishSourceCounts(worker);
+        const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
+        if(owned.count) {
+            // Publish every owned Count first: another worker may already wait for it.
+            // A single-source worker retains this route from PublishSourceCounts.
+            if(owned.count>1) AcquireSource(owned.first);
+            PlanReceiveSource(owned.first);
+        }
         if(worker==0) BuildPrefix();
         { StageProfile::Scope timed(timing,4); while(ReadWord(bank+layout.EpochOffset(0)+32)!=epoch) Progress(); }
         ReadBytes(reinterpret_cast<__ubuf__ uint8_t*>(Prefix()),view.local_ptr()+bank+layout.planningBase,T::NumExperts*4);ReadFence();
         StageProfile::Scope payloadTiming(timing,15);
-        const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
         for(uint32_t source=owned.first;source<owned.first+owned.count;++source) {
-            AcquireSource(source);
+            if(source!=owned.first) {AcquireSource(source);PlanReceiveSource(source);}
             for(uint32_t expert=0;expert<T::ExpertsPerRank;++expert) {
-                uint32_t count=0;
-                auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
-                const uint32_t id=rank*T::ExpertsPerRank+expert;
-                planning::RouteHits(flags,Route(source),SourceBS(source)*T::TopK,id,id+1);
-                for(uint32_t i=0;i<SourceBS(source)*T::TopK;++i)if(flags[i])Indices()[count++]=i;
+                const uint32_t begin=DirectoryOffsets()[expert];
+                const uint32_t count=DirectoryOffsets()[expert+1]-begin;
                 const uint32_t record=expert*T::EP+source;
-                ReceiveIO io{*this,expert,source,record?Prefix()[record-1]:0};
+                ReceiveIO io{*this,expert,source,record?Prefix()[record-1]:0,begin};
                 RunReceiver<T::RecvSlots,T::CopyoutBatch>(io,count,epoch,Pending(),Next());
             }
         }

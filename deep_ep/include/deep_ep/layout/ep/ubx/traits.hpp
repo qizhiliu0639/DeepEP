@@ -34,7 +34,9 @@ struct UBXDispatchTraits {
         PacketCapacity=Align(MaxBS,64),
         ReceiverPlanBytes=uint64_t(MaxBS)*32U+uint64_t(NumExperts)*4U,
         PacketPlanBytes=PacketCapacity*16U,
-        PlanBytes=ReceiverPlanBytes>PacketPlanBytes?ReceiverPlanBytes:PacketPlanBytes,
+        DirectoryOffset=Align(ReceiverPlanBytes>PacketPlanBytes?ReceiverPlanBytes:PacketPlanBytes,32),
+        DirectoryBytes=Align(uint64_t(MaxBS)*TopK*4U,32)+Align(uint64_t(ExpertsPerRank+1)*4U,32),
+        PlanBytes=DirectoryOffset+DirectoryBytes,
         WorkBytes=Align(PlanBytes+(RouteWireStride>token.payloadBytes?RouteWireStride:token.payloadBytes)+4096U,32),
         MaxPacketBytes=(uint64_t(MaxTokens)*token.remoteTokenStride>RouteWireStride?
             uint64_t(MaxTokens)*token.remoteTokenStride:RouteWireStride),

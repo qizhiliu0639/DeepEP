@@ -95,7 +95,9 @@ inline void Validate(const UBXDispatchConfig& c, const Shape& s, uint32_t batchS
     if(maxPacketBytes>stageBytes) throw std::invalid_argument("UBX route packet exceeds staging");
     const uint64_t receiverPlanBytes=uint64_t(s.maxBatchSize)*32U+uint64_t(s.numExperts)*4U;
     const uint64_t packetPlanBytes=Align(s.maxBatchSize,64)*16U;
-    const uint64_t planBytes=receiverPlanBytes>packetPlanBytes?receiverPlanBytes:packetPlanBytes;
+    const uint64_t directoryBytes=Align(uint64_t(s.maxBatchSize)*s.topK*4U,32)+
+        Align(uint64_t(s.numExperts/s.ep+1)*4U,32);
+    const uint64_t planBytes=Align(receiverPlanBytes>packetPlanBytes?receiverPlanBytes:packetPlanBytes,32)+directoryBytes;
     const uint64_t workBytes=Align(planBytes+(routeWireStride>t.payloadBytes?routeWireStride:t.payloadBytes)+4096U,32);
     uint64_t slots=c.recvBufferSlots>c.relayBufferSlots?c.recvBufferSlots:c.relayBufferSlots;
     if(slots<c.maxTokens) slots=c.maxTokens;
