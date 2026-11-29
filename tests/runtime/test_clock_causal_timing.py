@@ -141,3 +141,38 @@ def test_clock_window_clears_recycled_samples_on_launch_stream(tmp_path, monkeyp
         anchor = st.clock_window(state, args, "dispatch", 0)
         assert anchor["valid_samples"] == 64
         assert not (tmp_path / "clock_failures").exists()
+
+
+def test_timeout_encoder_preserves_snapshot_and_failing_stage(tmp_path):
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("g++ unavailable")
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = tmp_path / "timeout.cpp"
+    source.write_text(r'''
+#include "csrc/kernels/runtime/clock_timing.hpp"
+#include <cassert>
+int main() {
+    // Exercise the actual device helper for all five expected protocol states.
+    for (uint32_t state=1;state<=5;++state) {
+        uint64_t words[8]{};
+        deepep::clock_alignment::FillTimeoutWords(words,0,999,0xC10C000000000001ULL,
+            3,4,111,0xfffffffffffffff1ULL,state,7);
+        assert(words[0]==999 && words[1]==0xC10C000000000001ULL);
+        assert(words[2]==3 && words[3]==4 && words[4]==111);
+        assert(words[5]==0xfffffffffffffff1ULL); // preserve all bits, no signed conversion
+        assert(words[6]==(uint64_t(2)<<32));
+        assert(words[7]==((uint64_t(state)<<32)|7));
+    }
+    uint64_t words[8]{};
+    deepep::clock_alignment::FillTimeoutWords(words,12,999,0,0,0,0,0,2,16);
+    assert((words[6]&0xffffffffULL)==12 && (words[6]>>32)==2);
+}
+''')
+    binary = tmp_path / "timeout"
+    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(root),
+                    str(source), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+    from deep_ep.utils.ll_clock_model import parse_sample
+    row = [999, 0xC10C000000000001, 3, 4, 111, -15, 2 << 32, (2 << 32) | 7]
+    assert parse_sample(row, 0) is None  # diagnostic values never enter a fit

@@ -8,6 +8,22 @@
 #define DEEPEP_CLOCK_INLINE inline
 #endif
 namespace deepep::clock_alignment {
+// Status=Timeout keeps the eight-word ABI but stores protocol evidence rather
+// than timestamps: now, observed magic/sequence/state/t1/t2, index+status,
+// expected state+internal sequence. Non-success rows never enter clock fits.
+template<class Words>
+DEEPEP_CLOCK_INLINE void FillTimeoutWords(Words words, uint32_t outputIndex, uint64_t now,
+        uint64_t observedMagic, uint64_t observedSequence, uint64_t observedState,
+        uint64_t observedT1, uint64_t observedT2, uint32_t expectedState, uint32_t internalSequence) {
+    words[0]=now;
+    words[1]=observedMagic;
+    words[2]=observedSequence;
+    words[3]=observedState;
+    words[4]=observedT1;
+    words[5]=observedT2;
+    words[6]=(uint64_t(2U)<<32)|outputIndex;
+    words[7]=(uint64_t(expectedState)<<32)|internalSequence;
+}
 DEEPEP_CLOCK_INLINE bool ClockDifference(uint64_t lhs, uint64_t rhs, int64_t* result) {
     constexpr uint64_t max = 0x7fffffffffffffffULL;
     const uint64_t amount = lhs >= rhs ? lhs-rhs : rhs-lhs;

@@ -44,6 +44,11 @@ __aicore__ inline void ResetProtocol(__ubuf__ Protocol* protocol, uint64_t magic
 
 __aicore__ inline void WriteSample(GM_ADDR samples, uint32_t index, __ubuf__ Sample* sample)
 {
+    // Scalar fills both successful samples and timeout evidence. Publish those
+    // UB stores before MTE3 reads them; the completion fence below only protects
+    // subsequent reuse and cannot establish this producer dependency.
+    asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
     asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(samples + uint64_t(index) * sizeof(Sample)), reinterpret_cast<__ubuf__ uint8_t*>(sample), 1U, sizeof(Sample), asc_store_l2_cache_mode::NOTALLOC_CLEAN, sizeof(Sample) + 0U, math::align<uint32_t>(sizeof(Sample), 32U) + 0U);
     asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
@@ -61,10 +66,24 @@ __aicore__ inline void Fail(GM_ADDR samples, uint32_t index, SampleStatus status
     WriteSample(samples, index, sample);
 }
 
+// Poll's last completed GM read is retained verbatim on timeout. The status
+// remains Timeout, so these diagnostic words cannot be admitted as timestamps.
+__aicore__ inline void FailTimeout(GM_ADDR samples, uint32_t outputIndex,
+        uint32_t sequence, ClockState expected, const __ubuf__ Protocol* snapshot) {
+    auto* sample = reinterpret_cast<__ubuf__ uint64_t*>(uint64_t(256U));
+    deepep::clock_alignment::FillTimeoutWords(sample, outputIndex, Clock(), snapshot->magic,
+        snapshot->sequence, snapshot->state, snapshot->t1, snapshot->t2, uint32_t(expected), sequence);
+    WriteSample(samples, outputIndex, reinterpret_cast<__ubuf__ Sample*>(sample));
+}
+
 __aicore__ inline uint64_t Publish(const comm::TransportView& args, uint32_t peer, uint64_t offset,
                                    __ubuf__ Protocol* protocol, __ubuf__ uint8_t* scratch)
 {
     comm::Check(args, peer, offset, sizeof(Protocol));
+    // ResetProtocol and timestamp fields are Scalar UB writes. Both the local
+    // peer copy and RDMA staging copy consume them on MTE3.
+    asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
+    asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
     const uint64_t begin = Clock();
     if (args.remote_write(peer)) {
         // Calibration is isolated from Dispatch. QP0 owns the first 64B of its
@@ -149,8 +168,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void deepep_clock
                 uint64_t t1 = 0U;
                 if (!Poll(view, Slot(deepep::clock_alignment::kRequestBase, peer), magic, sequence,
                           ClockState::Request, timeout_cycles, snapshot, &t1)) {
-                    Fail(samples, sequence < warmup_count ? 0U : sequence - warmup_count,
-                         SampleStatus::Timeout);
+                    FailTimeout(samples, sequence < warmup_count ? 0U : sequence - warmup_count,
+                        sequence, ClockState::Request, snapshot);
                     return;
                 }
                 ResetProtocol(protocol, magic, sequence, ClockState::Response);
@@ -162,8 +181,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void deepep_clock
                 Publish(view, peer, Slot(deepep::clock_alignment::kTimestampBase, peer), protocol, scratch);
                 if (!Poll(view, Slot(deepep::clock_alignment::kRequestBase, peer), magic, sequence,
                           ClockState::Ack, timeout_cycles, snapshot, nullptr)) {
-                    Fail(samples, sequence < warmup_count ? 0U : sequence - warmup_count,
-                         SampleStatus::Timeout);
+                    FailTimeout(samples, sequence < warmup_count ? 0U : sequence - warmup_count,
+                        sequence, ClockState::Ack, snapshot);
                     return;
                 }
             }
@@ -183,7 +202,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void deepep_clock
 
         if (!Poll(view, Slot(deepep::clock_alignment::kResponseBase, rank), magic, sequence,
                   ClockState::Ready, timeout_cycles, snapshot, nullptr)) {
-            Fail(samples, sequence < warmup_count ? 0U : sequence - warmup_count, SampleStatus::Timeout);
+            FailTimeout(samples, sequence < warmup_count ? 0U : sequence - warmup_count,
+                        sequence, ClockState::Ready, snapshot);
             return;
         }
         ResetProtocol(protocol, magic, sequence, ClockState::Request);
@@ -192,13 +212,15 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void deepep_clock
         uint64_t t3 = 0U;
         if (!Poll(view, Slot(deepep::clock_alignment::kResponseBase, rank), magic, sequence,
                   ClockState::Response, timeout_cycles, snapshot, &t3)) {
-            Fail(samples, sequence < warmup_count ? 0U : sequence - warmup_count, SampleStatus::Timeout);
+            FailTimeout(samples, sequence < warmup_count ? 0U : sequence - warmup_count,
+                        sequence, ClockState::Response, snapshot);
             return;
         }
         const uint64_t t1 = snapshot->t1;
         if (!Poll(view, Slot(deepep::clock_alignment::kTimestampBase, rank), magic, sequence,
                   ClockState::Timestamp, timeout_cycles, snapshot, nullptr)) {
-            Fail(samples, sequence < warmup_count ? 0U : sequence - warmup_count, SampleStatus::Timeout);
+            FailTimeout(samples, sequence < warmup_count ? 0U : sequence - warmup_count,
+                        sequence, ClockState::Timestamp, snapshot);
             return;
         }
         const uint64_t t2 = snapshot->t2;
