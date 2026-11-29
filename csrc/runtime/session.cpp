@@ -178,8 +178,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     }
     aclshmemx_init_attr_t attr{};
     aclshmemx_uniqueid_t uid{};
-    attr.my_pe = rank;
-    attr.n_pes = size;
+    attr.my_pe = ubx_tilexr_ ? rank % 16 : rank;
+    attr.n_pes = ubx_tilexr_ ? 16 : size;
     const uint64_t workspace_bytes = bytes + ((bytes == (8ULL << 30)) ? (2ULL << 20) : 0ULL);
     uint64_t staging_bytes = 0;
 #ifdef DEEPEP_LL_RDMA

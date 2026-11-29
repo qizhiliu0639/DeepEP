@@ -12,6 +12,8 @@ Select on all ranks before creating the buffer:
 export DEEPEP_LL_BACKEND=rdma
 export DEEPEP_LL_DISPATCH_IMPL=ubx
 export DEEPEP_UBX_TRANSPORT=tilexr
+# Set DEEPEP_TILEXR_LOCAL_SHMEM_ENDPOINT=tcp://<this-server-IP>:<free-port>.
+# All 16 ranks on one server use the same endpoint; servers use distinct endpoints.
 export TILEXR_RDMA_MODE=aiv
 export TILEXR_RDMA_DMA_MODE=indep_ub
 # Set TILEXR_RDMA_DEVICE per local NPU from the verified NIC mapping.
@@ -22,7 +24,7 @@ Use the existing EP process group or StoreGroup. For initial verification use `t
 
 ## Ownership and mapping
 
-SHMEM initializes only MTE for native Sessions. TileXR registers the local owner workspace (including per-AIV staging), creates independent queues, exchanges metadata through the existing group, and uploads peer-major arrays of 16 device views. Payload worker `core % remoteSendCoresPerGroup` owns its peer QP; the two groups have distinct peers. Route replication uses QP15, one relay owner per destination peer. Core0 sends end-of-round acknowledgements on QP0 only after every role has drained. Changing transport requires a new Session.
+SHMEM initializes only MTE in two independent server-local domains (rank % 16, size 16). The existing global endpoint remains part of framework configuration; the local endpoint above is passed to the SHMEM constructor. Global EP identities remain unchanged in the Session and TileXR transport. Local peer lookup converts global ranks to local SHMEM ranks; global rank address bias is preserved for both MTE and native RDMA. TileXR registers the local owner workspace (including per-AIV staging), creates independent queues, exchanges metadata through the existing group, and uploads peer-major arrays of 16 device views. Payload worker `core % remoteSendCoresPerGroup` owns its peer QP; the two groups have distinct peers. Route replication uses QP15, one relay owner per destination peer. Core0 sends end-of-round acknowledgements on QP0 only after every role has drained. Changing transport requires a new Session.
 
 The native path restores and saves QP counters, publishes stop/body/head WQEs through MTE3, rings the native doorbell and waits for the batch tail CQE. Source staging stays live until completion. Each aggregate token packet is one WR. The first experiment preserves product fragmented packets and a single contiguous SGE, not TileXR's compact zero-copy 4/8-SGE specialization. This isolates the runtime change; those performance benefits are not yet reproduced.
 

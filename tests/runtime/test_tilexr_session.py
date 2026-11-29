@@ -24,6 +24,7 @@ inline LlPlatformCores query_ll_core_config(){return {};}}
     base = (root / 'tests/runtime/session_test.cpp').read_text()
     base = base.replace('int storage = 0, context_token = 0, another_context = 0;',
                         'alignas(512) int storage = 0; int context_token = 0, another_context = 0;')
+    base = base.replace('assert(attr->n_pes == expected_world && attr->local_mem_size == expected_bytes);', 'assert(attr->n_pes == expected_world && attr->local_mem_size == expected_bytes); assert(attr->my_pe>=0 && attr->my_pe<16);')
     base = base.replace('int main(', 'int original_main(')
     pos = base.rfind('}')
     base = base[:pos] + 'return 0;\n' + base[pos:]
@@ -53,8 +54,12 @@ int main(int argc,char** argv){
  assert(argc==2);std::string mode=argv[1];
  setenv("DEEPEP_LL_BACKEND","rdma",1);setenv("DEEPEP_LL_DISPATCH_IMPL","ubx",1);
  setenv("DEEPEP_UBX_TRANSPORT","tilexr",1);
- expected_world=32;expected_bytes=(8ULL<<30)+(2ULL<<20)+(8ULL<<20);
- deepep::Session session(0,32,8ULL<<30,"127.0.0.1:9999",30);
+ expected_world=16;expected_bytes=(8ULL<<30)+(2ULL<<20)+(8ULL<<20);
+ const int global_rank=mode=="server1"?17:0;
+ deepep::Session session(global_rank,32,8ULL<<30,"127.0.0.1:9999",30);
+ assert(session.rank()==global_rank && session.world()==32);
+ assert(session.shmem_peer_rank(global_rank)==global_rank%16);
+ fails([&]{session.shmem_peer_rank(global_rank<16?16:0);});
  assert(qp_count==0); // SHMEM init double also asserts MTE-only.
  auto gather=[&](const void* p,size_t n,void* output){
    for(int i=0;i<32;++i)std::memcpy(static_cast<char*>(output)+i*n,p,n);
@@ -69,7 +74,7 @@ int main(int argc,char** argv){
    assert(registered_bytes==expected_bytes && registrations==1);
  }
  session.close(true);assert(frees==1 && finalized==1);
- assert(view_frees==(mode=="normal"?1:0));
+ assert(view_frees==((mode=="normal" || mode=="server1")?1:0));
 }
 ''')
     binary = tmp_path / 'native'
@@ -79,5 +84,5 @@ int main(int argc,char** argv){
                     '-I'+str(root/'deep_ep/include'), '-I'+str(root/'third-party/tilexr-rdma'),
                     '-I'+str(root/'deep_ep/include/deep_ep/comm/tilexr'),
                     str(root/'csrc/runtime/session.cpp'), str(source), '-o', str(binary)], check=True)
-    for case in ('normal', 'invalid', 'remote-invalid'):
+    for case in ('normal', 'server1', 'invalid', 'remote-invalid'):
         subprocess.run([str(binary), case], check=True)

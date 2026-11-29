@@ -49,7 +49,7 @@ uint8_t* peer_buffer_base(Session& session, int peer)
 {
     if (peer < 0 || peer >= session.world()) throw std::invalid_argument("Invalid LL peer");
     if (session.ll_rdma() && !deep_ep::LlSameHost(session.rank(), peer)) return nullptr;
-    auto* original = static_cast<uint8_t*>(peer == session.rank() ? session.workspace() : aclshmem_ptr(session.workspace(), peer));
+    auto* original = static_cast<uint8_t*>(peer == session.rank() ? session.workspace() : aclshmem_ptr(session.workspace(), session.shmem_peer_rank(peer)));
     if (original == nullptr) throw std::invalid_argument("Invalid LL peer mapping");
     if (session.capacity() != (8ULL << 30)) return original;
     // Translate the original symmetric pointer before applying the destination-rank

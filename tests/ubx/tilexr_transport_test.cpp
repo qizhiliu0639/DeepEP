@@ -53,6 +53,8 @@ int main(){
  assert(W::PendingBatchCount(f.state)==1);
  assert(RdmaWriteTest::ActivityLog().rings==1);
  auto word=[&](unsigned off){uint32_t x;std::memcpy(&x,f.sq.data()+off,4);return W::BigEndianWord(x);};
+ const uint64_t remote0=(uint64_t(word(32))<<32)|word(36);
+ assert(remote0==f.view.remoteAddress+16U*1024U);
  assert(word(20)==4096 && word(64+20)==8192 && word(128+20)==4096);
  // Only the final WQE requests completion.
  assert(word(16)==0x04000000U && word(128+16)==0x24000000U);

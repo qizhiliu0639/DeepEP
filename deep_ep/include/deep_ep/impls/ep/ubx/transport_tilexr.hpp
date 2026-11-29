@@ -70,7 +70,8 @@ public:
         comm::Check(view_,peer,offset,bytes);peer_=peer;
         asc_copy_ub2gm_align(stage_+uint64_t(pending_)*packet_,packet,1U,bytes,asc_store_l2_cache_mode::NOTALLOC_CLEAN,bytes,bytes);
         asc_sync_notify(PIPE_MTE3,PIPE_S,EVENT_ID7);asc_sync_wait(PIPE_MTE3,PIPE_S,EVENT_ID7);
-        offsets_[pending_]=offset;lengths_[pending_++]=bytes;
+        // Views register the original allocation; product peer pointers include a global-rank bias.
+        offsets_[pending_]=uint64_t(peer)*1024U+offset;lengths_[pending_++]=bytes;
         if(!remaining_ || --remaining_==0U)Submit();
     }
     __aicore__ inline void FlushRemote(){

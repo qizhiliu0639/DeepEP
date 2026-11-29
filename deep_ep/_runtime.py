@@ -283,6 +283,25 @@ class Runtime:
                 # Keep a failed collective constructor reserved until process exit.
                 _OWNER = self
                 self.coordination_failed = True
+            if self.ubx_transport == "tilexr":
+                local_endpoint = os.environ.get("DEEPEP_TILEXR_LOCAL_SHMEM_ENDPOINT", "")
+                if store_group:
+                    endpoints = group.all_gather(local_endpoint, "TileXR local SHMEM domains")
+                else:
+                    endpoints = [None] * size
+                    dist.all_gather_object(endpoints, local_endpoint, group=group)
+                for first in range(0, size, 16):
+                    domain = endpoints[first:first + 16]
+                    if not domain[0] or any(value != domain[0] for value in domain):
+                        raise ValueError("Each server requires one DEEPEP_TILEXR_LOCAL_SHMEM_ENDPOINT")
+                    value = domain[0]
+                    host, separator, port = value.removeprefix("tcp://").partition(":")
+                    if not value.startswith("tcp://") or not separator or not port.isdecimal() or not 1024 <= int(port) <= 65535:
+                        raise ValueError("Local SHMEM endpoint must be tcp://<IPv4>:<port>")
+                    ipaddress.IPv4Address(host)
+                if len(set(endpoints[::16])) != size // 16:
+                    raise ValueError("Native TileXR requires distinct SHMEM bootstrap endpoints per server")
+                address = local_endpoint
             self.native = (
                 native.create_combine_runtime(
                     rank, size, capacity, address, timeout, bootstrap == "mpi", use_1g_huge_pages

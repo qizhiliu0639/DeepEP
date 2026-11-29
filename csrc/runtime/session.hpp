@@ -136,6 +136,11 @@ public:
         return udma_;
     }
     using TileXRAllGather = std::function<int(const void*, size_t, void*)>;
+    int shmem_peer_rank(int peer) const {
+        if (peer < 0 || peer >= world_ || (ubx_tilexr_ && peer / 16 != rank_ / 16))
+            throw std::invalid_argument("Peer is outside the Session SHMEM domain");
+        return ubx_tilexr_ ? peer % 16 : peer;
+    }
     bool ubx_tilexr() const { return ubx_tilexr_; }
     void init_tilexr_rdma(const TileXRAllGather& all_gather, uint32_t qp_count);
     void* ubx_tilexr_views() const { check_context(); return tilexr_views_; }
