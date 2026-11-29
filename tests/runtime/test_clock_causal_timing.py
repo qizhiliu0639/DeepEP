@@ -58,7 +58,7 @@ def test_failed_clock_window_preserves_all_raw_rows(tmp_path, monkeypatch):
     spec.loader.exec_module(st)
     rows = [[0, 0, 0, 0, 0, 0, (2 << 32) | i, 0] for i in range(64)]
     samples = SimpleNamespace(cpu=lambda: SimpleNamespace(tolist=lambda: rows))
-    torch = SimpleNamespace(empty=lambda *a, **k: samples, int64="int64",
+    torch = SimpleNamespace(zeros=lambda *a, **k: samples, int64="int64",
                             npu=SimpleNamespace(stream=lambda _: contextlib.nullcontext()))
     monkeypatch.setitem(sys.modules, "torch", torch)
     stream = SimpleNamespace(npu_stream=1, synchronize=lambda: None)
@@ -73,3 +73,71 @@ def test_failed_clock_window_preserves_all_raw_rows(tmp_path, monkeypatch):
     evidence = json.loads(artifact.read_text())
     assert evidence["samples"] == rows
     assert evidence["rank"] == 1 and evidence["window"] == 0
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_clock_window_clears_recycled_samples_on_launch_stream(tmp_path, monkeypatch, timeout):
+    import contextlib
+    import importlib.util
+    import json
+    import sys
+    from types import SimpleNamespace
+    from deep_ep.utils.ll_clock_model import window_from_rows
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("clock_recycled_st", root / "tests/elastic/test_ep_low_latency.py")
+    st = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(st)
+    old_rows = [[1000+i*100, 1010+i*100, 1020+i*100, 1030+i*100, 20, 0, i, 0] for i in range(64)]
+    # Real reducer demonstrates the failure mode: one timeout plus old rows
+    # passes the unchanged gate without buffer initialization.
+    stale = [row[:] for row in old_rows]
+    stale[0] = [0, 0, 0, 0, 0, 0, 2 << 32, 0]
+    assert window_from_rows(stale, rank=1)["valid_samples"] == 63
+    rows = [row[:] for row in old_rows]
+    samples = SimpleNamespace(cpu=lambda: SimpleNamespace(tolist=lambda: rows))
+    active = False
+    stream = SimpleNamespace(npu_stream=123, synchronize=lambda: None)
+
+    @contextlib.contextmanager
+    def stream_context(selected):
+        nonlocal active
+        assert selected is stream
+        active = True
+        try:
+            yield
+        finally:
+            active = False
+
+    def zeros(shape, **kwargs):
+        assert active, "initialization must be ordered on the launch stream"
+        assert shape == (64, 8)
+        rows[:] = [[0]*8 for _ in range(64)]
+        return samples
+
+    def native_sync(*args):
+        assert active and args[2] is samples and args[-1] == 123
+        assert rows == [[0]*8 for _ in range(64)]
+        if timeout:
+            # Actual warmup-timeout behavior: only index zero is written.
+            rows[0] = [0, 0, 0, 0, 0, 0, 2 << 32, 0]
+        else:
+            rows[:] = [row[:] for row in old_rows]
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        zeros=zeros, int64="int64", npu=SimpleNamespace(stream=stream_context)))
+    state = dict(runtime=SimpleNamespace(rank=1, device=0, native=None,
+                 low_latency_comm_args=None, stream=stream),
+                 native=SimpleNamespace(low_latency_clock_sync=native_sync))
+    args = SimpleNamespace(case_id=0, clock_align_samples=64, clock_align_warmup_samples=4,
+                           clock_align_timeout_secs=1, run_directory=str(tmp_path))
+    if timeout:
+        with pytest.raises(RuntimeError, match="0/64 valid samples; require 48"):
+            st.clock_window(state, args, "dispatch", 0)
+        artifact, = (tmp_path / "clock_failures").glob("*.json")
+        assert json.loads(artifact.read_text())["samples"] == rows
+        assert rows[1:] == [[0]*8 for _ in range(63)]
+    else:
+        anchor = st.clock_window(state, args, "dispatch", 0)
+        assert anchor["valid_samples"] == 64
+        assert not (tmp_path / "clock_failures").exists()

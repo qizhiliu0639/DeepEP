@@ -129,3 +129,7 @@ completed reads. The 48/64 admission threshold is unchanged. Failures now retain
 all raw rows under `run_directory/clock_failures/` and report rejection statuses.
 The cited validation session has been asked to test this exact clock-only
 commit independently of V2. Hardware resolution is not yet established.
+
+Samples are also zero-initialized on the calibration stream before each
+exchange. This prevents an early timeout from accepting unchanged rows left
+by a previous window; it does not establish the cause of the reported failure.

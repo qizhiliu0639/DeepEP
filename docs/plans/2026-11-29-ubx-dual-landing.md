@@ -79,3 +79,9 @@ CPU tests exercise its shared reference scan and exhaustive masks through256.
 Clock-only candidate d7bce8f was pushed separately, and the cited session built
 its wheel with the original identified SDK. The hardware result is pending.
 A later V2 commit must not be used to attribute the earlier calibration failure.
+
+A separate followup zero-initializes calibration samples on the same stream.
+A demonstrated timeout writing only row0 previously accepted63 old rows; the
+new regression rejects0/64 while a fully written64/64 window still passes.
+This is independent of the original failure attribution. Five clock CPU tests
+and48 existing ST contract checks pass after this followup.
