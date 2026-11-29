@@ -39,7 +39,7 @@ PYBIND11_MODULE(_C, module)
             py::gil_scoped_acquire acquire;
             try {
                 const auto peers = gather(py::bytes(static_cast<const char*>(data), bytes)).cast<py::list>();
-                if (py::len(peers) != world) return -1;
+                if (py::len(peers) != static_cast<py::size_t>(world)) return -1;
                 for (int rank = 0; rank < world; ++rank) {
                     const auto blob = peers[rank].cast<std::string>();
                     if (blob.size() != bytes) return -1;
