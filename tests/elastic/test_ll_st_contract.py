@@ -673,3 +673,48 @@ def test_profiler_replays_inside_the_active_step(tmp_path, monkeypatch):
         FakeProfile().step()
         FakeGraph().replay()
     assert "replay:none" in events
+
+
+def test_ubx_metadata_oracle_rejects_wrong_values_and_ignores_tail():
+    import copy
+
+    class Tensor:
+        def __init__(self, values):
+            self.values = values
+
+        def __getitem__(self, index):
+            return Tensor(self.values[index])
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return self.values
+
+    # Rank 1 owns experts 2 and 3. Include masked routes and make TopK
+    # position differ from expert/source/token order.
+    routes = [[[3, 2], [-1, 2]], [[0, 3], [2, -1]]]
+    expected = dict(
+        send_counts=[2, 3, 4, 5],
+        destination_index=[[0, 0, 1], [0, 1, 1], [1, 1, 0], [0, 0, 0], [1, 0, 1], [999]],
+        row_experts=[2, 2, 2, 3, 3, 999],
+        ubx_expert_recv_counts=[3, 2],
+    )
+
+    def check(values):
+        handle = SimpleNamespace(**{key: Tensor(value) for key, value in values.items()})
+        st.verify_ubx_metadata(handle, routes, 4, 2, 1)
+
+    check(expected)
+    for field in expected:
+        corrupt = copy.deepcopy(expected)
+        if field == "destination_index":
+            corrupt[field][0][2] = 0
+        else:
+            corrupt[field][0] += 1
+        with pytest.raises(AssertionError, match="UBX"):
+            check(corrupt)
+    empty = SimpleNamespace(send_counts=Tensor([0, 0, 0, 0]),
+                            destination_index=Tensor([[999]]), row_experts=Tensor([999]),
+                            ubx_expert_recv_counts=Tensor([0, 0]))
+    st.verify_ubx_metadata(empty, [[[-1]], [[0]]], 4, 2, 1)

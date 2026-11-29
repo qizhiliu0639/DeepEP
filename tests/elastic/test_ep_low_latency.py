@@ -817,9 +817,40 @@ def prepare_experts(recv, counts, rank, experts, world, expert_dtype):
     return output
 
 
-def verify_dispatch(recv, handle, entries, args, world, m):
+def verify_ubx_metadata(handle, routes, experts, world, rank):
+    """Independent CPU route oracle; never inspect undefined capacity tails."""
+    local = experts // world
+    identities, row_experts, counts, prefix = [], [], [], []
+    for expert in range(rank * local, (rank + 1) * local):
+        start = len(identities)
+        for source, tokens in enumerate(routes):
+            for token, selected in enumerate(tokens):
+                for topk, destination in enumerate(selected):
+                    if destination == expert:
+                        identities.append([source, token, topk])
+                        row_experts.append(expert)
+            prefix.append(len(identities))
+        counts.append(len(identities) - start)
+    rows = len(identities)
+    checks = (
+        ("send_counts", handle.send_counts, prefix),
+        ("destination_index", handle.destination_index[:rows], identities),
+        ("row_experts", handle.row_experts[:rows], row_experts),
+        ("expert_recv_counts", handle.ubx_expert_recv_counts, counts),
+    )
+    for name, tensor, expected in checks:
+        if tensor.cpu().tolist() != expected:
+            raise AssertionError(f"UBX {name} differs from CPU route oracle")
+
+
+def verify_dispatch(recv, handle, entries, args, world, m, routes=None):
     import torch
 
+    ubx = getattr(handle, "dispatch_only", False)
+    if ubx:
+        if routes is None:
+            raise AssertionError("UBX validation requires the invocation route snapshot")
+        verify_ubx_metadata(handle, routes, args.num_experts, world, handle.rank)
     counts = [len(rows) for rows in entries]
     r = sum(counts)
     exact = bool(args.do_cpu_sync) and not args.without_buffer_group
@@ -856,6 +887,8 @@ def verify_dispatch(recv, handle, entries, args, world, m):
             ids = (block[:, 0].to(torch.int64) * 16 + block[:, 1].to(torch.int64)) * args.num_tokens
             ids += block[:, 2].to(torch.int64) * 16 + block[:, 3].to(torch.int64)
             order = ids.argsort()
+            if ubx and order.tolist() != list(range(len(rows))):
+                raise AssertionError("UBX payload rows are not in source/token order")
             sources, tokens = zip(*rows)
             reference = payload(sources, tokens, args.hidden, torch.float32)
             torch.testing.assert_close(block[order], reference, rtol=0, atol=0)
@@ -1974,6 +2007,7 @@ def sample_operation(buffer, invoke, check, args, operation, rank, m, mode, prog
 
 
 def run_case(buffer, args, rank, world, m, mode):
+    import copy
     import torch
 
     def progress(phase):
@@ -2028,7 +2062,7 @@ def run_case(buffer, args, rank, world, m, mode):
     completion_boundary(args)
     recv, recv_idx, recv_weights, handle, event = trace_call(args, "dispatch.invoke", dispatch)
     trace_call(args, "dispatch.event.wait", event.current_stream_wait)
-    pending_checks = [(recv, recv_idx, recv_weights, handle, entries)]
+    pending_checks = [(recv, recv_idx, recv_weights, handle, entries, copy.deepcopy(routes))]
     if not args.skip_check:
         if args.correctness_repeats < 1:
             raise ValueError("correctness-repeats must be positive")
@@ -2040,7 +2074,7 @@ def run_case(buffer, args, rank, world, m, mode):
             indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
             recv, recv_idx, recv_weights, handle, event = dispatch()
             event.current_stream_wait()
-            pending_checks.append((recv, recv_idx, recv_weights, handle, entries))
+            pending_checks.append((recv, recv_idx, recv_weights, handle, entries, copy.deepcopy(routes)))
     # Restore the declared route after changed-seed correctness probes, for both
     # reference and full dispatch/combine performance sampling.
     if getattr(args, 'll_reference_profile', False) or (not args.skip_check and args.correctness_repeats > 1):
@@ -2051,18 +2085,18 @@ def run_case(buffer, args, rank, world, m, mode):
         indices = torch.tensor(routes[rank], dtype=torch.int64, device='npu')
         recv, recv_idx, recv_weights, handle, event = dispatch()
         event.current_stream_wait()
-        pending_checks.append((recv, recv_idx, recv_weights, handle, entries))
+        pending_checks.append((recv, recv_idx, recv_weights, handle, entries, copy.deepcopy(routes)))
     trace_call(args, "dispatch.batch.synchronize", torch.npu.synchronize)
 
     def check_dispatch_batch():
-        for payload, public_idx, public_weights, result_handle, expected_entries in pending_checks:
+        for payload, public_idx, public_weights, result_handle, expected_entries, expected_routes in pending_checks:
             # Never allow --skip-check to hide an HT fallback.
             if not result_handle.is_low_latency or public_idx is not None or public_weights is not None:
                 raise AssertionError("ST did not execute the LL backend or returned unexpected public weights")
             if result_handle.source_weights is None or result_handle.destination_index is None:
                 raise AssertionError("LL handle lost its native tables/weights")
             if not args.skip_check:
-                verify_dispatch(payload, result_handle, expected_entries, args, world, m)
+                verify_dispatch(payload, result_handle, expected_entries, args, world, m, expected_routes)
 
     agree_check(check_dispatch_batch, args, rank)
     del pending_checks
@@ -2084,14 +2118,14 @@ def run_case(buffer, args, rank, world, m, mode):
             clock_summary = graph_clock_alignment(
                 buffer, dispatch, args, 'dispatch', rank, world, mode,
                 check=None if args.skip_check else
-                (lambda output: verify_dispatch(output[0], output[3], entries, args, world, m)),
+                (lambda output: verify_dispatch(output[0], output[3], entries, args, world, m, routes)),
                 expected_counts=expected_send_counts(entries, world))
             result['clock_alignment'] = clock_summary
             if clock_summary.get('performance') is not None:
                 result['dispatch'] = clock_summary['performance']
         else:
             perf = sample_operation(buffer, dispatch,
-                lambda output: verify_dispatch(output[0], output[3], entries, args, world, m),
+                lambda output: verify_dispatch(output[0], output[3], entries, args, world, m, routes),
                 args, 'dispatch', rank, m, mode, progress)
             if perf is not None:
                 result['dispatch'] = perf
@@ -2151,7 +2185,7 @@ def run_case(buffer, args, rank, world, m, mode):
         if rank == 0:
             print(f"[LL ST] timing dispatch/combine: warmup={args.warmup}, iterations={args.num_iters}", flush=True)
         perf = sample_operation(buffer, dispatch,
-            lambda output: verify_dispatch(output[0], output[3], entries, args, world, m),
+            lambda output: verify_dispatch(output[0], output[3], entries, args, world, m, routes),
             args, 'dispatch', rank, m, mode, progress)
         if perf is not None:
             result['dispatch'] = perf

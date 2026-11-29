@@ -568,6 +568,7 @@ class ElasticBuffer:
                         result.dispatch_routes = tensors["dispatch_routes"]
                         result.row_weights = tensors["row_weights"]
                         result.row_experts = tensors["row_experts"]
+                        result.ubx_expert_recv_counts = tensors["expert_recv_counts"]
                     result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
                     result.relay_read_index = tensors["relay_read_index"]
