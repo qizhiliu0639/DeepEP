@@ -1,4 +1,5 @@
 #include "clock_alignment.h"
+#include "clock_timing.hpp"
 
 #include <cstdint>
 
@@ -21,26 +22,6 @@ using SampleStatus = deepep::clock_alignment::SampleStatus;
 __aicore__ inline uint64_t Clock()
 {
     return static_cast<uint64_t>(AscendC::GetSystemCycle());
-}
-
-__aicore__ inline uint64_t Midpoint(uint64_t first, uint64_t last)
-{
-    return first + (last - first) / 2U;
-}
-
-__aicore__ inline bool Difference(uint64_t lhs, uint64_t rhs, int64_t* result)
-{
-    constexpr uint64_t kMax = uint64_t(0x7fffffffffffffffULL);
-    if (lhs >= rhs) {
-        const uint64_t amount = lhs - rhs;
-        if (amount > kMax) return false;
-        *result = static_cast<int64_t>(amount);
-        return true;
-    }
-    const uint64_t amount = rhs - lhs;
-    if (amount > kMax) return false;
-    *result = -static_cast<int64_t>(amount);
-    return true;
 }
 
 __aicore__ inline uint64_t Slot(uint64_t base, uint32_t rank)
@@ -95,14 +76,13 @@ __aicore__ inline uint64_t Publish(const comm::TransportView& args, uint32_t pee
         const uint64_t postedBegin = Clock();
         comm::Put(args, peer, comm::RemoteAddress(args, peer, offset),
                          stage, sizeof(Protocol), scratch, 7U);
-        const uint64_t postedEnd = Clock();
         comm::Quiet(peer, scratch, 7U);
-        return Midpoint(postedBegin, postedEnd);
+        return postedBegin;
     }
     asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(comm::Address(args, peer, offset)), reinterpret_cast<__ubuf__ uint8_t*>(protocol), 1U, sizeof(Protocol), asc_store_l2_cache_mode::NOTALLOC_CLEAN, sizeof(Protocol) + 0U, math::align<uint32_t>(sizeof(Protocol), 32U) + 0U);
     asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    return Midpoint(begin, Clock());
+    return begin;
 }
 
 __aicore__ inline bool Poll(const comm::TransportView& args, uint64_t offset, uint64_t magic,
@@ -112,14 +92,13 @@ __aicore__ inline bool Poll(const comm::TransportView& args, uint64_t offset, ui
     const uint64_t begin = Clock();
     auto* local = args.local_ptr() + offset;
     while (true) {
-        const uint64_t readBegin = Clock();
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(snapshot), reinterpret_cast<__gm__ uint8_t*>(local), 1U, sizeof(Protocol), 0U, 0U, false, asc_load_l2_cache_mode::NOTALLOC_CLEAN, sizeof(Protocol) + 0U, math::align<uint32_t>(sizeof(Protocol), 32U) + 0U);
         asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
         asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
         const uint64_t readEnd = Clock();
         if (snapshot->magic == magic && snapshot->sequence == sequence &&
             snapshot->state == uint64_t(state)) {
-            if (matched) *matched = Midpoint(readBegin, readEnd);
+            if (matched) *matched = readEnd;
             return true;
         }
         if (timeout_cycles && Clock() - begin >= timeout_cycles) return false;
@@ -234,14 +213,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void deepep_clock
             sample->t3 = t3;
             sample->sequence = index;
             sample->reserved = 0U;
-            int64_t first = 0, second = 0;
-            if (t3 >= t0 && t2 >= t1 && t3 - t0 >= t2 - t1 &&
-                Difference(t1, t0, &first) && Difference(t2, t3, &second)) {
-                const uint64_t elapsed = (t3 - t0) - (t2 - t1);
-                sample->roundTripCycles = elapsed;
-                sample->offsetCycles = (first < 0) != (second < 0)
-                    ? (first + second) / 2
-                    : first / 2 + second / 2 + (first % 2 + second % 2) / 2;
+            uint64_t rtt = 0U;
+            int64_t offset = 0;
+            if (deepep::clock_alignment::CalculateClockSample(t0, t1, t2, t3, &rtt, &offset)) {
+                sample->roundTripCycles = rtt;
+                sample->offsetCycles = offset;
                 sample->status = uint32_t(SampleStatus::Success);
             } else {
                 sample->roundTripCycles = 0U;

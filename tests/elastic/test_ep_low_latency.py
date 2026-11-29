@@ -1048,7 +1048,15 @@ def clock_window(state, args, operation, window, keep_rows=False):
         )
     runtime.stream.synchronize()
     rows = samples.cpu().tolist()
-    anchor = ll_clock_model.window_from_rows(rows, runtime.rank, window)
+    try:
+        anchor = ll_clock_model.window_from_rows(rows, runtime.rank, window)
+    except (RuntimeError, ValueError) as error:
+        directory = Path(args.run_directory) / "clock_failures"
+        directory.mkdir(parents=True, exist_ok=True)
+        evidence = directory / f"{operation}_case{args.case_id}_rank{runtime.rank}_generation{generation}.json"
+        evidence.write_text(json.dumps(dict(rank=runtime.rank, case_id=args.case_id,
+            operation=operation, window=window, magic=magic, error=str(error), samples=rows), indent=2) + "\n")
+        raise
     return (anchor, rows) if keep_rows else anchor
 
 

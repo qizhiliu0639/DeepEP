@@ -99,9 +99,22 @@ def window_from_rows(rows, rank, window=0):
             candidates.append(sample)
     minimum = max(4, math.ceil(len(rows) * 0.75))
     if len(candidates) < minimum:
+        # Preserve device evidence when admission fails: a timeout, malformed
+        # sequence and invalid timing require different fixes. The acceptance
+        # threshold remains unchanged.
+        statuses = {}
+        first_rejected = None
+        for sequence, row in enumerate(rows):
+            if parse_sample(row, sequence) is not None:
+                continue
+            if first_rejected is None:
+                first_rejected = list(map(int, row))
+            status = ((int(row[6]) >> 32) & 0xFFFFFFFF) if len(row) == SAMPLE_WORDS else "bad_shape"
+            statuses[status] = statuses.get(status, 0) + 1
         raise RuntimeError(
             f"Clock calibration rank {rank} window {window} has {len(candidates)}/{len(rows)} "
-            f"valid samples; require {minimum}"
+            f"valid samples; require {minimum}; rejected_statuses={statuses}; "
+            f"first_rejected={first_rejected}"
         )
     anchor = min(candidates, key=lambda sample: (sample["round_trip_cycles"], sample["sequence"]))
     return dict(
