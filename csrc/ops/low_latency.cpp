@@ -21,6 +21,7 @@
 #include "../kernels/combine/low_latency/combine_layout.h"
 #include "../kernels/combine/low_latency/ep_memory_server_dedup_combine_tiling.h"
 #include "kernels/ep/dispatch.hpp"
+#include "kernels/ep/dispatch_ubx.hpp"
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -38,7 +39,10 @@ uint32_t pin_session_cores(Session& session)
     session.workspace();
     const auto config = query_ll_core_config();
     if (config.device < 0) throw std::runtime_error("LL launch requires a current device for core verification");
-    return session.pin_low_latency_cores(config.active);
+    const bool ubx = deep_ep::ubx::DispatchImplementationFromEnvironment() == deep_ep::ubx::DispatchImplementation::UBX;
+    const uint64_t selected = ubx ? deep_ep::ubx::UBXDispatchConfig::FromEnvironment().TotalCores() : config.active;
+    if (!selected || selected > 64U || selected > config.active) throw std::invalid_argument("UBX core split exceeds available AIVs");
+    return session.pin_low_latency_cores(uint32_t(selected));
 }
 
 uint8_t* peer_buffer_base(Session& session, int peer)
@@ -88,6 +92,20 @@ uint8_t* reference_profile(py::dict tensors, uint32_t cores)
 }
 deep_ep::EpMemoryServerDedupLayout layout(int p, int b, int h, int k, int e, bool fp8)
 {
+    if (deep_ep::ubx::DispatchImplementationFromEnvironment() == deep_ep::ubx::DispatchImplementation::UBX) {
+        const deep_ep::ubx::Shape shape{uint32_t(p), 16U, uint32_t(b), uint32_t(e), uint32_t(k), uint32_t(h), fp8};
+        const auto config = deep_ep::ubx::UBXDispatchConfig::FromEnvironment();
+        const uint64_t cores = config.TotalCores();
+        if (!cores || cores > 64U || cores > query_ll_core_config().active)
+            throw std::invalid_argument("UBX core split exceeds available AIVs");
+        deep_ep::ubx::Validate(config, shape, uint32_t(b), uint32_t(cores),
+            deep_ep::jit_num_ubuf_bytes_per_vec_core(), deep_ep::kEpServerDedupWindowUsableBytes,
+            deep_ep::rdma::kCoreBytes);
+        deep_ep::EpMemoryServerDedupLayout result{};
+        result.capacityRows = deep_ep::ubx::WorkspaceLayout(shape).capacityRows;
+        if (result.capacityRows > INT32_MAX) throw std::invalid_argument("UBX output exceeds int32 prefix capacity");
+        return result;
+    }
     const uint32_t coreNum = query_ll_core_config().active;
     const auto mode = fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
                          : deep_ep::EpServerDedupInputMode::Plain16;
@@ -344,6 +362,9 @@ void bind_low_latency(py::module_& module)
                py::arg("dtype"), py::arg("capacity"), py::arg("rdma") = false);
     module.def("dispatch_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int rows,
                                           int capacity, const std::string& dtype, uintptr_t stream_address) {
+        const bool use_ubx = deep_ep::ubx::DispatchImplementationFromEnvironment() == deep_ep::ubx::DispatchImplementation::UBX;
+        const auto ubx_config = use_ubx ? deep_ep::ubx::UBXDispatchConfig::FromEnvironment()
+                                        : deep_ep::ubx::UBXDispatchConfig{};
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         check_dispatch_dtype(dtype);
         // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present",
@@ -352,10 +373,25 @@ void bind_low_latency(py::module_& module)
         const uint32_t cores = pin_session_cores(session);
         const auto mode = fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
                               : deep_ep::EpServerDedupInputMode::Plain16;
-        const auto plan = deep_ep::get_dispatch_buffer_size(
-            uint32_t(session.world()), uint32_t(capacity), uint32_t(h), uint32_t(k), uint32_t(e), mode, cores);
+        if (use_ubx) {
+            if (!session.ll_rdma() || session.ll_rdma_qps() < cores)
+                throw std::invalid_argument("UBX requires RDMA and one QP per launched AIV");
+            const deep_ep::ubx::Shape shape{uint32_t(session.world()), 16U, uint32_t(capacity), uint32_t(e),
+                                           uint32_t(k), uint32_t(h), fp8};
+            deep_ep::ubx::Validate(ubx_config, shape, uint32_t(b), cores,
+                deep_ep::jit_num_ubuf_bytes_per_vec_core(), deep_ep::kEpServerDedupWindowUsableBytes,
+                deep_ep::rdma::kCoreBytes);
+            session.pin_ubx_dispatch_signature(deep_ep::ubx::DispatchSignature(ubx_config, shape));
+        } else {
+            session.pin_ubx_dispatch_signature("default");
+        }
         const uint32_t group = deep_ep::LlGroupForWorld(uint32_t(session.world()));
-        const int64_t c = plan.capacityRows;
+        const int64_t c = use_ubx
+            ? deep_ep::ubx::WorkspaceLayout(deep_ep::ubx::Shape{uint32_t(session.world()), 16U,
+                uint32_t(capacity), uint32_t(e), uint32_t(k), uint32_t(h), fp8}).capacityRows
+            : deep_ep::get_dispatch_buffer_size(uint32_t(session.world()), uint32_t(capacity),
+                uint32_t(h), uint32_t(k), uint32_t(e), mode, cores).capacityRows;
+        if (c > INT32_MAX) throw std::invalid_argument("LL output exceeds int32 prefix capacity");
         if (!stream_address || rows < c || b <= 0 || b > int(capacity) ||
             session.capacity() != deep_ep::kEpServerDedupPeerBytes) {
             throw std::invalid_argument("Invalid LL token count, output capacity, workspace or stream");
@@ -389,28 +425,51 @@ void bind_low_latency(py::module_& module)
         void* source_mask_out = get("source_mask", {capacity}, "int32");
         void* source_weights_out = get("source_weights", {capacity, k}, "float32");
         void* input_scales = fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr;
+        void* dispatch_routes = use_ubx ? get("dispatch_routes", {session.world(), capacity, k}, "int32") : nullptr;
+        void* row_weights = use_ubx ? get("row_weights", {c, k}, "float32") : nullptr;
+        void* row_experts = use_ubx ? get("row_experts", {c}, "int32") : nullptr;
         void* profile_out = reference_profile(tensors, cores);
+        if (use_ubx && profile_out)
+            throw std::invalid_argument("UBX per-role reference tracing is not implemented; use kernel event timing");
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
-        deep_ep::launch_dispatch(
-            x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
-            expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
-            relay_read_index_out, source_mask_out, source_weights_out, input_scales,
-            peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
-            session.rank(), b, deep_ep::kNumRanksPerHost,
-            session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
-            session.ll_rdma() ? int(session.ll_rdma_qps()) : 0,
-            int64_t(session.capacity()), shmemx_get_ffts_config(),
-            session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
-            int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
-            int(group), fp8, dedup, session.ll_rdma(),
-            reinterpret_cast<void*>(stream_address));
+        if (use_ubx) {
+            deep_ep::launch_dispatch_ubx(
+                x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
+                expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
+                relay_read_index_out, source_mask_out, source_weights_out, input_scales,
+                peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
+                dispatch_routes, row_weights, row_experts,
+                session.rank(), b, deep_ep::kNumRanksPerHost,
+                session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
+                int(cores),
+                int64_t(session.capacity()), shmemx_get_ffts_config(),
+                session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
+                int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
+                int(group), fp8, dedup, session.ll_rdma(),
+                reinterpret_cast<void*>(stream_address), ubx_config);
+        } else {
+            deep_ep::launch_dispatch(
+                x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
+                expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
+                relay_read_index_out, source_mask_out, source_weights_out, input_scales,
+                peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
+                session.rank(), b, deep_ep::kNumRanksPerHost,
+                session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
+                session.ll_rdma() ? int(session.ll_rdma_qps()) : 0,
+                int64_t(session.capacity()), shmemx_get_ffts_config(),
+                session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
+                int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
+                int(group), fp8, dedup, session.ll_rdma(),
+                reinterpret_cast<void*>(stream_address));
+        }
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
+        if (session.ubx_dispatch_only()) throw std::invalid_argument("UBX Dispatch handles do not support Combine");
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         CombineDedup::Layout plan{};
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||

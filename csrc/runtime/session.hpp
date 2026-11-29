@@ -64,6 +64,13 @@ public:
         low_latency_cores_ = cores;
         return cores;
     }
+    void pin_ubx_dispatch_signature(const std::string& signature) {
+        check_context();
+        if (!ubx_dispatch_signature_.empty() && ubx_dispatch_signature_ != signature)
+            throw std::runtime_error("Dispatch implementation/configuration changed; recreate Session");
+        ubx_dispatch_signature_ = signature;
+    }
+    bool ubx_dispatch_only() const { return ubx_dispatch_signature_.compare(0, 4, "ubx:") == 0; }
     static bool busy();
     // 仅借给可选 MegaMoE 扩展；内存仍由本 Session 独占并显式销毁。
     uintptr_t workspace_address() const;
@@ -136,6 +143,7 @@ private:
     void check_context() const;
     void allocate_huge_workspace(uint64_t bytes);
     void release_huge_workspace();
+    std::string ubx_dispatch_signature_;
     uint32_t low_latency_cores_ = 0;
     bool ll_rdma_ = false;
     uint32_t ll_rdma_qps_ = 0;
