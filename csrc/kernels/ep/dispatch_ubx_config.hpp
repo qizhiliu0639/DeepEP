@@ -23,10 +23,10 @@ inline DispatchImplementation DispatchImplementationFromEnvironment()
 }
 
 inline std::string DispatchSignature(const UBXDispatchConfig& c, const Shape& s) {
-    std::string key = "ubx";
+    std::string key = "ubx-v2-dual-landing";
     const uint64_t values[] = {s.ep,s.ranksPerServer,s.maxBatchSize,s.numExperts,s.topK,s.hiddenSize,s.prequantized,
         c.remoteSendCores,c.localSendCores,c.relayCores,c.recvCores,c.maxTokens,
-        c.localSendReuseRelay,c.remoteSendReuseRecv,c.relayBufferSlots,c.recvBufferSlots,c.recvCopyoutBatch,c.fullSend};
+        c.localSendReuseRelay,c.remoteSendReuseRecv,c.relayBufferSlots,c.recvBufferSlots,c.recvCopyoutBatch,c.fullSend,c.payloadGroupSize,c.routeGroupSize};
     for (auto value : values) key += ":" + std::to_string(value);
     return key;
 }

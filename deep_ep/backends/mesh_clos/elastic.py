@@ -529,6 +529,12 @@ class ElasticBuffer:
                         "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    if dispatch_implementation == "ubx":
+                        tensors["dispatch_routes"] = torch.empty(
+                            (runtime.world_size, capacity, k), dtype=torch.int32, device=hidden.device
+                        )
+                        tensors["row_weights"] = torch.empty((c, k), dtype=torch.float32, device=hidden.device)
+                        tensors["row_experts"] = torch.empty((c,), dtype=torch.int32, device=hidden.device)
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -558,6 +564,10 @@ class ElasticBuffer:
                     )
                     result.dispatch_implementation = dispatch_implementation
                     result.dispatch_only = dispatch_implementation == "ubx"
+                    if result.dispatch_only:
+                        result.dispatch_routes = tensors["dispatch_routes"]
+                        result.row_weights = tensors["row_weights"]
+                        result.row_experts = tensors["row_experts"]
                     result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
                     result.relay_read_index = tensors["relay_read_index"]

@@ -3,7 +3,6 @@
 // DeepEP's asc SIMD layer; CPU reference implements the identical hit contract.
 #pragma once
 #include <deep_ep/impls/ep/ubx/device_io.hpp>
-#include <deep_ep/impls/ep/ubx/planning/tasks.hpp>
 namespace deep_ep::ubx::planning {
 #if defined(__CCE__) || defined(__CCE_AICORE__) || defined(__NPU_ARCH__)
 __simd_vf__ inline void CompareRouteRange(__ubuf__ uint32_t* hits,__ubuf__ uint32_t* routes,
@@ -29,22 +28,5 @@ __aicore__ inline void RouteHits(__ubuf__ uint32_t* hits,__ubuf__ uint32_t* rout
 #else
     for(uint32_t i=0;i<count;++i)hits[i]=routes[i]>=first && routes[i]<end;
 #endif
-}
-// Complete hit stream is packed before assigning ownership. The source/token
-// and destination-offset continuity constraints remain explicit.
-template<uint32_t MaxTokens,class Hit,class LandingReader,class Sink>
-__aicore__ inline uint32_t PackHitTasks(uint32_t bs,uint64_t stride,const Hit& hit,
-                                       const LandingReader& landing,const Sink& sink) {
-    uint32_t count=0;SendTask pending{};
-    for(uint32_t b=0;b<bs;++b) {
-        if(!hit(b))continue;
-        const auto target=landing(b);
-        if(pending.tokenCount && pending.tokenCount<MaxTokens && pending.peer==target.peer &&
-            pending.firstSourceToken+pending.tokenCount==b &&
-            pending.destinationOffset+uint64_t(pending.tokenCount)*stride==target.offset)++pending.tokenCount;
-        else {if(pending.tokenCount)sink(count++,pending);pending={target.peer,b,1,target.offset};}
-    }
-    if(pending.tokenCount)sink(count++,pending);
-    return count;
 }
 } // namespace deep_ep::ubx::planning

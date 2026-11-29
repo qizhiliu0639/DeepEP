@@ -9,6 +9,7 @@
 #include <deep_ep/impls/ep/ubx/route_sync.hpp>
 #include <deep_ep/impls/ep/ubx/planning/tasks.hpp>
 #include <deep_ep/impls/ep/ubx/planning/vector_plan.hpp>
+#include <deep_ep/impls/ep/ubx/planning/packet_shape.hpp>
 
 namespace deep_ep::ubx {
 template<class T> struct DeviceDispatch {
@@ -18,6 +19,7 @@ template<class T> struct DeviceDispatch {
     __gm__ uint8_t *x, *ids, *weights, *scales;
     __gm__ uint8_t *output, *outputScales, *expertCounts, *sendCounts;
     __gm__ uint8_t *types, *identity, *relayIndex, *sourceMask, *sourceWeights;
+    __gm__ uint8_t *dispatchRoutes, *rowWeights, *rowExperts;
     uint32_t rank, bs, epoch, core;
     uint64_t bank;
     static constexpr auto layout = T::workspace;
@@ -61,14 +63,14 @@ template<class T> struct DeviceDispatch {
         }
         return true;
     }
-    __aicore__ inline __ubuf__ uint32_t* Route(uint32_t source) {
-        return reinterpret_cast<__ubuf__ uint32_t*>(routes+uint64_t(source)*T::RouteRawStride+32);
+    __aicore__ inline __ubuf__ uint32_t* Route(uint32_t) {
+        return reinterpret_cast<__ubuf__ uint32_t*>(routes+32);
     }
-    __aicore__ inline uint32_t SourceBS(uint32_t source) {
-        return reinterpret_cast<__ubuf__ uint32_t*>(routes+uint64_t(source)*T::RouteRawStride)[0];
+    __aicore__ inline uint32_t SourceBS(uint32_t) {
+        return reinterpret_cast<__ubuf__ uint32_t*>(routes)[0];
     }
     __aicore__ inline void PrepareOwnRoute() {
-        auto raw=routes+uint64_t(rank)*T::RouteRawStride;
+        auto raw=routes;
         ClearPacket(raw,T::RouteRawStride);
         ReadBytes(raw+32,ids,bs*T::TopK*4);ReadFence();
         reinterpret_cast<__ubuf__ uint32_t*>(raw)[0]=bs;
@@ -96,22 +98,43 @@ template<class T> struct DeviceDispatch {
         }
     }
     __aicore__ inline void PublishRoute(uint32_t peer,uint32_t source,uint32_t,uint32_t e) {
-        Encode(Raw(),routes+uint64_t(source)*T::RouteRawStride,T::RouteRawStride,T::RouteWireStride,e);
+        Encode(Raw(),routes,T::RouteRawStride,T::RouteWireStride,e);
         Send(peer,bank+layout.RouteOffset(source),Raw(),T::RouteWireStride);
     }
     __aicore__ inline void AcquireSource(uint32_t source) {
             const auto offset=bank+layout.RouteOffset(source);
             while(!ReadyAt(offset,T::RouteWireStride,epoch)) Progress();
             ReadBytes(Raw(),view.local_ptr()+offset,T::RouteWireStride);ReadFence();
-            Decode(routes+uint64_t(source)*T::RouteRawStride,Raw(),T::RouteRawStride);
+            Decode(routes,Raw(),T::RouteRawStride);
             if(SourceBS(source)>T::MaxBS) trap();
     }
-    __aicore__ inline void AcquireRoutes() {
-        for(uint32_t source=0;source<T::EP;++source) AcquireSource(source);
+    // Four dedicated relay workers exchange one route replica per route group,
+    // then forward each landed source within their four-rank local group.
+    __aicore__ inline void PublishLocalRoutes() {
+        for(uint32_t lane=core;lane<T::RanksPerServer;lane+=T::RemoteSendCores)
+            PublishRoute(rank/T::RanksPerServer*T::RanksPerServer+lane,rank,bs,epoch);
     }
-    __aicore__ inline void AcquireReceiveRoutes(uint32_t worker) {
-        const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
-        for(uint32_t s=owned.first;s<owned.first+owned.count;++s) AcquireSource(s);
+    __aicore__ inline void ReplicateRoutes(uint32_t worker) {
+        if(worker>=T::NumRouteGroups)return;
+        PrepareOwnRoute();
+        Encode(Raw(),routes,T::RouteRawStride,T::RouteWireStride,epoch);
+        const uint32_t peer=(1-rank/T::RanksPerServer)*T::RanksPerServer+
+            worker*T::RouteGroupSize+(rank%T::RanksPerServer)%T::RouteGroupSize;
+        const uint32_t sourceSlot=(rank%T::RanksPerServer)/T::RouteGroupSize;
+        Send(peer,bank+layout.RouteLandingOffset(sourceSlot),Raw(),T::RouteWireStride);
+        // Every source publishes before waiting for the corresponding inbound
+        // replica; local fanout never needs another worker's QP or SDK scratch.
+        const uint32_t source=(1-rank/T::RanksPerServer)*T::RanksPerServer+
+            worker*T::RouteGroupSize+(rank%T::RanksPerServer)%T::RouteGroupSize;
+        const uint64_t incoming=bank+layout.RouteLandingOffset(worker);
+        while(!ReadyAt(incoming,T::RouteWireStride,epoch))Progress();
+        ReadBytes(Raw(),view.local_ptr()+incoming,T::RouteWireStride);ReadFence();
+        const uint32_t localGroup=(rank%T::RanksPerServer)/T::RouteGroupSize;
+        for(uint32_t lane=0;lane<T::RouteGroupSize;++lane) {
+            const uint32_t localPeer=rank/T::RanksPerServer*T::RanksPerServer+localGroup*T::RouteGroupSize+lane;
+            Send(localPeer,bank+layout.RouteOffset(source),Raw(),T::RouteWireStride);
+        }
+        transport.FlushRemote();
     }
     __aicore__ inline void PackToken(uint32_t sourceToken,uint32_t slot) {
         ClearPacket(Raw(),token.payloadBytes);
@@ -126,40 +149,44 @@ template<class T> struct DeviceDispatch {
                 reinterpret_cast<__ubuf__ uint32_t*>(Raw()+Align(token.payloadBytes,32))[k];
         Encode(Slot(slot),Raw(),token.payloadBytes,token.localTokenStride,epoch);
     }
-    __aicore__ inline void RemoteSend() {
+    __aicore__ inline __ubuf__ uint32_t* ShapeFirst() {return Pending()+T::PacketCapacity;}
+    __aicore__ inline __ubuf__ uint32_t* ShapeLength() {return Pending()+2*T::PacketCapacity;}
+    __aicore__ inline __ubuf__ uint32_t* ShapeTail() {return Pending()+3*T::PacketCapacity;}
+    __aicore__ inline uint32_t ShapePackets(uint32_t source,uint32_t group,uint32_t batch) {
         auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
-        const uint32_t first=(1-rank/T::RanksPerServer)*(T::NumExperts/2);
-        planning::RouteHits(flags,Route(rank),bs*T::TopK,first,first+T::NumExperts/2);
+        const uint32_t first=(rank/T::RanksPerServer*T::RanksPerServer+group*T::PayloadGroupSize)*T::ExpertsPerRank;
+        planning::RouteHits(flags,Route(source),batch*T::TopK,first,first+T::PayloadGroupSize*T::ExpertsPerRank);
+        for(uint32_t b=0;b<batch;++b) {
+            uint32_t hit=T::FullSend;
+            for(uint32_t k=0;k<T::TopK;++k)hit|=flags[b*T::TopK+k];
+            Pending()[b]=hit;
+        }
+        return planning::BuildPacketShapes<T::MaxTokens>(Pending(),batch,ShapeFirst(),ShapeLength(),ShapeTail());
+    }
+    __aicore__ inline void RemoteSend() {
+        const uint32_t group=core/T::RemoteSendCoresPerGroup;
+        auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
+        const uint32_t first=((1-rank/T::RanksPerServer)*T::RanksPerServer+group*T::PayloadGroupSize)*T::ExpertsPerRank;
+        planning::RouteHits(flags,Route(rank),bs*T::TopK,first,first+T::PayloadGroupSize*T::ExpertsPerRank);
         for(uint32_t b=0;b<bs;++b) {
             uint32_t hit=T::FullSend;
             for(uint32_t k=0;k<T::TopK;++k)hit|=flags[b*T::TopK+k];
             Pending()[b]=hit;
         }
-        struct HitReader {
-            DeviceDispatch* d;
-            __aicore__ inline bool operator()(uint32_t b) const {return d->Pending()[b]!=0;}
-        } reader{this};
-        const uint32_t peer=(1-rank/T::RanksPerServer)*T::RanksPerServer+rank%T::RanksPerServer;
-        struct LandingReader {
-            DeviceDispatch* d;uint32_t peer;
-            __aicore__ inline planning::Landing operator()(uint32_t b) const {
-                return {peer,d->bank+layout.RelayOffset(d->rank,b)};
+        const uint32_t count=planning::BuildPacketShapes<T::MaxTokens>(Pending(),bs,ShapeFirst(),ShapeLength(),ShapeTail());
+        const auto owned=planning::OwnedTasks(count,core%T::RemoteSendCoresPerGroup,T::RemoteSendCoresPerGroup);
+        const uint32_t peer=(1-rank/T::RanksPerServer)*T::RanksPerServer+
+            rank%T::PayloadGroupSize+group*T::PayloadGroupSize;
+        const uint32_t capacity=transport.RemoteBatchCapacity();
+        for(uint32_t i=owned.first;i<owned.first+owned.count;++i) {
+            if((i-owned.first)%capacity==0) {
+                const uint32_t remaining=owned.first+owned.count-i;
+                transport.BeginRemoteBatch(peer,remaining<capacity?remaining:capacity);
             }
-        } landing{this,peer};
-        struct Counter { __aicore__ inline void operator()(uint32_t,const planning::SendTask&) const {} };
-        const auto count=planning::PackHitTasks<T::MaxTokens>(
-            bs,token.remoteTokenStride,reader,landing,Counter{});
-        const auto owned=planning::OwnedTasks(count,core,T::RemoteSendCores);
-        struct Issue {
-            DeviceDispatch* d;planning::TaskRange owned;
-            __aicore__ inline void operator()(uint32_t i,const planning::SendTask& task) const {
-                if(i<owned.first || i>=owned.first+owned.count) return;
-                for(uint32_t n=0;n<task.tokenCount;++n) d->PackToken(task.firstSourceToken+n,n);
-                d->Send(task.peer,task.destinationOffset,d->Slot(0),task.tokenCount*token.remoteTokenStride);
-            }
-        } issue{this,owned};
-        planning::PackHitTasks<T::MaxTokens>(
-            bs,token.remoteTokenStride,reader,landing,issue);
+            const uint32_t start=ShapeFirst()[i],n=ShapeLength()[i];
+            for(uint32_t j=0;j<n;++j)PackToken(start+j,j);
+            Send(peer,bank+layout.RelayOffset(rank,start),Slot(0),n*token.remoteTokenStride);
+        }
     }
     // A local core owns a contiguous source-token range; each token is loaded
     // once and fans out to all same-server experts selected in its true route.
@@ -201,9 +228,13 @@ template<class T> struct DeviceDispatch {
             bool needed=false;
             for(uint32_t k=0;k<T::TopK;++k) {
                 const uint32_t id=d.Route(source)[t.sourceToken*T::TopK+k];
-                needed|=id!=UINT32_MAX && id/T::ExpertsPerRank/T::RanksPerServer==d.rank/T::RanksPerServer;
+                needed|=id!=UINT32_MAX && id/T::ExpertsPerRank/T::PayloadGroupSize==d.rank/T::PayloadGroupSize;
             }
-            return !needed || d.ReadyAt(d.bank+layout.RelayOffset(source,t.sourceToken),token.remoteTokenStride,e);
+            if(!needed)return true;
+            const uint32_t tail=d.ShapeTail()[t.sourceToken];
+            return tail!=UINT32_MAX &&
+                d.ReadyAt(d.bank+layout.RelayOffset(source,tail),token.remoteTokenStride,e) &&
+                d.ReadyAt(d.bank+layout.RelayOffset(source,t.sourceToken),token.remoteTokenStride,e);
         }
         __aicore__ inline void Acquire(uint32_t s) {d.AcquireSlot(s);}
         __aicore__ inline void LoadRemote(const RelayTask& t,uint32_t s) {
@@ -216,7 +247,7 @@ template<class T> struct DeviceDispatch {
         __aicore__ inline void WaitLoad(uint32_t) {ReadFence();}
         __aicore__ inline LocalSendTask Delivery(const RelayTask& t,uint32_t k) {
             const uint32_t id=d.Route(source)[t.sourceToken*T::TopK+k];
-            const bool hit=id!=UINT32_MAX && id/T::ExpertsPerRank/T::RanksPerServer==d.rank/T::RanksPerServer;
+            const bool hit=id!=UINT32_MAX && id/T::ExpertsPerRank/T::PayloadGroupSize==d.rank/T::PayloadGroupSize;
             return {t.sourceToken,hit?id/T::ExpertsPerRank:UINT32_MAX,
                 hit?d.bank+layout.RecvOffset(id%T::ExpertsPerRank,source,t.sourceToken):0};
         }
@@ -225,15 +256,25 @@ template<class T> struct DeviceDispatch {
         __aicore__ inline void Finish() {d.FinishSlots();}
     };
     __aicore__ inline void BuildPrefix() {
+        for(uint32_t source=0;source<T::EP;++source) {
+            AcquireSource(source);
+            ScalarPublish();WriteBytes(dispatchRoutes+uint64_t(source)*T::MaxBS*T::TopK*4,
+                routes+32,T::MaxBS*T::TopK*4);WriteFence();
+            for(uint32_t expert=0;expert<T::ExpertsPerRank;++expert) {
+                auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
+                const uint32_t id=rank*T::ExpertsPerRank+expert;
+                planning::RouteHits(flags,Route(source),SourceBS(source)*T::TopK,id,id+1);
+                uint32_t count=0;
+                for(uint32_t i=0;i<SourceBS(source)*T::TopK;++i)count+=flags[i];
+                Prefix()[expert*T::EP+source]=count;
+            }
+        }
         uint32_t row=0;
         for(uint32_t expert=0;expert<T::ExpertsPerRank;++expert) {
             const uint32_t start=row;
             for(uint32_t source=0;source<T::EP;++source) {
-                auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
-                const uint32_t id=rank*T::ExpertsPerRank+expert;
-                planning::RouteHits(flags,Route(source),SourceBS(source)*T::TopK,id,id+1);
-                for(uint32_t i=0;i<SourceBS(source)*T::TopK;++i)row+=flags[i];
-                Prefix()[expert*T::EP+source]=row;
+                const uint32_t index=expert*T::EP+source;
+                row+=Prefix()[index];Prefix()[index]=row;
             }
             ClearPacket(Raw(),32);reinterpret_cast<__ubuf__ uint64_t*>(Raw())[0]=row-start;
             ScalarPublish();WriteBytes(expertCounts+expert*8,Raw(),8);WriteFence();
@@ -263,33 +304,42 @@ template<class T> struct DeviceDispatch {
         __aicore__ inline void Finish() {d.FinishSlots();}
     };
     __aicore__ inline void Copyout(const planning::ReceiveTask& t,uint32_t slot) {
-        // Split the fragmented payload directly to independent product tensors.
-        // GM destinations may be unaligned; every UB source is fragment aligned.
+        // Dedicated per-slot metadata stays live until its group's MTE3 event.
+        // Never mutate the incoming wire or one shared scratch while DMA reads it.
+        auto aux=slots+T::WireTokensBytes+uint64_t(slot)*T::OutputAuxStride;
+        constexpr uint32_t weightOffset=Align(token.scaleBytes,32);
+        constexpr uint32_t identityOffset=weightOffset+Align(T::TopK*4,32);
+        constexpr uint32_t zeroOffset=identityOffset+32;
+        constexpr uint32_t expertOffset=zeroOffset+Align(T::TopK*8,32);
+        ClearPacket(aux,T::OutputAuxStride);
+        auto input=reinterpret_cast<__ubuf__ uint32_t*>(Slot(slot));
+        for(uint32_t i=0;i<token.scaleBytes/4;++i)
+            reinterpret_cast<__ubuf__ uint32_t*>(aux)[i]=input[WireByte(token.scaleOffset+i*4)/4];
+        for(uint32_t k=0;k<T::TopK;++k)
+            reinterpret_cast<__ubuf__ uint32_t*>(aux+weightOffset)[k]=input[WireByte(token.weightOffset+k*4)/4];
+        auto row=reinterpret_cast<__ubuf__ uint32_t*>(aux+identityOffset);
+        row[0]=t.sourceRank;row[1]=t.sourceToken;row[2]=t.topkIndex;
+        reinterpret_cast<__ubuf__ uint32_t*>(aux+expertOffset)[0]=rank*T::ExpertsPerRank+t.localExpert;
+        ScalarPublish();
         uint32_t copied=0;
         while(copied<token.hiddenBytes) {
             uint32_t n=token.hiddenBytes-copied;if(n>480-copied%480)n=480-copied%480;
             WriteBytes(output+t.outputRow*token.hiddenBytes+copied,Slot(slot)+WireByte(copied),n);copied+=n;
         }
-        if constexpr(T::Prequantized) {
-            // Scales can cross a fragment; use aligned scratch for arbitrary offsets.
-            Decode(Raw(),Slot(slot),token.payloadBytes);
-            WriteFence();
-            for(uint32_t j=0;j<token.scaleBytes/4;++j)
-                reinterpret_cast<__ubuf__ uint32_t*>(Slot(slot))[j]=reinterpret_cast<__ubuf__ uint32_t*>(Raw()+token.scaleOffset)[j];
-            ScalarPublish();WriteBytes(outputScales+t.outputRow*token.scaleBytes,Slot(slot),token.scaleBytes);WriteFence();
-        } else WriteFence();
-        ClearPacket(Raw(),32);auto words=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
-        words[0]=t.sourceRank;words[1]=t.sourceToken;words[2]=t.topkIndex;ScalarPublish();
-        WriteBytes(identity+t.outputRow*12,Raw(),12);WriteFence();
-        ClearPacket(Raw(),Align(T::TopK*8,32));ScalarPublish();
-        WriteBytes(types+t.outputRow*4,Raw(),4);
-        WriteBytes(relayIndex+t.outputRow*T::TopK*8,Raw(),T::TopK*8);WriteFence();
+        if constexpr(T::Prequantized)
+            WriteBytes(outputScales+t.outputRow*token.scaleBytes,aux,token.scaleBytes);
+        WriteBytes(rowWeights+t.outputRow*T::TopK*4,aux+weightOffset,T::TopK*4);
+        WriteBytes(identity+t.outputRow*12,aux+identityOffset,12);
+        WriteBytes(rowExperts+t.outputRow*4,aux+expertOffset,4);
+        WriteBytes(types+t.outputRow*4,aux+zeroOffset,4);
+        WriteBytes(relayIndex+t.outputRow*T::TopK*8,aux+zeroOffset,T::TopK*8);
     }
     __aicore__ inline void Receive(uint32_t worker) {
         while(ReadWord(bank+layout.EpochOffset(0)+32)!=epoch) Progress();
         ReadBytes(reinterpret_cast<__ubuf__ uint8_t*>(Prefix()),view.local_ptr()+bank+layout.planningBase,T::NumExperts*4);ReadFence();
         const auto owned=planning::OwnedSources(T::EP,worker,T::RecvWorkers);
-        for(uint32_t source=owned.first;source<owned.first+owned.count;++source)
+        for(uint32_t source=owned.first;source<owned.first+owned.count;++source) {
+            AcquireSource(source);
             for(uint32_t expert=0;expert<T::ExpertsPerRank;++expert) {
                 uint32_t count=0;
                 auto flags=reinterpret_cast<__ubuf__ uint32_t*>(Raw());
@@ -300,6 +350,7 @@ template<class T> struct DeviceDispatch {
                 ReceiveIO io{*this,expert,source,record?Prefix()[record-1]:0};
                 RunReceiver<T::RecvSlots,T::CopyoutBatch>(io,count,epoch,Pending(),Next());
             }
+        }
     }
     __aicore__ inline void Run() {
         epoch=ReadWord(layout.EpochOffset(core))+1;
@@ -312,12 +363,11 @@ template<class T> struct DeviceDispatch {
         transport.Init(view,T::MaxPacketBytes,sdk);
         if(core<T::RemoteSendCores) {
             PrepareOwnRoute();
-            RouteExchange<T::EP,T::MaxBS,T::TopK>::Publish(*this,rank,bs,epoch,core,T::RemoteSendCores);
+            PublishLocalRoutes();
             RemoteSend();
             if constexpr(!T::RemoteSendReuseRecv) transport.FlushRemote();
-            if(core==0) {AcquireRoutes();BuildPrefix();}
+            if(core==0) BuildPrefix();
             if constexpr(T::RemoteSendReuseRecv) {
-                if(core!=0) AcquireReceiveRoutes(T::RecvCores+core);
                 Receive(T::RecvCores+core);
             }
             transport.FlushRemote();
@@ -327,24 +377,28 @@ template<class T> struct DeviceDispatch {
             const auto owned=planning::OwnedTasks(bs,worker,T::LocalSendCores);
             LocalIO io{*this,owned.first,owned.count};RunLocalSender<8>(io,owned.count*T::TopK);
             if constexpr(T::LocalSendReuseRelay) {
-                AcquireSource((1-rank/T::RanksPerServer)*T::RanksPerServer+rank%T::RanksPerServer);
                 RunRelayWorker(T::RelayCores+worker);
             }
         } else if(core<T::RemoteSendCores+T::LocalSendCores+T::RelayCores) {
-            AcquireSource((1-rank/T::RanksPerServer)*T::RanksPerServer+rank%T::RanksPerServer);
+            ReplicateRoutes(core-T::RemoteSendCores-T::LocalSendCores);
             RunRelayWorker(core-T::RemoteSendCores-T::LocalSendCores);
         } else {
             const uint32_t worker=core-T::RemoteSendCores-T::LocalSendCores-T::RelayCores;
-            AcquireReceiveRoutes(worker);Receive(worker);
+            Receive(worker);
         }
         BankEpoch::CoreDone(*this,core,epoch);
         if(core==0) BankEpoch::FinishRank<T::EP>(*this,rank,T::TotalCores,epoch);
     }
     __aicore__ inline void RunRelayWorker(uint32_t worker) {
-        const uint32_t source=(1-rank/T::RanksPerServer)*T::RanksPerServer+rank%T::RanksPerServer;
-        const auto owned=planning::OwnedTasks(SourceBS(source),worker,T::RelayWorkers);
-        RelayIO io{*this,source,owned.first};
-        RunRelay<T::RelaySlots>(io,owned.count,epoch,Pending(),Next());
+        for(uint32_t group=0;group<T::NumPayloadGroups;++group) {
+            const uint32_t source=(1-rank/T::RanksPerServer)*T::RanksPerServer+
+                group*T::PayloadGroupSize+rank%T::PayloadGroupSize;
+            AcquireSource(source);
+            ShapePackets(source,(rank%T::RanksPerServer)/T::PayloadGroupSize,SourceBS(source));
+            const auto owned=planning::OwnedTasks(SourceBS(source),worker,T::RelayWorkers);
+            RelayIO io{*this,source,owned.first};
+            RunRelay<T::RelaySlots>(io,owned.count,epoch,Pending(),Next());
+        }
     }
 };
 
@@ -356,6 +410,7 @@ __aicore__ inline void dispatch_body(
     __gm__ uint8_t* relayIndex,__gm__ uint8_t* sourceMask,__gm__ uint8_t* sourceWeights,
     __gm__ uint8_t* scales,__gm__ uint8_t* peer_ptrs,__gm__ uint8_t* rdma_remote_base,
     __gm__ uint8_t* rdma_stage_base,__gm__ uint8_t* profile,
+    __gm__ uint8_t* dispatchRoutes,__gm__ uint8_t* rowWeights,__gm__ uint8_t* rowExperts,
     int32_t rank,int32_t bs,int32_t ranksPerHost,int32_t backend,int32_t stageBlocks,
     int64_t peerBytes,int64_t ffts) {
     (void)profile;util_set_ffts_config(uint64_t(ffts));
@@ -373,6 +428,7 @@ __aicore__ inline void dispatch_body(
     d.x=x;d.ids=ids;d.weights=weights;d.scales=scales;
     d.output=output;d.outputScales=outputScales;d.expertCounts=expertCounts;d.sendCounts=sendCounts;
     d.types=types;d.identity=identity;d.relayIndex=relayIndex;d.sourceMask=sourceMask;d.sourceWeights=sourceWeights;
+    d.dispatchRoutes=dispatchRoutes;d.rowWeights=rowWeights;d.rowExperts=rowExperts;
     d.rank=rank;d.bs=bs;d.core=asc_get_block_idx();d.Run();
 }
 } // namespace deep_ep::ubx

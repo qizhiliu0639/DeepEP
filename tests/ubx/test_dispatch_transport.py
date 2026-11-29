@@ -34,9 +34,10 @@ inline void asc_copy_ub2gm_align(uint8_t* dst,uint8_t* src,unsigned,unsigned n,
 namespace deep_ep {
 namespace rdma { constexpr unsigned kCoreBytes=128*1024; }
 namespace comm {
-struct Pending { uint8_t* src; uint8_t* scratch; unsigned n; unsigned peer; };
+struct Pending { uint8_t* src; uint8_t* scratch; unsigned n; unsigned peer; bool aggregate=false; };
 inline std::vector<Pending> pending;
-inline unsigned puts=0,quiets=0;
+inline unsigned puts=0,quiets=0,doorbells=0,defers=0,submits=0;
+struct PutBatchState {unsigned count=0;};
 struct TransportView {
     unsigned num_ranks=32;
     uint8_t* stage;
@@ -58,10 +59,20 @@ inline void Put(const TransportView&,unsigned p,uint8_t*,uint8_t* src,unsigned n
         assert(src+n<=x.src || x.src+x.n<=src);
         assert(scratch!=x.scratch);
     }
-    pending.push_back({src,scratch,n,p}); ++puts;
+    pending.push_back({src,scratch,n,p}); ++puts;++doorbells;
+}
+inline void PutBatch(const TransportView&,unsigned p,uint8_t*,uint8_t* src,unsigned n,
+    uint8_t* scratch,PutBatchState& state,bool submit,unsigned=7) {
+    for(auto& x:pending) {
+        assert(src+n<=x.src || x.src+x.n<=src);
+        assert(x.aggregate && x.peer==p && x.scratch==scratch);
+    }
+    pending.push_back({src,scratch,n,p,true});++puts;++state.count;
+    assert(state.count<=1023);
+    if(submit){++submits;++doorbells;state.count=0;}else ++defers;
 }
 inline void Quiet(unsigned p,uint8_t* scratch) {
-    for (auto& x:pending) assert(scratch!=x.scratch);
+    for (auto& x:pending) assert(x.aggregate || scratch!=x.scratch);
     ++quiets;
     for (auto i=pending.begin();i!=pending.end();)
         if(i->peer==p) i=pending.erase(i); else ++i;
@@ -86,6 +97,25 @@ int main() {
     for(unsigned i=0;i<16;++i) a.SendRemoteAsync(16,0,packet,8192);
     assert(comm::pending.empty() && comm::quiets==3);
     a.FlushRemote(); assert(comm::quiets==3);
+    const auto oldPuts=comm::puts, oldBells=comm::doorbells, oldQuiet=comm::quiets;
+    a.BeginRemoteBatch(16,3);
+    a.SendRemoteAsync(16,0,packet,4096);
+    a.SendRemoteAsync(16,4096,packet,8192);
+    assert(comm::doorbells==oldBells && comm::defers==2);
+    a.SendRemoteAsync(16,12288,packet,4096);
+    assert(comm::puts==oldPuts+3 && comm::doorbells==oldBells+1 && comm::submits==1);
+    assert(comm::quiets==oldQuiet); // CQ retirement intentionally delayed.
+    a.FlushRemote(); assert(comm::pending.empty() && comm::quiets==oldQuiet+1);
+    // A normal route Put retires before the next batch borrows its workspace.
+    a.SendRemoteAsync(17,0,packet,4096);
+    a.BeginRemoteBatch(16,1);
+    assert(comm::pending.empty() && comm::quiets==oldQuiet+2);
+    a.SendRemoteAsync(16,0,packet,4096);
+    assert(comm::submits==2);
+    // Starting another batch retires the previous aggregate workspace.
+    a.BeginRemoteBatch(16,16);
+    for(unsigned i=0;i<16;++i)a.SendRemoteAsync(16,0,packet,8192);
+    assert(comm::pending.empty() && comm::submits==3);
     packet[0]=42; a.SendLocal(1,0,packet,512); assert(remote[0]==42);
 }
 ''')

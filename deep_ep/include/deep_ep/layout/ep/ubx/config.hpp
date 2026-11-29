@@ -32,6 +32,8 @@ struct UBXDispatchConfig {
     uint32_t recvBufferSlots = 16;
     uint32_t recvCopyoutBatch = 4;
     bool fullSend = false;
+    uint32_t payloadGroupSize = 8;
+    uint32_t routeGroupSize = 4;
 
     constexpr uint64_t TotalCores() const {
         return uint64_t(remoteSendCores) + localSendCores + relayCores + recvCores;
@@ -65,6 +67,8 @@ inline UBXDispatchConfig UBXDispatchConfig::FromEnvironment() {
     c.localSendCores = EnvironmentUInt("DEEPEP_UBX_LOCAL_SEND_CORES", c.localSendCores);
     c.relayCores = EnvironmentUInt("DEEPEP_UBX_RELAY_CORES", c.relayCores);
     c.recvCores = EnvironmentUInt("DEEPEP_UBX_RECV_CORES", c.recvCores);
+    c.payloadGroupSize = EnvironmentUInt("DEEPEP_UBX_PAYLOAD_GROUP_SIZE", c.payloadGroupSize);
+    c.routeGroupSize = EnvironmentUInt("DEEPEP_UBX_ROUTE_GROUP_SIZE", c.routeGroupSize);
     c.maxTokens = EnvironmentUInt("DEEPEP_UBX_MAX_TOKENS", c.maxTokens);
     c.relayBufferSlots = EnvironmentUInt("DEEPEP_UBX_RELAY_SLOTS", c.relayBufferSlots);
     c.recvBufferSlots = EnvironmentUInt("DEEPEP_UBX_RECV_SLOTS", c.recvBufferSlots);

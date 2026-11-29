@@ -4,8 +4,9 @@
 #include <kernel_operator.h>
 #include <cassert>
 #include <atomic>
+#include <vector>
 namespace deep_ep {
-constexpr uint64_t kEpServerDedupWindowBytes=8ULL*1024*1024;
+constexpr uint64_t kEpServerDedupWindowBytes=32ULL*1024*1024;
 namespace rdma{constexpr unsigned kCoreBytes=128*1024;}
 namespace comm{
 inline uint64_t payloadBegin=0,payloadEnd=0;
@@ -27,6 +28,18 @@ inline void Put(const TransportView& v,unsigned peer,uint8_t* d,uint8_t* s,unsig
     const uint64_t offset=d-v.peer_ptr(peer);
     if(offset%kEpServerDedupWindowBytes>=payloadBegin && offset%kEpServerDedupWindowBytes<payloadEnd)++payloadWrites;
     std::lock_guard<std::mutex> g(dmaMutex);std::memcpy(d,s,n);
+}
+struct PutBatchState {
+    struct Request {unsigned peer;uint8_t* dst;uint8_t* src;unsigned bytes;};
+    std::vector<Request> requests;
+};
+inline void PutBatch(const TransportView& view,unsigned peer,uint8_t* dst,uint8_t* src,unsigned bytes,
+                     uint8_t* scratch,PutBatchState& state,bool submit,uint32_t=7) {
+    state.requests.push_back({peer,dst,src,bytes});
+    if(submit) {
+        for(const auto& r:state.requests)Put(view,r.peer,r.dst,r.src,r.bytes,scratch);
+        state.requests.clear();
+    }
 }
 inline void Quiet(unsigned,uint8_t*){}
 }}

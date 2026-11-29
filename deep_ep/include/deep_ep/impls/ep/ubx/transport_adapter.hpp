@@ -2,7 +2,8 @@
 #pragma once
 
 // UBX packets use DeepEP's SHMEM QPs and per-AIV staging allocation. Each Put
-// owns a GM slot and 128B SDK scratch until Quiet; packet size may vary by WR.
+// owns a GM slot until Quiet; normal WRs use separate 128B SDK scratch, while
+// explicit QP batches share a 64+128*n workspace. Packet sizes may vary by WR.
 #include <deep_ep/comm/transport.hpp>
 
 namespace deep_ep::ubx {
@@ -11,6 +12,9 @@ class UBXTransportAdapter {
     __gm__ uint8_t* staging_ = nullptr;
     __ubuf__ uint8_t* scratch_ = nullptr;
     uint32_t packetBytes_ = 0, capacity_ = 0, pending_ = 0, peers_ = 0;
+    comm::PutBatchState batchState_{};
+    uint32_t batchPeer_ = 0, batchRemaining_ = 0;
+    bool aggregatePending_ = false;
 public:
     static constexpr uint32_t kScratchBytes = 128;
 
@@ -30,6 +34,18 @@ public:
         peers_ = 0;
     }
 
+    // Pinned public SHMEM aggregate contract caps each submit at 1023 WRs.
+    __aicore__ inline uint32_t RemoteBatchCapacity() const { return capacity_ < 1023U ? capacity_ : 1023U; }
+    // One peer/QP, stable UB workspace and GM staging until Quiet. Flush any
+    // earlier ordinary route/control Put before borrowing the aggregate area.
+    __aicore__ inline void BeginRemoteBatch(uint32_t peer, uint32_t count) {
+        if(batchRemaining_ || !count || count>RemoteBatchCapacity() || peer>=32U ||
+           !comm::RemoteWrite(view_,peer)) {trap();return;}
+        FlushRemote();
+        batchState_ = comm::PutBatchState{};
+        batchPeer_=peer;batchRemaining_=count;aggregatePending_=true;
+    }
+
     // One call posts exactly one WR. Planning must merge consecutive token
     // slots into packet before calling this function; batching alone is not
     // token aggregation. No GM slot or SDK scratch is reused before FlushRemote.
@@ -39,24 +55,31 @@ public:
             peer >= 32U || !comm::RemoteWrite(view_, peer)) {
             trap(); return;
         }
+        if(batchRemaining_ && peer!=batchPeer_) {trap();return;}
+        if(aggregatePending_ && !batchRemaining_) FlushRemote();
         comm::Check(view_, peer, offset, bytes);
         auto stage = staging_ + uint64_t(pending_) * packetBytes_;
         asc_copy_ub2gm_align(stage, packet, 1U, bytes,
             asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
         asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID7);
         asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        comm::Put(view_, peer, comm::RemoteAddress(view_, peer, offset), stage, bytes,
-                  scratch_ + uint64_t(pending_) * kScratchBytes);
+        if(batchRemaining_) {
+            const bool submit=--batchRemaining_==0;
+            comm::PutBatch(view_,peer,comm::RemoteAddress(view_,peer,offset),stage,bytes,
+                           scratch_,batchState_,submit);
+        } else comm::Put(view_, peer, comm::RemoteAddress(view_, peer, offset), stage, bytes,
+                         scratch_ + uint64_t(pending_) * kScratchBytes);
         peers_ |= uint32_t(1) << peer;
         if (++pending_ == capacity_) FlushRemote();
     }
 
     __aicore__ inline void FlushRemote() {
+        if(batchRemaining_) {trap();return;}
         if (!pending_) return;
-        auto quietScratch = scratch_ + uint64_t(capacity_) * kScratchBytes;
+        auto quietScratch = aggregatePending_ ? scratch_ : scratch_ + uint64_t(capacity_) * kScratchBytes;
         for (uint32_t peer = 0; peer < 32U; ++peer)
             if (peers_ & (uint32_t(1) << peer)) comm::Quiet(peer, quietScratch);
-        pending_ = peers_ = 0;
+        pending_ = peers_ = 0;aggregatePending_=false;
     }
 
     // Synchronous local publication: after return the caller may reuse the UB

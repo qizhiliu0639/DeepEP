@@ -75,6 +75,7 @@ int main() {
 #define CHECK_C(field) { auto other=c; ++other.field; assert(DispatchSignature(other,s)!=baseline); }
 #define CHECK_S(field) { auto other=s; ++other.field; assert(DispatchSignature(c,other)!=baseline); }
     CHECK_C(remoteSendCores); CHECK_C(localSendCores); CHECK_C(relayCores); CHECK_C(recvCores);
+    CHECK_C(payloadGroupSize); CHECK_C(routeGroupSize);
     CHECK_C(maxTokens); CHECK_C(relayBufferSlots); CHECK_C(recvBufferSlots); CHECK_C(recvCopyoutBatch);
     CHECK_S(ep); CHECK_S(ranksPerServer); CHECK_S(maxBatchSize); CHECK_S(numExperts);
     CHECK_S(topK); CHECK_S(hiddenSize);

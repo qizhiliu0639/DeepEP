@@ -68,6 +68,27 @@ __aicore__ inline void Put(const TransportView& a, uint32_t peer, __gm__ uint8_t
     trap();
 #endif
 }
+// UBX explicit QP aggregate actions: one state/workspace/peer per batch.
+// The final action submits one doorbell; Quiet still owns completion.
+struct PutBatchState {
+#ifdef DEEPEP_LL_RDMA
+    aclshmemx_submit_state_t sdk{};
+#endif
+};
+__aicore__ inline void PutBatch(const TransportView& a, uint32_t peer,
+    __gm__ uint8_t* dst, __gm__ uint8_t* src, uint32_t bytes,
+    __ubuf__ uint8_t* scratch, PutBatchState& state, bool submit, uint32_t syncId=7U) {
+#ifdef DEEPEP_LL_RDMA
+    (void)a;
+    if(submit) aclshmemx_roce_qp_put_nbi(dst,src,scratch,bytes,peer,asc_get_block_idx(),syncId,
+                                      aclshmemx_submit_t(state.sdk));
+    else aclshmemx_roce_qp_put_nbi(dst,src,scratch,bytes,peer,asc_get_block_idx(),syncId,
+                                 aclshmemx_defer_t(state.sdk));
+#else
+    (void)a;(void)peer;(void)dst;(void)src;(void)bytes;(void)scratch;(void)state;(void)submit;(void)syncId;
+    trap();
+#endif
+}
 __aicore__ inline void Quiet(uint32_t peer, __ubuf__ uint8_t* scratch, uint32_t syncId=7U) {
 #ifdef DEEPEP_LL_RDMA
     aclshmemx_roce_qp_quiet(peer, asc_get_block_idx(), scratch, syncId);

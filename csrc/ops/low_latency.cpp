@@ -425,6 +425,9 @@ void bind_low_latency(py::module_& module)
         void* source_mask_out = get("source_mask", {capacity}, "int32");
         void* source_weights_out = get("source_weights", {capacity, k}, "float32");
         void* input_scales = fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr;
+        void* dispatch_routes = use_ubx ? get("dispatch_routes", {session.world(), capacity, k}, "int32") : nullptr;
+        void* row_weights = use_ubx ? get("row_weights", {c, k}, "float32") : nullptr;
+        void* row_experts = use_ubx ? get("row_experts", {c}, "int32") : nullptr;
         void* profile_out = reference_profile(tensors, cores);
         if (use_ubx && profile_out)
             throw std::invalid_argument("UBX per-role reference tracing is not implemented; use kernel event timing");
@@ -439,6 +442,7 @@ void bind_low_latency(py::module_& module)
                 expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
                 relay_read_index_out, source_mask_out, source_weights_out, input_scales,
                 peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
+                dispatch_routes, row_weights, row_experts,
                 session.rank(), b, deep_ep::kNumRanksPerHost,
                 session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
                 int(cores),

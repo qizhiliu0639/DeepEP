@@ -8,14 +8,16 @@
 
 namespace deep_ep::ubx {
 struct WorkspaceLayout {
-    uint64_t controlBase, routeBase, relayBase, recvBase, planningBase, requiredBytes;
+    uint64_t controlBase, routeBase, routeLandingBase, relayBase, recvBase, planningBase, requiredBytes;
     uint64_t routeStride, remoteTokenStride, localTokenStride, capacityRows;
     uint32_t maxBatchSize, ep;
     constexpr explicit WorkspaceLayout(const Shape& s)
         : controlBase(2ULL * 1024 * 1024), routeBase(controlBase + 64U * 512U + 32U * 512U + 64U * 32U),
-          relayBase(Align(routeBase + uint64_t(s.ep) * ((uint64_t(s.maxBatchSize) * s.topK * 4 + 32 + 479) / 480 * 512), 512)),
-          // Conservative unique source slots: no two source ranks alias.
-          recvBase(relayBase + uint64_t(s.ep) * s.maxBatchSize * TokenLayout(s).remoteTokenStride),
+          routeLandingBase(routeBase + uint64_t(s.ep) * ((uint64_t(s.maxBatchSize) * s.topK * 4 + 32 + 479) / 480 * 512)),
+          relayBase(routeLandingBase + 4U * ((uint64_t(s.maxBatchSize) * s.topK * 4 + 32 + 479) / 480 * 512)),
+          // Dual landing: source lane s lands at lane s%8 in each payload
+          // group. On that rank, s/8 selects one of two independent slots.
+          recvBase(relayBase + 2U * s.maxBatchSize * TokenLayout(s).remoteTokenStride),
           planningBase(recvBase + uint64_t(s.numExperts) * s.maxBatchSize * TokenLayout(s).localTokenStride),
           requiredBytes(Align(planningBase + Align(uint64_t(s.numExperts) * 4, 512), 512)),
           routeStride(((uint64_t(s.maxBatchSize) * s.topK * 4 + 32 + 479) / 480 * 512)),
@@ -35,8 +37,11 @@ struct WorkspaceLayout {
         return routeBase + uint64_t(source) * routeStride;
     }
     constexpr uint64_t RouteDataOffset(uint32_t source) const { return RouteOffset(source) + 32U; }
+    constexpr uint64_t RouteLandingOffset(uint32_t sourceSlot) const {
+        return routeLandingBase + uint64_t(sourceSlot) * routeStride;
+    }
     constexpr uint64_t RelayOffset(uint32_t sourceRank, uint32_t token) const {
-        return relayBase + (uint64_t(sourceRank) * maxBatchSize + token) * remoteTokenStride;
+        return relayBase + (uint64_t((sourceRank % 16U) / 8U) * maxBatchSize + token) * remoteTokenStride;
     }
     constexpr uint64_t RecvOffset(uint32_t localExpert, uint32_t sourceRank, uint32_t token) const {
         return recvBase + ((uint64_t(localExpert) * ep + sourceRank) * maxBatchSize + token) * localTokenStride;
@@ -65,8 +70,14 @@ inline void Validate(const UBXDispatchConfig& c, const Shape& s, uint32_t batchS
     if (!c.remoteSendCores || !c.localSendCores || !c.relayCores || !c.recvCores ||
         c.TotalCores() > 64 || c.TotalCores() != sessionCores)
         throw std::invalid_argument("UBX role cores must be positive and sum to Session cores (at most 64)");
-    if (!c.maxTokens || c.maxTokens > 4)
-        throw std::invalid_argument("UBX aggregation supports 1..4 tokens");
+    if (c.payloadGroupSize != 8 || c.routeGroupSize != 4)
+        throw std::invalid_argument("UBX V2 requires payloadGroupSize=8 and routeGroupSize=4");
+    if (c.relayCores < 4U)
+        throw std::invalid_argument("UBX V2 needs at least four dedicated RELAY cores for route replication");
+    if (c.remoteSendCores % 2U)
+        throw std::invalid_argument("UBX V2 remote SEND cores must be divisible by two payload groups");
+    if (!c.maxTokens || c.maxTokens > 2)
+        throw std::invalid_argument("UBX V2 aggregation supports 1..2 tokens");
     if (!c.relayBufferSlots || c.relayBufferSlots > 8 || !c.recvBufferSlots || c.recvBufferSlots > 16 ||
         !c.recvCopyoutBatch || c.recvCopyoutBatch > 4 || c.recvCopyoutBatch > c.recvBufferSlots)
         throw std::invalid_argument("UBX slots/batch exceed pipeline event limits (relay 8, receive 16, batch 4)");
@@ -78,13 +89,17 @@ inline void Validate(const UBXDispatchConfig& c, const Shape& s, uint32_t batchS
     const uint64_t packetBytes=uint64_t(c.maxTokens)*t.remoteTokenStride;
     const uint64_t maxPacketBytes=packetBytes>routeWireStride?packetBytes:routeWireStride;
     if(maxPacketBytes>stageBytes) throw std::invalid_argument("UBX route packet exceeds staging");
-    const uint64_t planBytes=uint64_t(s.maxBatchSize)*32U+uint64_t(s.numExperts)*4U;
+    const uint64_t receiverPlanBytes=uint64_t(s.maxBatchSize)*32U+uint64_t(s.numExperts)*4U;
+    const uint64_t packetPlanBytes=Align(s.maxBatchSize,64)*16U;
+    const uint64_t planBytes=receiverPlanBytes>packetPlanBytes?receiverPlanBytes:packetPlanBytes;
     const uint64_t workBytes=Align(planBytes+(routeWireStride>t.payloadBytes?routeWireStride:t.payloadBytes)+4096U,32);
     uint64_t slots=c.recvBufferSlots>c.relayBufferSlots?c.recvBufferSlots:c.relayBufferSlots;
     if(slots<c.maxTokens) slots=c.maxTokens;
     if(slots<8U) slots=8U;
-    const uint64_t requiredUb=uint64_t(s.ep)*routeRawStride+workBytes+
-        slots*t.localTokenStride+(stageBytes/maxPacketBytes+1U)*128U;
+    const uint64_t outputAuxStride=Align(t.scaleBytes,32)+Align(uint64_t(s.topK)*4U,32)+32U+
+        Align(uint64_t(s.topK)*8U,32)+32U;
+    const uint64_t requiredUb=routeRawStride+workBytes+slots*t.localTokenStride+
+        uint64_t(c.recvBufferSlots)*outputAuxStride+(stageBytes/maxPacketBytes+1U)*128U;
     if(requiredUb>ubBytes)
         throw std::invalid_argument("UBX engine workspace exceeds AIV UB; choose explicit smaller slot counts");
     if (WorkspaceLayout(s).requiredBytes > usableBankBytes)

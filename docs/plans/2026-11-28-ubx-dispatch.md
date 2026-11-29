@@ -79,3 +79,9 @@ an explicit data/epoch visibility contract while using a single-source Put.
 No hardware performance benefit is asserted.
 
 User-facing configuration and limitations: ../ubx-dispatch.md.
+
+## Superseded algorithm source
+
+The V2 increment uses the new Dual Landing branch; see
+[2026-11-29 plan](2026-11-29-ubx-dual-landing.md). Statements above describe
+the initial c93fc3b checkpoint, not the V2 implementation.

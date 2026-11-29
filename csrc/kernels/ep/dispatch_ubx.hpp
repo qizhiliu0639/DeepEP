@@ -13,7 +13,7 @@ static void launch_dispatch_ubx(
     void* relay_read_index_out, void* source_mask_out,
     void* source_weights_out, void* input_scales,
     void* peer_ptrs, void* rdma_remote_base, void* rdma_stage_base,
-    void* profile_out,
+    void* profile_out, void* dispatch_routes, void* row_weights, void* row_experts,
     const int& rank_idx, const int& num_tokens,
     const int& physical_ranks_per_host, const int& backend,
     const int& stage_block_num, const int64_t& peer_mem_bytes,
@@ -31,17 +31,17 @@ static void launch_dispatch_ubx(
     EP_HOST_ASSERT(x != nullptr && peer_ptrs != nullptr);
 
     // Compile. The template list mirrors the device dispatch_impl axes.
-    const std::string shape = std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
+    const std::string shape = std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}",
         num_ranks, physical_ranks_per_host, num_max_tokens_per_rank, num_experts, num_topk,
         prequantized ? num_hidden_bytes : num_hidden_bytes / 2,
         config.remoteSendCores, config.localSendCores, config.relayCores, config.recvCores,
         config.maxTokens, config.localSendReuseRelay, config.remoteSendReuseRecv,
         config.relayBufferSlots, config.recvBufferSlots, config.recvCopyoutBatch,
-        prequantized, config.fullSend);
+        prequantized, config.fullSend, config.payloadGroupSize, config.routeGroupSize);
     const std::string call_args =
         "x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, "
         "send_counts_out, token_type_out, destination_index_out, relay_read_index_out, source_mask_out, "
-        "source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, "
+        "source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, dispatch_routes, row_weights, row_experts, "
         "rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, "
         "peer_mem_bytes, ffts_val";
     std::string source = std::format(R"(
@@ -58,7 +58,8 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_ubx
     __gm__ uint8_t* relay_read_index_out, __gm__ uint8_t* source_mask_out,
     __gm__ uint8_t* source_weights_out, __gm__ uint8_t* input_scales,
     __gm__ uint8_t* peer_ptrs, __gm__ uint8_t* rdma_remote_base, __gm__ uint8_t* rdma_stage_base,
-    __gm__ uint8_t* profile_out,
+    __gm__ uint8_t* profile_out, __gm__ uint8_t* dispatch_routes,
+    __gm__ uint8_t* row_weights, __gm__ uint8_t* row_experts,
     int32_t rank_idx, int32_t num_tokens, int32_t physical_ranks_per_host, int32_t backend,
     int32_t stage_block_num, int64_t peer_mem_bytes, int64_t ffts_val)
 {{
@@ -86,7 +87,7 @@ static void __instantiate_kernel() {{
                 relay_read_index_out, source_mask_out,
                 source_weights_out, input_scales,
                 peer_ptrs, rdma_remote_base, rdma_stage_base,
-                profile_out,
+                profile_out, dispatch_routes, row_weights, row_experts,
                 rank_idx, num_tokens,
                 physical_ranks_per_host, backend,
                 stage_block_num, peer_mem_bytes,
