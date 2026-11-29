@@ -1,0 +1,505 @@
+diff --git a/src/device/gm2gm/engine/rdma_backends/hns_1825_putv_ledger.h b/src/device/gm2gm/engine/rdma_backends/hns_1825_putv_ledger.h
+new file mode 100644
+index 0000000..f2a609c
+--- /dev/null
++++ b/src/device/gm2gm/engine/rdma_backends/hns_1825_putv_ledger.h
+@@ -0,0 +1,65 @@
++// Licensed under CANN Open Software License Agreement Version 2.0; see LICENSE.
++// Pure completion accounting for HNS variable-WQEBB WRs. This header performs
++// no GM publication, doorbell operation or CQ polling. Storage belongs to SHMEM.
++// Reserve records a reservation; integration must separately track published/
++// committed state before polling. Caller validates CQ owner/phase: an ancient
++// counter aliasing after 65536 WRs cannot be identified from 16 bits alone.
++#ifndef ACLSHMEM_HNS_1825_PUTV_LEDGER_H
++#define ACLSHMEM_HNS_1825_PUTV_LEDGER_H
++#include <stdint.h>
++#if defined(__NPU_ARCH__) || defined(__CCE_AICORE__) || defined(__CCE__)
++#define ACLSHMEM_LEDGER_INLINE __aicore__ inline
++#else
++#define ACLSHMEM_LEDGER_INLINE inline
++#endif
++namespace aclshmemi_putv {
++struct CompletionEntry { uint64_t endBb; bool signaled; };
++struct CompletionLedger {
++    uint64_t postedWr = 0;
++    uint64_t retiredWr = 0;
++    uint64_t postedBb = 0;
++    uint64_t retiredBb = 0;
++};
++// Leave one SQ BB empty for the invalid stop entry. An ordinal's slot cannot
++// be reused until completion retires it. Entries include unsignaled WRs.
++ACLSHMEM_LEDGER_INLINE bool Reserve(CompletionLedger& state, CompletionEntry* entries,
++                    uint32_t capacity, uint32_t sqDepth,
++                    uint32_t blocks, bool signaled) {
++    if (!entries || !capacity || capacity >= 65536U || !sqDepth ||
++        (sqDepth & (sqDepth - 1U)) || !blocks || blocks >= sqDepth ||
++        state.retiredWr > state.postedWr || state.retiredBb > state.postedBb ||
++        state.postedWr - state.retiredWr >= capacity ||
++        state.postedBb - state.retiredBb >= sqDepth ||
++        blocks >= sqDepth - (state.postedBb - state.retiredBb) ||
++        state.postedWr == UINT64_MAX || state.postedBb > UINT64_MAX - blocks)
++        return false;
++    entries[state.postedWr % capacity] = {state.postedBb + blocks, signaled};
++    ++state.postedWr;
++    state.postedBb += blocks;
++    return true;
++}
++// CQE wqe_counter identifies a WR ordinal, not a WQEBB. With fewer than 65536
++// outstanding WRs its low 16 bits resolve uniquely within the live interval.
++// Error, stale and non-signaled completions never release memory or mutate state.
++ACLSHMEM_LEDGER_INLINE bool Retire(CompletionLedger& state, const CompletionEntry* entries,
++                   uint32_t capacity, uint16_t counter, bool cqeError) {
++    if (cqeError || !entries || !capacity || capacity >= 65536U ||
++        state.retiredWr > state.postedWr || state.retiredBb > state.postedBb)
++        return false;
++    const uint64_t outstanding = state.postedWr - state.retiredWr;
++    if (!outstanding || outstanding > capacity) return false;
++    const uint16_t delta = uint16_t(counter - uint16_t(state.retiredWr));
++    if (uint64_t(delta) >= outstanding) return false;
++    const uint64_t ordinal = state.retiredWr + delta;
++    for (uint64_t wr = state.retiredWr; wr < ordinal; ++wr)
++        if (entries[wr % capacity].signaled) return false;
++    const auto entry = entries[ordinal % capacity];
++    if (!entry.signaled || entry.endBb <= state.retiredBb || entry.endBb > state.postedBb)
++        return false;
++    state.retiredWr = ordinal + 1U;
++    state.retiredBb = entry.endBb;
++    return true;
++}
++}
++#undef ACLSHMEM_LEDGER_INLINE
++#endif
+diff --git a/src/device/gm2gm/engine/rdma_backends/hns_1825_putv_wire.h b/src/device/gm2gm/engine/rdma_backends/hns_1825_putv_wire.h
+new file mode 100644
+index 0000000..960f2c4
+--- /dev/null
++++ b/src/device/gm2gm/engine/rdma_backends/hns_1825_putv_wire.h
+@@ -0,0 +1,79 @@
++// Licensed under CANN Open Software License Agreement Version 2.0; see LICENSE.
++// Wire fields follow pinned SHMEM b41a8fa HNS encoder; separate BB/WR ordinals
++// checked against TileXR dispatch-release f8ef0e5 (runtime pin 0797410).
++// TileXR reference: Copyright (c) 2026 TileXR Project. Apache-2.0;
++// see tests/putv/LICENSE.TileXR and README.md for source attribution.
++// HNS WRITE wire encoding for registered heap SGEs. No queue ownership or
++// completion semantics are supplied by this header; callers own those contracts.
++#ifndef ACLSHMEM_HNS_1825_PUTV_WIRE_H
++#define ACLSHMEM_HNS_1825_PUTV_WIRE_H
++#include <stdint.h>
++#if defined(__NPU_ARCH__) || defined(__CCE_AICORE__) || defined(__CCE__)
++#define ACLSHMEM_PUTV_INLINE __aicore__ inline
++#else
++#define ACLSHMEM_PUTV_INLINE inline
++#endif
++namespace aclshmemi_putv {
++struct HeapSge {
++    uint64_t offset;
++    uint32_t bytes;
++};
++ACLSHMEM_PUTV_INLINE uint32_t Blocks(uint32_t n) { return (48U+16U*n+63U)/64U; }
++// Logical ring decomposition only. Publishing a crossing WQE requires a
++// separately qualified HNS hardware protocol; this does not authorize submit.
++struct RingPlan {
++    uint32_t slot, firstBlocks, wrappedBlocks, stopSlot;
++    uint64_t end;
++};
++ACLSHMEM_PUTV_INLINE bool PlanRing(uint64_t producer,uint64_t retired,uint32_t depth,
++    uint32_t blocks,RingPlan& plan) {
++    if(!depth || (depth&(depth-1U)) || !blocks || blocks>=depth || retired>producer ||
++       producer-retired>=depth || blocks>=depth-(producer-retired) || producer>UINT64_MAX-blocks) return false;
++    plan.slot=uint32_t(producer&(depth-1U));
++    plan.firstBlocks=blocks<depth-plan.slot?blocks:depth-plan.slot;
++    plan.wrappedBlocks=blocks-plan.firstBlocks;
++    plan.end=producer+blocks;
++    plan.stopSlot=uint32_t(plan.end&(depth-1U));
++    return true;
++}
++template <class Buffer>
++ACLSHMEM_PUTV_INLINE void Be(Buffer& out,uint32_t at,uint64_t value,uint32_t bytes) {
++    for(uint32_t i=0;i<bytes;++i)out.SetByte(at+i,uint8_t(value>>((bytes-1U-i)*8U)));
++}
++// bbSequence is a WQEBB producer; wrSequence is an independent WRITE ordinal.
++// Buffer must provide Blocks(count)*64 writable bytes (192 bytes for eight SGEs).
++// The caller must reserve queue capacity separately before publication.
++// Keys come only from SHMEM's registered region lookup, never public SGE input.
++template <class Buffer>
++ACLSHMEM_PUTV_INLINE bool Encode(Buffer& out,const HeapSge* sges,uint32_t count,
++    uint64_t heap,uint64_t heapBytes,uint32_t lkey,uint64_t remote,uint64_t remoteBytes,
++    uint64_t remoteOffset,uint32_t rkey,uint32_t depth,uint64_t bbSequence,
++    uint64_t wrSequence,bool signal) {
++    if(!sges || (count!=1U && count!=4U && count!=8U) || !depth || (depth&(depth-1U))) return false;
++    uint64_t total=0;
++    for(uint32_t i=0;i<count;++i){
++        if(!sges[i].bytes || sges[i].offset>heapBytes || sges[i].bytes>heapBytes-sges[i].offset) return false;
++        total+=sges[i].bytes;
++    }
++    if(total>=0x80000000ULL || remoteOffset>remoteBytes || total>remoteBytes-remoteOffset ||
++       heap>UINT64_MAX-heapBytes || remote>UINT64_MAX-remoteBytes) return false;
++    for(uint32_t i=0;i<Blocks(count)*64U;++i)out.SetByte(i,0);
++    out.SetByte(0,uint8_t(0x40U|((bbSequence&depth)?0x80U:0U)));
++    out.SetByte(1,signal?0xa4U:0x24U);
++    Be(out,2,2U*count|((wrSequence&3U)<<12U),2);
++    Be(out,4,0x10000000U,4);
++    Be(out,16,signal?0x24000000U:0x04000000U,4);
++    Be(out,20,total,4);
++    Be(out,32,remote+remoteOffset,8);
++    Be(out,40,rkey,4);
++    Be(out,44,lkey&0xffffff00U,4);
++    for(uint32_t i=0;i<count;++i){
++        Be(out,48U+i*16U,heap+sges[i].offset,8);
++        Be(out,56U+i*16U,sges[i].bytes,4);
++        Be(out,60U+i*16U,(lkey&0x3fffffffU)|(i+1U==count?0x80000000U:0U),4);
++    }
++    return true;
++}
++}
++#undef ACLSHMEM_PUTV_INLINE
++#endif
+diff --git a/tests/putv/LICENSE.TileXR b/tests/putv/LICENSE.TileXR
+new file mode 100644
+index 0000000..d645695
+--- /dev/null
++++ b/tests/putv/LICENSE.TileXR
+@@ -0,0 +1,202 @@
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/tests/putv/README.md b/tests/putv/README.md
+new file mode 100644
+index 0000000..24e9bfa
+--- /dev/null
++++ b/tests/putv/README.md
+@@ -0,0 +1,22 @@
++# HNS multi-SGE accounting primitives
++
++These CPU tests exercise wire bytes and queue arithmetic, not a working device
++Put/Quiet path. No public putv API is provided yet. SHMEM-owned queue state,
++publication, CQ owner validation and mixed-operation integration remain required.
++
++Wire fields are based on SHMEM b41a8fa560b03ddfd9001052cd6002c6a28de809 (see repository
++LICENSE), checked against TileXR dispatch-release f8ef0e5fa7850c74fa206a7a3e531d1451743a0c,
++runtime pin 0797410, `third_party/TileXR/include/tilexr_rdma_wire.h`.
++TileXR reference copyright: Copyright (c) 2026 TileXR Project, Apache License 2.0.
++The accompanying LICENSE.TileXR contains that license text. The reference's
++separation of WR ordinal from WQEBB producer is retained; its no-wrap submission
++policy is not copied as a long-lived SHMEM implementation.
++
++Compile each test with C++14 and the internal header include directory:
++
++```
++g++ -std=c++14 -Wall -Wextra -Werror -Isrc/device/gm2gm/engine/rdma_backends tests/putv/wire_test.cpp -o /tmp/wire-test
++/tmp/wire-test
++g++ -std=c++14 -Wall -Wextra -Werror -Isrc/device/gm2gm/engine/rdma_backends tests/putv/ledger_test.cpp -o /tmp/ledger-test
++/tmp/ledger-test
++```
+diff --git a/tests/putv/ledger_test.cpp b/tests/putv/ledger_test.cpp
+new file mode 100644
+index 0000000..6cba48d
+--- /dev/null
++++ b/tests/putv/ledger_test.cpp
+@@ -0,0 +1,47 @@
++// CPU contract tests only: no NIC or CQ visibility model.
++#include "hns_1825_putv_ledger.h"
++#include <array>
++#include <cassert>
++using namespace aclshmemi_putv;
++static bool Same(const CompletionLedger& a,const CompletionLedger& b) {
++    return a.postedWr==b.postedWr && a.retiredWr==b.retiredWr &&
++           a.postedBb==b.postedBb && a.retiredBb==b.retiredBb;
++}
++int main() {
++    std::array<CompletionEntry,8> entries{};
++    CompletionLedger s{};
++    // Ordinary WRITE / four-SGE / eight-SGE followed by a signaled ordinary WRITE.
++    for(auto blocks:{1U,2U,3U}) assert(Reserve(s,entries.data(),8,16,blocks,false));
++    assert(Reserve(s,entries.data(),8,16,1,true));
++    assert(s.postedWr==4 && s.postedBb==7);
++    auto before=s;
++    for(auto counter:{0U,2U,4U,65535U}) {
++        assert(!Retire(s,entries.data(),8,uint16_t(counter),false)); assert(Same(s,before));
++    }
++    assert(!Retire(s,entries.data(),8,3,true)); assert(Same(s,before));
++    assert(Retire(s,entries.data(),8,3,false));
++    assert(s.retiredWr==4 && s.retiredBb==7);
++    before=s;assert(!Retire(s,entries.data(),8,3,false));assert(Same(s,before));
++    // Many SQ and ledger storage wraps, including the 16-bit CQ counter wrap.
++    for(unsigned round=0;round<22000;++round) {
++        for(unsigned b:{1U,2U}) assert(Reserve(s,entries.data(),8,16,b,false));
++        assert(Reserve(s,entries.data(),8,16,3,true));
++        assert(Retire(s,entries.data(),8,uint16_t(s.postedWr-1),false));
++        assert(s.retiredBb==s.postedBb && s.retiredWr==s.postedWr);
++    }
++    s={65535,65535,100,100};
++    assert(Reserve(s,entries.data(),8,16,2,true));
++    assert(Reserve(s,entries.data(),8,16,3,true));
++    before=s;assert(!Retire(s,entries.data(),8,0,false));assert(Same(s,before));
++    assert(Retire(s,entries.data(),8,65535,false));assert(s.retiredBb==102);
++    assert(Retire(s,entries.data(),8,0,false));assert(s.retiredBb==105);
++    s={};
++    for(unsigned i=0;i<5;++i) assert(Reserve(s,entries.data(),8,16,3,true));
++    before=s;auto saved=entries;
++    assert(!Reserve(s,entries.data(),8,16,1,true));assert(Same(s,before));
++    for(unsigned i=0;i<8;++i)assert(entries[i].endBb==saved[i].endBb && entries[i].signaled==saved[i].signaled);
++    s={};for(unsigned i=0;i<8;++i)assert(Reserve(s,entries.data(),8,32,1,true));
++    before=s;assert(!Reserve(s,entries.data(),8,32,1,true));assert(Same(s,before));
++    s={UINT64_MAX,UINT64_MAX,0,0};before=s;
++    assert(!Reserve(s,entries.data(),8,16,1,true));assert(Same(s,before));
++}
+diff --git a/tests/putv/wire_test.cpp b/tests/putv/wire_test.cpp
+new file mode 100644
+index 0000000..32a5551
+--- /dev/null
++++ b/tests/putv/wire_test.cpp
+@@ -0,0 +1,54 @@
++#include "hns_1825_putv_wire.h"
++#include <array>
++#include <cassert>
++struct Buffer {
++ std::array<uint8_t,192> b{};
++ void SetByte(unsigned i,uint8_t v){b.at(i)=v;}
++ uint64_t Get(unsigned i,unsigned n){uint64_t v=0;while(n--)v=(v<<8)|b.at(i++);return v;}
++};
++int main(){
++ using namespace aclshmemi_putv;
++ HeapSge s[8];for(unsigned i=0;i<8;++i)s[i]={uint64_t(i)*1024,128};
++ for(unsigned n:{1U,4U,8U})for(unsigned bb:{0U,7U,8U,15U,16U}){
++  Buffer b;
++  assert(Encode(b,s,n,0x100000000ULL,16384,0x12345678,0x200000000ULL,16384,512,0x76543210,8,bb,3,true));
++  assert(Blocks(n)==(n==1?1U:n==4?2U:3U));
++  assert(b.Get(0,1)==(0x40U|((bb&8)?0x80U:0U)));
++  assert(b.Get(2,2)==(0x3000U|n*2));assert(b.Get(20,4)==n*128);
++  for(unsigned i=0;i<n;++i){assert(b.Get(48+i*16,8)==0x100000000ULL+i*1024);assert((b.Get(60+i*16,4)>>31)==(i+1==n));}
++ }
++ RingPlan plan{};
++ for(uint64_t producer=0;producer<128;++producer)for(unsigned blocks=1;blocks<=3;++blocks){
++  assert(PlanRing(producer,producer,8,blocks,plan));
++  assert(plan.firstBlocks+plan.wrappedBlocks==blocks && plan.end==producer+blocks);
++  assert(plan.stopSlot==(producer+blocks)%8);
++ }
++ assert(!PlanRing(7,0,8,1,plan));assert(!PlanRing(8,9,8,1,plan));
++ assert(!PlanRing(UINT64_MAX,UINT64_MAX,8,1,plan));
++ Buffer golden;
++ assert(Encode(golden,s,1,0x100000000ULL,16384,0x12345678,0x200000000ULL,16384,512,0x76543210,8,0,0,true));
++ const std::array<uint8_t,64> expected={
++  0x40,0xa4,0,2,0x10,0,0,0,0,0,0,0,0,0,0,0,
++  0x24,0,0,0,0,0,0,0x80,0,0,0,0,0,0,0,0,
++  0,0,0,2,0,0,2,0,0x76,0x54,0x32,0x10,0x12,0x34,0x56,0,
++  0,0,0,1,0,0,0,0,0,0,0,0x80,0x92,0x34,0x56,0x78};
++ for(unsigned i=0;i<64;++i)assert(golden.b[i]==expected[i]);
++ Buffer unsignaled;
++ assert(Encode(unsignaled,s,4,0x100000000ULL,16384,0x12345678,0x200000000ULL,16384,512,0x76543210,8,7,2,false));
++ assert(unsignaled.Get(1,1)==0x24 && unsignaled.Get(16,4)==0x04000000);
++ assert(unsignaled.Get(2,2)==0x2008 && unsignaled.Get(0,1)==0x40);
++ Buffer b;assert(!Encode(b,s,2,0,16384,0,0,16384,0,0,8,0,0,true));
++ s[7].offset=16380;assert(!Encode(b,s,8,0,16384,0,0,16384,0,0,8,0,0,true));
++ // Rejection must leave the complete output buffer unchanged.
++ for(unsigned which=0;which<5;++which) {
++  HeapSge bad{0,128}; Buffer out;out.b.fill(0x5a);const auto saved=out.b;
++  uint64_t heap=0,remote=0,remoteBytes=16384,offset=0;
++  if(which==0)bad.bytes=0;
++  if(which==1)bad.bytes=0x80000000U;
++  if(which==2)heap=UINT64_MAX-1;
++  if(which==3)remote=UINT64_MAX-1;
++  if(which==4)offset=16380;
++  assert(!Encode(out,&bad,1,heap,16384,0,remote,remoteBytes,offset,0,8,0,0,true));
++  assert(out.b==saved);
++ }
++}
