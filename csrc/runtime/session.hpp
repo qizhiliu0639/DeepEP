@@ -160,6 +160,7 @@ private:
     std::string ubx_dispatch_signature_;
     uint32_t low_latency_cores_ = 0;
     bool ubx_tilexr_ = false;
+    void* tilexr_source_ = nullptr;
 #ifdef DEEPEP_BUILD_TILEXR_RDMA
     std::unique_ptr<TileXR::TileXRRDMATransport> tilexr_transport_;
 #endif

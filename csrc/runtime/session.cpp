@@ -251,6 +251,21 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             }
         }
         const auto mode = mpi ? ACLSHMEMX_INIT_WITH_MPI : ACLSHMEMX_INIT_WITH_DEFAULT;
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+        if (ubx_tilexr_) {
+            // Register the ordinary owner allocation with TileXR. SHMEM maps the
+            // same backing as a fixed MTE prefix; that alias is not an RDMA MR.
+            check(aclrtMalloc(&tilexr_source_, allocation_bytes, ACL_MEM_MALLOC_HUGE_ONLY), "TileXR owner HBM allocation");
+            aclshmemx_buffer_desc_t descriptor{};
+            descriptor.addr = tilexr_source_;
+            descriptor.size = allocation_bytes;
+            attr.local_mem_size = 0;
+            init_attempted = true;
+            check(aclshmemx_init_attr_with_buffers(mode, &attr, &descriptor, 1), "TileXR MTE external buffer initialization");
+            runtime_started = true;
+            workspace_ = aclshmemx_get_buffer_ptr(tilexr_source_);
+        } else
+#endif
         if (use_1g_huge_pages_) {
             allocate_huge_workspace(allocation_bytes);
             aclshmemx_buffer_optional_attr_t optional{};
@@ -286,7 +301,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         init_trace(rank, "workspace memset enter");
         check(aclrtMemset(workspace_, allocation_bytes, 0, allocation_bytes), "aclrtMemset");
         init_trace(rank, "workspace memset return");
-        if (staging_bytes) ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
+        if (staging_bytes) ll_rdma_stage_ = static_cast<uint8_t*>(ubx_tilexr_ ? tilexr_source_ : workspace_) + workspace_bytes;
         if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }
@@ -298,13 +313,19 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         closed_ = false;
     } catch (...) {
         const auto original_error = std::current_exception();
-        if (runtime_started && !use_1g_huge_pages_ && workspace_ != nullptr) {
+        if (runtime_started && !use_1g_huge_pages_ && !ubx_tilexr_ && workspace_ != nullptr) {
             aclshmem_free(workspace_);
             workspace_ = nullptr;
         }
         if (!init_attempted || (runtime_started && aclshmem_finalize() == 0)) {
             try {
                 release_huge_workspace();
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+                if (tilexr_source_) {
+                    check(aclrtFree(tilexr_source_), "TileXR owner HBM cleanup");
+                    tilexr_source_ = nullptr;
+                }
+#endif
                 occupied = false;
             } catch (...) {
                 // Retain the process reservation if a caller-owned mapping cannot be released.
@@ -529,7 +550,7 @@ void Session::init_tilexr_rdma(const TileXRAllGather& all_gather, uint32_t qp_co
     check(tilexr_transport_->Init(options), "TileXR RDMA init");
     check(tilexr_transport_->ConfigureQps(qp_count), "TileXR QP setup");
     TileXRRDMAMemHandle handle = 0;
-    check(tilexr_transport_->Register(workspace_, allocation_bytes_, &handle), "TileXR heap registration");
+    check(tilexr_transport_->Register(tilexr_source_, allocation_bytes_, &handle), "TileXR heap registration");
     std::vector<TileXRRDMADeviceView> views(size_t(world_) * qp_count);
     for (int peer = 0; peer < world_; ++peer) {
         if (peer == rank_) continue;
@@ -579,7 +600,7 @@ void Session::close(bool host_coordinated)
         }
     }
 #endif
-    if (workspace_ != nullptr && !use_1g_huge_pages_) {
+    if (workspace_ != nullptr && !use_1g_huge_pages_ && !ubx_tilexr_) {
         aclshmem_free(workspace_);
         workspace_ = nullptr;
     }
@@ -590,6 +611,12 @@ void Session::close(bool host_coordinated)
         check(status, "aclshmem_finalize (restart the distributed job)");
     }
     workspace_ = nullptr;
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+    if (tilexr_source_) {
+        check(aclrtFree(tilexr_source_), "TileXR owner HBM free after SHMEM finalize");
+        tilexr_source_ = nullptr;
+    }
+#endif
     try {
         release_huge_workspace();
     } catch (...) {

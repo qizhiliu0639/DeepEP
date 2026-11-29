@@ -9,7 +9,7 @@ def test_tilexr_session_lifecycle(tmp_path):
     shutil.copytree(root / 'tests/runtime/stubs', tmp_path / 'stubs')
     acl = tmp_path / 'stubs/acl/acl.h'
     acl.write_text(acl.read_text() + '''
-constexpr int ACL_MEM_MALLOC_HUGE_FIRST=0, ACL_MEMCPY_HOST_TO_DEVICE=1;
+constexpr int ACL_MEM_MALLOC_HUGE_FIRST=0, ACL_MEM_MALLOC_HUGE_ONLY=2, ACL_MEMCPY_HOST_TO_DEVICE=1;
 int aclrtMalloc(void**,size_t,int); int aclrtFree(void*);
 int aclrtMemcpy(void*,size_t,const void*,size_t,int); int aclrtSynchronizeDevice();
 ''')
@@ -28,14 +28,24 @@ inline LlPlatformCores query_ll_core_config(){return {};}}
     base = base.replace('int main(', 'int original_main(')
     pos = base.rfind('}')
     base = base[:pos] + 'return 0;\n' + base[pos:]
+    base = base.replace('int aclshmemx_init_attr_with_buffers(', 'int unused_init_attr_with_buffers(')
     source = tmp_path / 'native.cpp'
     source.write_text(base + r'''
 #include "rdma/tilexr_rdma_transport.h"
 #include <cstring>
-int registrations=0,shutdowns=0,view_frees=0, config_failure=0;
+int registrations=0,shutdowns=0,view_frees=0, config_failure=0,owner_frees=0;
 size_t registered_bytes=0;
-int aclrtMalloc(void** p,size_t bytes,int){*p=std::malloc(bytes);return 0;}
-int aclrtFree(void* p){assert(shutdowns);++view_frees;std::free(p);return 0;}
+int aclrtMalloc(void** p,size_t bytes,int policy){
+ if(policy==ACL_MEM_MALLOC_HUGE_ONLY){assert(bytes==expected_bytes);*p=source_address;}
+ else {*p=std::malloc(bytes);}return 0;}
+int aclshmemx_init_attr_with_buffers(int,aclshmemx_init_attr_t* attr,const aclshmemx_buffer_desc_t* d,size_t n){
+ assert(n==1 && d->addr==source_address && d->size==expected_bytes && !d->optional_attr);
+ assert(attr->n_pes==16 && attr->local_mem_size==0 && attr->option_attr.data_op_engine_type==ACLSHMEM_DATA_OP_MTE);
+ initialized=2;huge_registered=true;return 0;
+}
+int aclrtFree(void* p){
+ if(p==source_address){assert(finalized && initialized==0);++owner_frees;}
+ else{assert(shutdowns);++view_frees;std::free(p);}return 0;}
 int aclrtMemcpy(void* p,size_t,const void* q,size_t n,int){std::memcpy(p,q,n);return 0;}
 int aclrtSynchronizeDevice(){return 0;}
 namespace TileXR {
@@ -45,7 +55,7 @@ TileXRRDMATransport::TileXRRDMATransport(std::unique_ptr<RdmaProvider> p):provid
 TileXRRDMATransport::~TileXRRDMATransport()=default;
 int TileXRRDMATransport::Init(const RdmaOptions& o){options_=o;return 0;}
 int TileXRRDMATransport::ConfigureQps(uint32_t n){assert(n==16);return 0;}
-int TileXRRDMATransport::Register(void* p,size_t n,TileXRRDMAMemHandle* h){assert(p==&storage);registered_bytes=n;++registrations;*h=1;return 0;}
+int TileXRRDMATransport::Register(void* p,size_t n,TileXRRDMAMemHandle* h){assert(p==source_address && p!=symmetric_address);registered_bytes=n;++registrations;*h=1;return 0;}
 int TileXRRDMATransport::DeviceViews(TileXRRDMAMemHandle,int,TileXRRDMADeviceView* v,uint32_t n){
  for(unsigned i=0;i<n;++i){v[i].version=TILEXR_RDMA_DEVICE_VERSION;v[i].queue.pendingCapacity=4096;}return 0;}
 int TileXRRDMATransport::Shutdown(){assert(frees==0);++shutdowns;return 0;}
@@ -60,6 +70,8 @@ int main(int argc,char** argv){
  assert(session.rank()==global_rank && session.world()==32);
  assert(session.shmem_peer_rank(global_rank)==global_rank%16);
  fails([&]{session.shmem_peer_rank(global_rank<16?16:0);});
+ assert(session.workspace()==symmetric_address);
+ assert(session.ll_rdma_stage()==static_cast<char*>(source_address)+(8ULL<<30)+(2ULL<<20));
  assert(qp_count==0); // SHMEM init double also asserts MTE-only.
  auto gather=[&](const void* p,size_t n,void* output){
    for(int i=0;i<32;++i)std::memcpy(static_cast<char*>(output)+i*n,p,n);
@@ -73,7 +85,7 @@ int main(int argc,char** argv){
    session.init_tilexr_rdma(gather,16);assert(session.ubx_tilexr_views());
    assert(registered_bytes==expected_bytes && registrations==1);
  }
- session.close(true);assert(frees==1 && finalized==1);
+ session.close(true);assert(frees==0 && finalized==1 && owner_frees==1);
  assert(view_frees==((mode=="normal" || mode=="server1")?1:0));
 }
 ''')
