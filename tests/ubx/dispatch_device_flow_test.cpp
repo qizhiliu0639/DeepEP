@@ -107,4 +107,28 @@ void check(){
     }
     assert(comm::payloadWrites==expectedWrites);
 }
-int main(){if constexpr(M>=256){check<true,true,false>();return 0;}check<true,true,false,1>();check<true,true,false>();check<false,false,false>();check<true,false,true>();}
+// A single stale flag word must reject a token, including the last fragment.
+// Compacted task indices retain their input order for both ready and pending.
+void check_flag_compaction() {
+    for(uint32_t fragments : {1U,8U,16U,31U}) {
+        const uint32_t words=fragments*8;
+        for(uint32_t tasks=1;tasks<=8;++tasks) {
+            std::vector<uint32_t> flags(8*words+64,17U);
+            uint32_t ids[64]{},ready[64]{},waiting[64]{},count[8]{};
+            for(uint32_t i=0;i<tasks;++i)ids[i]=71-i*3;
+            for(uint32_t bad=0;bad<words;++bad) {
+                for(uint32_t t=0;t<tasks;++t)
+                    if(t%2==0)flags[t*words+bad]=16;
+                const auto nr=ubx::planning::CompactReceiverReady(flags.data(),words,tasks,17,
+                    ids,ready,waiting,count);
+                assert(nr==tasks/2 && count[0]==nr);
+                for(uint32_t i=0;i<nr;++i)assert(ready[i]==ids[2*i+1]);
+                for(uint32_t i=0;i<tasks-nr;++i)assert(waiting[i]==ids[2*i]);
+                for(uint32_t t=0;t<tasks;++t)flags[t*words+bad]=17;
+            }
+            assert(ubx::planning::CompactReceiverReady(flags.data(),words,tasks,17,
+                ids,ready,waiting,count)==tasks);
+        }
+    }
+}
+int main(){check_flag_compaction();if constexpr(M>=256){check<true,true,false>();return 0;}check<true,true,false,1>();check<true,true,false>();check<false,false,false>();check<true,false,true>();}

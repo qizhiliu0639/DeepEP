@@ -16,6 +16,15 @@ __aicore__ inline void ReadBytes(__ubuf__ uint8_t* dst, __gm__ uint8_t* src, uin
     asc_copy_gm2ub_align(dst, src, 1U, bytes, 0U, 0U, false,
         asc_load_l2_cache_mode::NOTALLOC_CLEAN, bytes, uint32_t(Align(bytes, 32)));
 }
+// Product Dispatch uses these exact strides for its fragmented wire format.
+__aicore__ inline void ReadTokenFlags(__ubuf__ uint8_t* dst,__gm__ uint8_t* src,uint32_t fragments) {
+    asc_copy_gm2ub_align(dst,src+480U,fragments,32U,0U,0U,false,
+        asc_load_l2_cache_mode::NOTALLOC_CLEAN,512U,32U);
+}
+__aicore__ inline void ReadTokenPayload(__ubuf__ uint8_t* dst,__gm__ uint8_t* src,uint32_t fragments) {
+    asc_copy_gm2ub_align(dst,src,fragments,480U,0U,0U,false,
+        asc_load_l2_cache_mode::NOTALLOC_CLEAN,512U,480U);
+}
 __aicore__ inline void ReadFence() {
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID7);
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID7);

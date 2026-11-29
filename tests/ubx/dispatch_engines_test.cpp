@@ -34,9 +34,18 @@ struct RecvIO {
     bool live[16]{},loaded[16]{};
     uint32_t batches=0,rows=0;
     planning::ReceiveTask Task(uint32_t i) {return tasks[i];}
-    bool Ready(const planning::ReceiveTask& t,uint32_t epoch) {
-        assert(epoch==7);return ++polls[t.sourceToken]>t.sourceToken%4;
+    uint32_t ready[8]{},waiting[8]{};
+    uint32_t CheckReady(const uint32_t* indices,uint32_t n,uint32_t epoch) {
+        assert(epoch==7 && n<=8);uint32_t nr=0,nw=0;
+        for(uint32_t i=0;i<n;++i) {
+            auto t=Task(indices[i]);
+            if(++polls[t.sourceToken]>t.sourceToken%4)ready[nr++]=indices[i];
+            else waiting[nw++]=indices[i];
+        }
+        return nr;
     }
+    uint32_t ReadyIndex(uint32_t i) {return ready[i];}
+    uint32_t WaitingIndex(uint32_t i) {return waiting[i];}
     void AcquireGroup(uint32_t g) {live[g]=false;}
     void Load(const planning::ReceiveTask& t,uint32_t s) {
         assert(!live[s/4]); loaded[s]=true;owner[s]=t.sourceToken;

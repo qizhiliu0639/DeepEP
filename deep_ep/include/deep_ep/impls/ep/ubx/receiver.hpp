@@ -9,46 +9,45 @@
 #define DEEPEP_UBX_RECV_INLINE inline
 #endif
 namespace deep_ep::ubx {
-// pending/next are disjoint task-count-sized lists. IO.Ready compares all
-// fragment flags against epoch, never treats a historic nonzero flag as ready.
-// AcquireGroup waits the previous batch using ALL slots of that group, even
-// when the previous batch was short. CopyoutBatch starts the output writes;
-// RecordGroup records completion after its last tensor write. Finish drains.
+// Each check samples up to eight tasks and returns two compact index lists.
+// Copyout groups own their UB slots through the final MTE3 completion event.
+// WaitLoad fences all loads issued for the group, not just one token channel.
+template<uint32_t Batch,class IO>
+DEEPEP_UBX_RECV_INLINE void CopyReceiverGroup(IO& io,const uint32_t* ready,
+    uint32_t group,uint32_t count) {
+    io.AcquireGroup(group);
+    for(uint32_t b=0;b<count;++b)io.Load(io.Task(ready[b]),group*Batch+b);
+    io.WaitLoad(group*Batch+count-1);
+    io.CopyoutBatch(ready,group*Batch,count);
+    io.RecordGroup(group);
+}
 template<uint32_t Slots, uint32_t Batch, class IO, class Indices>
-DEEPEP_UBX_RECV_INLINE void RunReceiver(IO& io, uint32_t count, uint32_t epoch,
-                                        Indices pending, Indices next) {
-    static_assert(Batch > 0 && Batch <= 4 && Slots >= Batch && Slots <= 16);
-    constexpr uint32_t groups = (Slots + Batch - 1) / Batch;
-    uint32_t remaining = count, sequence = 0;
-    for (uint32_t i = 0; i < count; ++i) pending[i] = i;
-    while (remaining) {
-        uint32_t waiting = 0, ready[Batch], n = 0;
-        for (uint32_t i = 0; i < remaining; ++i) {
-            const uint32_t index = pending[i];
-            if (!io.Ready(io.Task(index), epoch)) { next[waiting++] = index; continue; }
-            ready[n++] = index;
-            const uint32_t available = Slots - (sequence % groups) * Batch;
-            const uint32_t capacity = available < Batch ? available : Batch;
-            if (n != capacity && i + 1 != remaining) continue;
-            const uint32_t group = sequence++ % groups;
-            io.AcquireGroup(group);
-            for (uint32_t b = 0; b < n; ++b) io.Load(io.Task(ready[b]), group * Batch + b);
-            for (uint32_t b = 0; b < n; ++b) io.WaitLoad(group * Batch + b);
-            io.CopyoutBatch(ready, group * Batch, n);
-            io.RecordGroup(group);
-            n = 0;
+DEEPEP_UBX_RECV_INLINE void RunReceiver(IO& io,uint32_t count,uint32_t epoch,
+    Indices pending,Indices next) {
+    static_assert(Batch>0 && Batch<=4 && Slots>=Batch && Slots<=16);
+    constexpr uint32_t groups=(Slots+Batch-1)/Batch;
+    uint32_t remaining=count,sequence=0;
+    for(uint32_t i=0;i<count;++i)pending[i]=i;
+    while(remaining) {
+        uint32_t waiting=0;
+        for(uint32_t first=0;first<remaining;first+=8) {
+            const uint32_t samples=remaining-first<8?remaining-first:8;
+            const uint32_t readyCount=io.CheckReady(pending+first,samples,epoch);
+            for(uint32_t i=0;i<samples-readyCount;++i)next[waiting++]=io.WaitingIndex(i);
+            uint32_t consumed=0;
+            while(consumed<readyCount) {
+                const uint32_t group=sequence++%groups;
+                const uint32_t available=Slots-group*Batch;
+                const uint32_t capacity=available<Batch?available:Batch;
+                const uint32_t n=readyCount-consumed<capacity?readyCount-consumed:capacity;
+                uint32_t ready[Batch];
+                for(uint32_t i=0;i<n;++i)ready[i]=io.ReadyIndex(consumed+i);
+                CopyReceiverGroup<Batch>(io,ready,group,n);
+                consumed+=n;
+            }
         }
-        // A ready short batch may precede a final not-ready task.
-        if (n) {
-            const uint32_t group = sequence++ % groups;
-            io.AcquireGroup(group);
-            for (uint32_t b = 0; b < n; ++b) io.Load(io.Task(ready[b]), group * Batch + b);
-            for (uint32_t b = 0; b < n; ++b) io.WaitLoad(group * Batch + b);
-            io.CopyoutBatch(ready, group * Batch, n);
-            io.RecordGroup(group);
-        }
-        remaining = waiting;
-        auto old = pending; pending = next; next = old;
+        remaining=waiting;
+        auto old=pending;pending=next;next=old;
     }
     io.Finish();
 }

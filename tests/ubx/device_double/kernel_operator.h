@@ -44,9 +44,10 @@ inline void asc_sync_wait(int from,int to,event_t event){
 }
 enum class asc_load_l2_cache_mode{NOTALLOC_CLEAN};
 enum class asc_store_l2_cache_mode{NOTALLOC_CLEAN};
-inline void asc_copy_gm2ub_align(uint8_t* d,uint8_t* s,unsigned,unsigned n,
-    unsigned,unsigned,bool,asc_load_l2_cache_mode,unsigned,unsigned){
-    std::lock_guard<std::mutex> g(dmaMutex);std::memcpy(d,s,n);
+inline void asc_copy_gm2ub_align(uint8_t* d,uint8_t* s,unsigned blocks,unsigned n,
+    unsigned,unsigned,bool,asc_load_l2_cache_mode,unsigned srcStride,unsigned dstStride){
+    std::lock_guard<std::mutex> g(dmaMutex);
+    for(unsigned i=0;i<blocks;++i)std::memcpy(d+i*dstStride,s+i*srcStride,n);
 }
 inline void asc_copy_ub2gm_align(uint8_t* d,uint8_t* s,unsigned,unsigned n,
     asc_store_l2_cache_mode,unsigned,unsigned){

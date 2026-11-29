@@ -6,6 +6,7 @@
 #include <deep_ep/impls/ep/ubx/local_sender.hpp>
 #include <deep_ep/impls/ep/ubx/relay.hpp>
 #include <deep_ep/impls/ep/ubx/receiver.hpp>
+#include <deep_ep/impls/ep/ubx/planning/receiver_ready.hpp>
 #include <deep_ep/impls/ep/ubx/route_sync.hpp>
 #include <deep_ep/impls/ep/ubx/planning/tasks.hpp>
 #include <deep_ep/impls/ep/ubx/planning/vector_plan.hpp>
@@ -296,12 +297,30 @@ template<class T> struct DeviceDispatch {
             const uint32_t v=d.Indices()[i];
             return {expert,source,v/T::TopK,v%T::TopK,uint64_t(start)+i};
         }
-        __aicore__ inline bool Ready(const planning::ReceiveTask& t,uint32_t e) {
-            return d.ReadyAt(d.bank+layout.RecvOffset(expert,source,t.sourceToken),token.localTokenStride,e);
+        static constexpr uint32_t FlagBytes=planning::ReceiverSampleTasks*(token.localTokenStride/512U)*32U;
+        static_assert(FlagBytes+4U*256U<=T::WorkBytes-T::PlanBytes, "receiver sample workspace exceeds Raw");
+        // Four padded register buffers after the samples; Raw has at least
+        // payloadBytes+4096 bytes, and eight flag samples use <= payload+512.
+        __aicore__ inline __ubuf__ uint32_t* SampleIndices() {return reinterpret_cast<__ubuf__ uint32_t*>(d.Raw()+FlagBytes);}
+        __aicore__ inline __ubuf__ uint32_t* ReadyIndices() {return SampleIndices()+64;}
+        __aicore__ inline __ubuf__ uint32_t* WaitingIndices() {return SampleIndices()+128;}
+        __aicore__ inline uint32_t ReadyIndex(uint32_t i) {return ReadyIndices()[i];}
+        __aicore__ inline uint32_t WaitingIndex(uint32_t i) {return WaitingIndices()[i];}
+        template<class P> __aicore__ inline uint32_t CheckReady(P indices,uint32_t n,uint32_t e) {
+            constexpr uint32_t fragments=token.localTokenStride/512U;
+            for(uint32_t i=0;i<n;++i) {
+                SampleIndices()[i]=indices[i];
+                const auto task=Task(indices[i]);
+                ReadTokenFlags(d.Raw()+i*fragments*32U,
+                    d.view.local_ptr()+d.bank+layout.RecvOffset(expert,source,task.sourceToken),fragments);
+            }
+            ReadFence();
+            return planning::CompactReceiverReady(reinterpret_cast<__ubuf__ uint32_t*>(d.Raw()),
+                fragments*8U,n,e,SampleIndices(),ReadyIndices(),WaitingIndices(),SampleIndices()+192);
         }
         __aicore__ inline void AcquireGroup(uint32_t g) {d.AcquireSlot(g%8);}
         __aicore__ inline void Load(const planning::ReceiveTask& t,uint32_t s) {
-            ReadBytes(d.Slot(s),d.view.local_ptr()+d.bank+layout.RecvOffset(expert,source,t.sourceToken),token.localTokenStride);
+            ReadTokenPayload(d.Slot(s),d.view.local_ptr()+d.bank+layout.RecvOffset(expert,source,t.sourceToken),token.localTokenStride/512U);
         }
         __aicore__ inline void WaitLoad(uint32_t) {ReadFence();}
         __aicore__ inline void CopyoutBatch(const uint32_t* indices,uint32_t base,uint32_t n) {
@@ -321,18 +340,14 @@ template<class T> struct DeviceDispatch {
         ClearPacket(aux,T::OutputAuxStride);
         auto input=reinterpret_cast<__ubuf__ uint32_t*>(Slot(slot));
         for(uint32_t i=0;i<token.scaleBytes/4;++i)
-            reinterpret_cast<__ubuf__ uint32_t*>(aux)[i]=input[WireByte(token.scaleOffset+i*4)/4];
+            reinterpret_cast<__ubuf__ uint32_t*>(aux)[i]=input[token.scaleOffset/4+i];
         for(uint32_t k=0;k<T::TopK;++k)
-            reinterpret_cast<__ubuf__ uint32_t*>(aux+weightOffset)[k]=input[WireByte(token.weightOffset+k*4)/4];
+            reinterpret_cast<__ubuf__ uint32_t*>(aux+weightOffset)[k]=input[token.weightOffset/4+k];
         auto row=reinterpret_cast<__ubuf__ uint32_t*>(aux+identityOffset);
         row[0]=t.sourceRank;row[1]=t.sourceToken;row[2]=t.topkIndex;
         reinterpret_cast<__ubuf__ uint32_t*>(aux+expertOffset)[0]=rank*T::ExpertsPerRank+t.localExpert;
         ScalarPublish();
-        uint32_t copied=0;
-        while(copied<token.hiddenBytes) {
-            uint32_t n=token.hiddenBytes-copied;if(n>480-copied%480)n=480-copied%480;
-            WriteBytes(output+t.outputRow*token.hiddenBytes+copied,Slot(slot)+WireByte(copied),n);copied+=n;
-        }
+        WriteBytes(output+t.outputRow*token.hiddenBytes,Slot(slot),token.hiddenBytes);
         if constexpr(T::Prequantized)
             WriteBytes(outputScales+t.outputRow*token.scaleBytes,aux,token.scaleBytes);
         WriteBytes(rowWeights+t.outputRow*T::TopK*4,aux+weightOffset,T::TopK*4);
