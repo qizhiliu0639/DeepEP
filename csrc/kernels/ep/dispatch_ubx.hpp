@@ -23,7 +23,7 @@ static void launch_dispatch_ubx(
     const int& num_experts, const int& num_vec_cores, const int& num_ub_bytes,
     const int& num_ranks_per_group, const bool& prequantized,
     const bool& dedup, const bool& rdma,
-    void* stream, const ubx::UBXDispatchConfig& config) {
+    void* stream, const ubx::UBXDispatchConfig& config, void* tilexr_views = nullptr) {
     (void)num_ranks_per_group; (void)dedup; (void)rdma;
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
@@ -43,7 +43,7 @@ static void launch_dispatch_ubx(
         "send_counts_out, token_type_out, destination_index_out, relay_read_index_out, source_mask_out, "
         "source_weights_out, input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out, dispatch_routes, row_weights, row_experts, "
         "rank_idx, num_tokens, physical_ranks_per_host, backend, stage_block_num, "
-        "peer_mem_bytes, ffts_val";
+        "peer_mem_bytes, ffts_val, tilexr_views";
     std::string source = std::format(R"(
 #include <deep_ep/impls/ep/ubx/dispatch.hpp>
 #include <deep_ep/layout/ep/ubx/traits.hpp>
@@ -61,7 +61,7 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_ubx
     __gm__ uint8_t* profile_out, __gm__ uint8_t* dispatch_routes,
     __gm__ uint8_t* row_weights, __gm__ uint8_t* row_experts,
     int32_t rank_idx, int32_t num_tokens, int32_t physical_ranks_per_host, int32_t backend,
-    int32_t stage_block_num, int64_t peer_mem_bytes, int64_t ffts_val)
+    int32_t stage_block_num, int64_t peer_mem_bytes, int64_t ffts_val, __gm__ uint8_t* tilexr_views)
 {{
     ubx::dispatch_body<ubx::UBXDispatchTraits<{}>>({});
 }}
@@ -72,6 +72,7 @@ static void __instantiate_kernel() {{
 )", shape, call_args);
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
+    if(tilexr_views) source = "#define DEEPEP_UBX_TILEXR_RDMA 1\n" + source;
     const auto kernel = jit->compile("dispatch_ubx", source, options);
 
     // Launch. One explicit parameter per kernel argument.
@@ -91,7 +92,7 @@ static void __instantiate_kernel() {{
                 rank_idx, num_tokens,
                 physical_ranks_per_host, backend,
                 stage_block_num, peer_mem_bytes,
-                ffts_val);
+                ffts_val, tilexr_views);
 }
 
 

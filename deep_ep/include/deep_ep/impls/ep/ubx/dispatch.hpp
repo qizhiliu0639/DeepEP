@@ -15,6 +15,10 @@ namespace deep_ep::ubx {
 template<class T> struct DeviceDispatch {
     comm::TransportView view;
     UBXTransportAdapter transport;
+#ifdef DEEPEP_UBX_TILEXR_RDMA
+    const __gm__ TileXRRDMADeviceView* nativeViews=nullptr;
+    AscendC::LocalTensor<uint8_t> nativeScratch;
+#endif
     __ubuf__ uint8_t *routes, *work, *slots, *sdk;
     __gm__ uint8_t *x, *ids, *weights, *scales;
     __gm__ uint8_t *output, *outputScales, *expertCounts, *sendCounts;
@@ -360,7 +364,12 @@ template<class T> struct DeviceDispatch {
         // can race a previous remote writer while resetting its core controls.
         BankEpoch::WaitReusable<T::EP>(*this,epoch,0,1);
         WriteWord(layout.EpochOffset(core),epoch);
+#ifdef DEEPEP_UBX_TILEXR_RDMA
+        transport.Init(view,T::MaxPacketBytes,nativeScratch,nativeViews,
+            core<T::RemoteSendCores?core%T::RemoteSendCoresPerGroup:15U);
+#else
         transport.Init(view,T::MaxPacketBytes,sdk);
+#endif
         if(core<T::RemoteSendCores) {
             PrepareOwnRoute();
             PublishLocalRoutes();
@@ -412,7 +421,7 @@ __aicore__ inline void dispatch_body(
     __gm__ uint8_t* rdma_stage_base,__gm__ uint8_t* profile,
     __gm__ uint8_t* dispatchRoutes,__gm__ uint8_t* rowWeights,__gm__ uint8_t* rowExperts,
     int32_t rank,int32_t bs,int32_t ranksPerHost,int32_t backend,int32_t stageBlocks,
-    int64_t peerBytes,int64_t ffts) {
+    int64_t peerBytes,int64_t ffts, __gm__ uint8_t* tilexrViews=nullptr) {
     (void)profile;util_set_ffts_config(uint64_t(ffts));
     AscendC::TPipe pipe;AscendC::TBuf<AscendC::QuePosition::VECCALC> buffer;
     pipe.InitBuffer(buffer,T::UbBytes);auto ub=buffer.template Get<uint8_t>();
@@ -423,6 +432,12 @@ __aicore__ inline void dispatch_body(
     view.rank=rank;view.num_ranks=T::EP;view.ranks_per_host=ranksPerHost;
     view.stage_block_num=stageBlocks;view.backend=backend;view.peer_mem_bytes=peerBytes;
     DeviceDispatch<T> d{};
+#ifdef DEEPEP_UBX_TILEXR_RDMA
+    d.nativeViews=reinterpret_cast<const __gm__ TileXRRDMADeviceView*>(tilexrViews);
+    d.nativeScratch=ub[T::RoutesBytes+T::WorkBytes+T::TokensBytes];
+#else
+    (void)tilexrViews;
+#endif
     d.view=view;d.routes=base;d.work=base+T::RoutesBytes;
     d.slots=d.work+T::WorkBytes;d.sdk=d.slots+T::TokensBytes;
     d.x=x;d.ids=ids;d.weights=weights;d.scales=scales;

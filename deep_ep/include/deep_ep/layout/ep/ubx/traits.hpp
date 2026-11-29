@@ -46,7 +46,11 @@ struct UBXDispatchTraits {
         OutputAuxStride=Align(token.scaleBytes,32)+Align(uint64_t(TopK)*4U,32)+32U+
             Align(uint64_t(TopK)*8U,32)+32U,
         TokensBytes=WireTokensBytes+uint64_t(RecvSlots)*OutputAuxStride,
+#ifdef DEEPEP_UBX_TILEXR_RDMA
+        SdkScratchBytes=37440U,
+#else
         SdkScratchBytes=(128U*1024U/MaxPacketBytes+1U)*128U,
+#endif
         UbBytes=RoutesBytes+WorkBytes+TokensBytes+SdkScratchBytes;
     static_assert(MaxPacketBytes<=128U*1024U);
     static_assert(EP==32 && RanksPerServer==16 && NumExperts>0 && NumExperts%EP==0);

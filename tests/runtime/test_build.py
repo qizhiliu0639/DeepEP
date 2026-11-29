@@ -380,6 +380,7 @@ def test_cache_survives_source_edits_but_not_toolchain_changes(build):
     key = build.build_cache_key(configuration)
     assert build.build_cache_key({**configuration, "source_sha256": "after", "source_version": "2"}) == key
     for name, value in (
+        ("tilexr_rdma", True),
         ("build_type", "RelWithDebInfo"),
         ("ASCEND_HOME_PATH", "/sdk/new-cann"),
         ("SHMEM_ROOT", "/sdk/new-shmem"),

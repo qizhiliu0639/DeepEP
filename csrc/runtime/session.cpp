@@ -1,6 +1,9 @@
 // Copyright (c) 2026, Lu Lu
 
 #include "runtime/session.hpp"
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+#include "rdma/tilexr_rdma_transport.h"
+#endif
 #ifdef DEEPEP_LL_RDMA
 #include "runtime/ll_core_config.hpp"
 #include <deep_ep/common/compiled.hpp>
@@ -119,6 +122,17 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const std::string backend = backend_env ? backend_env : "mte";
     if (backend != "mte" && backend != "rdma") throw std::invalid_argument("DEEPEP_LL_BACKEND must be mte or rdma");
     ll_rdma_ = backend == "rdma";
+    const char* transport_env = std::getenv("DEEPEP_UBX_TRANSPORT");
+    const std::string transport = transport_env ? transport_env : "shmem";
+    if (transport != "shmem" && transport != "tilexr")
+        throw std::invalid_argument("DEEPEP_UBX_TRANSPORT must be shmem or tilexr");
+    ubx_tilexr_ = transport == "tilexr";
+#ifndef DEEPEP_BUILD_TILEXR_RDMA
+    if (ubx_tilexr_) throw std::runtime_error("Wheel built without DEEPEP_BUILD_TILEXR_RDMA");
+#endif
+    const char* impl = std::getenv("DEEPEP_LL_DISPATCH_IMPL");
+    if (ubx_tilexr_ && (!ll_rdma_ || size != 32 || !impl || std::string(impl) != "ubx"))
+        throw std::invalid_argument("TileXR transport requires RDMA UBX Dispatch with EP32");
     const bool udma = options.udma;
     const bool megamoe = options.megamoe;
     const bool mpi = options.mpi;
@@ -190,7 +204,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     attr.option_attr.data_op_engine_type =
         udma ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA) : ACLSHMEM_DATA_OP_MTE;
 #ifdef DEEPEP_LL_RDMA
-    if (ll_rdma_) attr.option_attr.data_op_engine_type = size > int(deep_ep::kNumRanksPerHost)
+    if (ll_rdma_ && !ubx_tilexr_) attr.option_attr.data_op_engine_type = size > int(deep_ep::kNumRanksPerHost)
         ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE) : ACLSHMEM_DATA_OP_MTE;
 #endif
     attr.option_attr.shm_init_timeout = timeout;
@@ -209,7 +223,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     bool runtime_started = false;
     try {
 #ifdef DEEPEP_LL_RDMA
-        if (ll_rdma_ && size > int(deep_ep::kNumRanksPerHost)) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
+        if (ll_rdma_ && !ubx_tilexr_ && size > int(deep_ep::kNumRanksPerHost)) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, ll_rdma_qps_), "ROCE QP configuration");
 #endif
         if (options.dedicated_peer_qp) {
             // MegaMoE owns one UDMA QP per peer and does not use shared Clos
@@ -475,6 +489,73 @@ void Session::barrier(bool host_coordinated)
     catch (...) { poisoned_ = true; throw; }
 }
 
+// GC must not enter collective Shutdown; explicit close owns resource retirement.
+Session::~Session()
+{
+    // Match Session's explicit-close policy: a live queue may still reference HBM.
+    // Abandoned sessions retain native resources until process exit.
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+    if (tilexr_transport_) (void)tilexr_transport_.release();
+#endif
+}
+
+void Session::init_tilexr_rdma(const TileXRAllGather& all_gather, uint32_t qp_count)
+{
+    check_context();
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+    if (!ubx_tilexr_ || !all_gather || qp_count == 0 || qp_count > TILEXR_RDMA_MAX_QPS)
+        throw std::invalid_argument("Invalid TileXR RDMA setup");
+    if (tilexr_transport_) throw std::runtime_error("TileXR RDMA setup already attempted; recreate Session");
+    TileXR::RdmaOptions options;
+    options.rank = rank_;
+    options.rankSize = world_;
+    options.allGather = all_gather;
+    std::string error;
+    const int config_status = TileXR::LoadRdmaConfig(options.config, error);
+    int device = 0;
+    const int device_status = aclrtGetDevice(&device);
+    const int local_status = config_status ? config_status :
+        (!options.config.aivDirect || !options.config.indepUb ? -1 : device_status);
+    std::vector<int> statuses(world_);
+    check(all_gather(&local_status, sizeof(local_status), statuses.data()), "TileXR configuration agreement");
+    for (int peer = 0; peer < world_; ++peer) {
+        if (statuses[peer])
+            throw std::runtime_error("TileXR RDMA configuration invalid on rank " + std::to_string(peer) +
+                (peer == rank_ && !error.empty() ? ": " + error : " (requires AIV, indep_ub and a valid device)"));
+    }
+    options.config.deviceId = static_cast<uint32_t>(device);
+    tilexr_transport_ = std::make_unique<TileXR::TileXRRDMATransport>(TileXR::MakeRdmaVerbsProvider());
+    // Preserve failed setup resources until explicit collective close; never free a live MR.
+    check(tilexr_transport_->Init(options), "TileXR RDMA init");
+    check(tilexr_transport_->ConfigureQps(qp_count), "TileXR QP setup");
+    TileXRRDMAMemHandle handle = 0;
+    check(tilexr_transport_->Register(workspace_, allocation_bytes_, &handle), "TileXR heap registration");
+    std::vector<TileXRRDMADeviceView> views(size_t(world_) * qp_count);
+    for (int peer = 0; peer < world_; ++peer) {
+        if (peer == rank_) continue;
+        check(tilexr_transport_->DeviceViews(handle, peer, views.data() + size_t(peer) * qp_count, qp_count),
+              "TileXR device view export");
+    }
+    for (int peer = 0; peer < world_; ++peer) {
+        if (peer == rank_) continue;
+        for (uint32_t qp = 0; qp < qp_count; ++qp) {
+            const auto& view = views[size_t(peer) * qp_count + qp];
+            if (view.version != TILEXR_RDMA_DEVICE_VERSION ||
+                view.queue.pendingCapacity == 0 || view.queue.pendingCapacity > 4096)
+                throw std::runtime_error("TileXR view ABI or pending capacity exceeds device scratch contract");
+        }
+    }
+    const size_t bytes = views.size() * sizeof(TileXRRDMADeviceView);
+    check(aclrtMalloc(&tilexr_views_, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "TileXR device views allocation");
+    check(aclrtMemcpy(tilexr_views_, bytes, views.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE), "TileXR views upload");
+    tilexr_qps_ = qp_count;
+#else
+    (void)all_gather;
+    (void)qp_count;
+    throw std::runtime_error("Wheel built without DEEPEP_BUILD_TILEXR_RDMA");
+#endif
+}
+
 void Session::close(bool host_coordinated)
 {
     std::lock_guard<std::mutex> guard(runtime_mutex);
@@ -486,6 +567,18 @@ void Session::close(bool host_coordinated)
         throw std::runtime_error("NDR close requires HCCL Host coordination");
     try { if (!ll_rdma_) checked_barrier(rank_); }
     catch (...) { poisoned_ = true; throw; }
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+    if (tilexr_transport_) {
+        check(aclrtSynchronizeDevice(), "TileXR quiesce local device");
+        // Shutdown collectively stops queues before deregistering the caller-owned heap.
+        check(tilexr_transport_->Shutdown(), "TileXR RDMA shutdown (retain heap on failure)");
+        tilexr_transport_.reset();
+        if (tilexr_views_) {
+            check(aclrtFree(tilexr_views_), "TileXR device views free");
+            tilexr_views_ = nullptr;
+        }
+    }
+#endif
     if (workspace_ != nullptr && !use_1g_huge_pages_) {
         aclshmem_free(workspace_);
         workspace_ = nullptr;

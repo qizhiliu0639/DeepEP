@@ -59,6 +59,7 @@ if(DEEPEP_LL_REFERENCE_PROFILE)
     target_compile_definitions(_C PRIVATE DEEPEP_LL_REFERENCE_PROFILE=1)
 endif()
 target_link_libraries(_C PRIVATE ascendcl shmem deepep_device torch_npu ${TORCH_LIBRARIES} ${CMAKE_DL_LIBS})
+include(cmake/TileXRRdma.cmake)
 deepep_apply_deepjit(_C)
 target_compile_options(_C PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O2>" -Wall -Wextra -Werror -fstack-protector-strong)
 target_compile_options(_C PRIVATE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=."

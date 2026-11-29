@@ -152,6 +152,7 @@ def source_fingerprint():
         )
     ]
     for name in (
+        "third-party/tilexr-rdma",
         "deep_ep",
         "csrc",
         "cmake",
@@ -252,7 +253,10 @@ def build_configuration(environment=None):
     ll_reference_profile = env.get("DEEPEP_LL_REFERENCE_PROFILE", "OFF")
     if ll_reference_profile not in {"ON", "OFF"}:
         raise RuntimeError("LL reference profile option accepts ON or OFF only")
-    result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine(),
+    tilexr_rdma = env.get("DEEPEP_BUILD_TILEXR_RDMA", "OFF")
+    if tilexr_rdma not in {"ON", "OFF"}:
+        raise RuntimeError("TileXR RDMA build option accepts ON or OFF only")
+    result = {"tilexr_rdma": tilexr_rdma == "ON", "arch": "Ascend950", "python": sys.version, "machine": platform.machine(),
               "ll_reference_profile": ll_reference_profile == "ON"}
     default_shmem = ROOT / "third-party/shmem/install/shmem"
 
@@ -503,7 +507,9 @@ def bundle_kernel_sources(destination, configuration):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
     include_out = destination / "include"
-    for path in (ROOT / "deep_ep" / "include").rglob("*.hpp"):
+    for path in (ROOT / "deep_ep" / "include").rglob("*"):
+        if not path.is_file() or path.suffix not in {".hpp", ".h"}:
+            continue
         target = include_out / path.relative_to(ROOT / "deep_ep" / "include")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
@@ -571,6 +577,7 @@ class CMakeBuild(build_ext):
             directory,
             f"-DCMAKE_BUILD_TYPE={configuration['build_type']}",
             f"-DDEEPEP_DEVICE_JOBS={jobs}",
+            f"-DDEEPEP_BUILD_TILEXR_RDMA={'ON' if configuration.get('tilexr_rdma', False) else 'OFF'}",
             f"-DPython_EXECUTABLE={sys.executable}",
             f"-Dpybind11_DIR={pybind11.get_cmake_dir()}",
             f"-DCMAKE_CXX_COMPILER={configuration['compiler_path']}",

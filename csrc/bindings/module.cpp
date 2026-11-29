@@ -2,6 +2,7 @@
 
 #include <pybind11/pybind11.h>
 #include <memory>
+#include <cstring>
 #include <dlfcn.h>
 #include "host/init/shmem_host_init.h"
 #include "runtime/jit.hpp"
@@ -31,6 +32,30 @@ PYBIND11_MODULE(_C, module)
     });
     module.def("init_jit", &deep_ep::init_jit, py::arg("root"));
     module.def("runtime_busy", &deepep::Session::busy, py::call_guard<py::gil_scoped_release>());
+    // Only connection metadata crosses Python; payload remains registered HBM.
+    module.def("init_ubx_tilexr", [](deepep::Session& session, py::function gather) {
+        const int world = session.world();
+        auto callback = [gather, world](const void* data, size_t bytes, void* output) -> int {
+            py::gil_scoped_acquire acquire;
+            try {
+                const auto peers = gather(py::bytes(static_cast<const char*>(data), bytes)).cast<py::list>();
+                if (py::len(peers) != world) return -1;
+                for (int rank = 0; rank < world; ++rank) {
+                    const auto blob = peers[rank].cast<std::string>();
+                    if (blob.size() != bytes) return -1;
+                    std::memcpy(static_cast<char*>(output) + size_t(rank) * bytes, blob.data(), bytes);
+                }
+                return 0;
+            } catch (py::error_already_set& error) {
+                error.restore(); PyErr_Clear(); return -1;
+            } catch (const py::cast_error&) {
+                return -1;
+            }
+        };
+        // Keep the GIL for callback ownership; distributed collectives release it
+        // internally. The callback remains alive through collective shutdown.
+        session.init_tilexr_rdma(callback, 16U);
+    });
     module.def(
         "create_mpi_runtime",
         [](int rank, int size, uint64_t bytes, unsigned timeout, bool use_1g_huge_pages) {
@@ -57,7 +82,10 @@ PYBIND11_MODULE(_C, module)
              py::arg("rank"), py::arg("size"), py::arg("bytes"), py::arg("endpoint"), py::arg("timeout"),
              py::arg("udma") = false, py::arg("use_1g_huge_pages") = false, py::call_guard<py::gil_scoped_release>())
         .def("barrier", &deepep::Session::barrier, py::arg("host_coordinated") = false, py::call_guard<py::gil_scoped_release>())
-        .def("close", &deepep::Session::close, py::arg("host_coordinated") = false, py::call_guard<py::gil_scoped_release>())
+        .def("close", [](deepep::Session& session, bool host_coordinated) {
+            if(session.ubx_tilexr()) session.close(host_coordinated);
+            else { py::gil_scoped_release release; session.close(host_coordinated); }
+        }, py::arg("host_coordinated") = false)
         .def_property_readonly("closed", &deepep::Session::closed)
         .def_property_readonly("capacity", &deepep::Session::capacity)
         .def_property_readonly("use_1g_huge_pages", &deepep::Session::use_1g_huge_pages)

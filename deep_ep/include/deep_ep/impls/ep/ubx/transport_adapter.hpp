@@ -4,6 +4,9 @@
 // UBX packets use DeepEP's SHMEM QPs and per-AIV staging allocation. Each Put
 // owns a GM slot until Quiet; normal WRs use separate 128B SDK scratch, while
 // explicit QP batches share a 64+128*n workspace. Packet sizes may vary by WR.
+#ifdef DEEPEP_UBX_TILEXR_RDMA
+#include "transport_tilexr.hpp"
+#else
 #include <deep_ep/comm/transport.hpp>
 
 namespace deep_ep::ubx {
@@ -96,3 +99,5 @@ public:
     }
 };
 } // namespace deep_ep::ubx
+
+#endif // DEEPEP_UBX_TILEXR_RDMA

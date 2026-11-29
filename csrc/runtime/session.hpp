@@ -5,11 +5,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <functional>
+#include <memory>
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+namespace TileXR { class TileXRRDMATransport; }
+#endif
 #include <array>
 #include <limits>
 #include <stdexcept>
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
-#include <memory>
 #include <vector>
 #endif
 
@@ -38,7 +42,7 @@ public:
             const SessionOptions& options);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
-    ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
+    ~Session();  // Never start collectives from Python GC/interpreter exit.
     void barrier(bool host_coordinated = false);
     void close(bool host_coordinated = false);
     bool closed() const
@@ -70,7 +74,7 @@ public:
             throw std::runtime_error("Dispatch implementation/configuration changed; recreate Session");
         ubx_dispatch_signature_ = signature;
     }
-    bool ubx_dispatch_only() const { return ubx_dispatch_signature_.compare(0, 4, "ubx:") == 0; }
+    bool ubx_dispatch_only() const { return ubx_tilexr_ || ubx_dispatch_signature_.compare(0, 3, "ubx") == 0; }
     static bool busy();
     // 仅借给可选 MegaMoE 扩展；内存仍由本 Session 独占并显式销毁。
     uintptr_t workspace_address() const;
@@ -131,6 +135,11 @@ public:
     {
         return udma_;
     }
+    using TileXRAllGather = std::function<int(const void*, size_t, void*)>;
+    bool ubx_tilexr() const { return ubx_tilexr_; }
+    void init_tilexr_rdma(const TileXRAllGather& all_gather, uint32_t qp_count);
+    void* ubx_tilexr_views() const { check_context(); return tilexr_views_; }
+    uint32_t ubx_tilexr_qps() const { return tilexr_qps_; }
     bool ll_rdma() const { return ll_rdma_; }
     uint32_t ll_rdma_qps() const { return ll_rdma_qps_; }
     void* ll_rdma_stage() const { check_context(); return ll_rdma_stage_; }
@@ -145,6 +154,12 @@ private:
     void release_huge_workspace();
     std::string ubx_dispatch_signature_;
     uint32_t low_latency_cores_ = 0;
+    bool ubx_tilexr_ = false;
+#ifdef DEEPEP_BUILD_TILEXR_RDMA
+    std::unique_ptr<TileXR::TileXRRDMATransport> tilexr_transport_;
+#endif
+    void* tilexr_views_ = nullptr;
+    uint32_t tilexr_qps_ = 0;
     bool ll_rdma_ = false;
     uint32_t ll_rdma_qps_ = 0;
     void* ll_rdma_stage_ = nullptr;

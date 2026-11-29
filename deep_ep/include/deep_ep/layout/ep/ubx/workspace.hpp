@@ -63,7 +63,7 @@ inline void ValidateShape(const Shape& s) {
 }
 inline void Validate(const UBXDispatchConfig& c, const Shape& s, uint32_t batchSize,
                      uint32_t sessionCores, uint64_t ubBytes, uint64_t usableBankBytes,
-                     uint64_t stageBytes) {
+                     uint64_t stageBytes, bool nativeTileXR = false) {
     ValidateShape(s);
     if (!batchSize || batchSize > s.maxBatchSize)
         throw std::invalid_argument("UBX requires 0 < BS <= capacity");
@@ -98,8 +98,11 @@ inline void Validate(const UBXDispatchConfig& c, const Shape& s, uint32_t batchS
     if(slots<8U) slots=8U;
     const uint64_t outputAuxStride=Align(t.scaleBytes,32)+Align(uint64_t(s.topK)*4U,32)+32U+
         Align(uint64_t(s.topK)*8U,32)+32U;
+    if(nativeTileXR && c.remoteSendCores/2U>15U)
+        throw std::invalid_argument("TileXR payload QPs overlap reserved RouteSync QP15");
+    const uint64_t transportBytes=nativeTileXR?37440U:(stageBytes/maxPacketBytes+1U)*128U;
     const uint64_t requiredUb=routeRawStride+workBytes+slots*t.localTokenStride+
-        uint64_t(c.recvBufferSlots)*outputAuxStride+(stageBytes/maxPacketBytes+1U)*128U;
+        uint64_t(c.recvBufferSlots)*outputAuxStride+transportBytes;
     if(requiredUb>ubBytes)
         throw std::invalid_argument("UBX engine workspace exceeds AIV UB; choose explicit smaller slot counts");
     if (WorkspaceLayout(s).requiredBytes > usableBankBytes)

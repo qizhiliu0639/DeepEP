@@ -230,6 +230,8 @@ void bind_low_latency(py::module_& module)
                [](Session& session, py::object comm_args, py::object samples, uint32_t sample_count,
                   uint32_t warmup_sample_count, uint64_t magic, uint64_t timeout_cycles,
                   uintptr_t stream_address) {
+                   if (session.ubx_tilexr())
+                       throw std::invalid_argument("Native TileXR experiment is dispatch-only; SHMEM clock sync is disabled");
                    if (!session.ll_rdma() || !stream_address || !magic || !timeout_cycles ||
                        sample_count == 0U || sample_count > clock_alignment::kMaxSamples ||
                        warmup_sample_count > clock_alignment::kMaxWarmupSamples) {
@@ -376,13 +378,17 @@ void bind_low_latency(py::module_& module)
         if (use_ubx) {
             if (!session.ll_rdma() || session.ll_rdma_qps() < cores)
                 throw std::invalid_argument("UBX requires RDMA and one QP per launched AIV");
+            if(session.ubx_tilexr() && (!session.ubx_tilexr_views() || session.ubx_tilexr_qps()!=16U))
+                throw std::invalid_argument("Initialize native TileXR views before UBX Dispatch");
             const deep_ep::ubx::Shape shape{uint32_t(session.world()), 16U, uint32_t(capacity), uint32_t(e),
                                            uint32_t(k), uint32_t(h), fp8};
             deep_ep::ubx::Validate(ubx_config, shape, uint32_t(b), cores,
                 deep_ep::jit_num_ubuf_bytes_per_vec_core(), deep_ep::kEpServerDedupWindowUsableBytes,
-                deep_ep::rdma::kCoreBytes);
-            session.pin_ubx_dispatch_signature(deep_ep::ubx::DispatchSignature(ubx_config, shape));
+                deep_ep::rdma::kCoreBytes, session.ubx_tilexr());
+            session.pin_ubx_dispatch_signature(deep_ep::ubx::DispatchSignature(ubx_config, shape) +
+                (session.ubx_tilexr() ? ":tilexr" : ":shmem"));
         } else {
+            if(session.ubx_tilexr()) throw std::invalid_argument("Native TileXR only supports UBX Dispatch");
             session.pin_ubx_dispatch_signature("default");
         }
         const uint32_t group = deep_ep::LlGroupForWorld(uint32_t(session.world()));
@@ -450,7 +456,7 @@ void bind_low_latency(py::module_& module)
                 session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
                 int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
                 int(group), fp8, dedup, session.ll_rdma(),
-                reinterpret_cast<void*>(stream_address), ubx_config);
+                reinterpret_cast<void*>(stream_address), ubx_config, session.ubx_tilexr_views());
         } else {
             deep_ep::launch_dispatch(
                 x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,

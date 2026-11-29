@@ -106,6 +106,9 @@ class Runtime:
                 raise ValueError("MegaMoE backend must be mte or urma")
             profile = _MEGAMOE_PROFILES[self._megamoe_backend]
         native = require_native("Runtime.__init__")
+        self.ubx_transport = os.environ.get("DEEPEP_UBX_TRANSPORT", "shmem")
+        if self.ubx_transport not in ("shmem", "tilexr"):
+            raise ValueError("DEEPEP_UBX_TRANSPORT must be shmem or tilexr")
         self.ll_backend = os.environ.get("DEEPEP_LL_BACKEND", "mte")
         if self.ll_backend not in ("mte", "rdma"):
             raise ValueError("DEEPEP_LL_BACKEND must be mte or rdma")
@@ -213,6 +216,7 @@ class Runtime:
                     + 16 * int(debug_collectives)
                     + 32 * int(self.ll_backend == "rdma")
                     + 64 * int(profile is not None and profile.peer_access_check)
+                    + 128 * int(self.ubx_transport == "tilexr")
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")
@@ -293,6 +297,16 @@ class Runtime:
                 )
             )
             _OWNER = self
+            if self.ubx_transport == "tilexr":
+                def gather_native_metadata(payload):
+                    if store_group:
+                        # StoreGroup JSON serialization does not accept bytes.
+                        return [bytes.fromhex(value) for value in
+                                group.all_gather(payload.hex(), "TileXR RDMA metadata")]
+                    peers = [None] * size
+                    dist.all_gather_object(peers, payload, group=group)
+                    return peers
+                native.init_ubx_tilexr(self.native, gather_native_metadata)
             self.coordination_failed = False
             if profile is not None and profile.peer_access_check:
                 try:
