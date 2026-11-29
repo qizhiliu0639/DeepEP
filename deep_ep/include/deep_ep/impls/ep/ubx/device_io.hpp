@@ -2,6 +2,11 @@
 // Device primitives shared by UBX roles; product transport owns QPs and staging.
 #pragma once
 #include <kernel_operator.h>
+#ifdef DEEPEP_LL_RDMA
+// Same device prelude as the original Dispatch: SDK RDMA headers depend on
+// the cache operations declared by SHMEM device collectives.
+#include <shmem.h>
+#endif
 #include <deep_ep/comm/transport.hpp>
 #include <deep_ep/impls/ep/ubx/transport_adapter.hpp>
 #include <deep_ep/layout/ep/ubx/traits.hpp>
