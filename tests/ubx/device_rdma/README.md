@@ -15,7 +15,13 @@ ctest --test-dir /tmp/deepep-device-rdma-build --output-on-failure
 After P4 verifies the installed SDK, build with `-DBUILD_DEVICE_PROBE=ON -DUBX_SHMEM_ROOT=<verified-sdk>` and the matching CANN environment. Run one process on each server, with rank 0/1, its selected device, verified local GID index, a shared bootstrap endpoint, and the generated ELF:
 
 ```text
-deepep_rdma_hardware RANK DEVICE GID_INDEX tcp://IP:PORT deepep_rdma_probe.o
+deepep_rdma_hardware RANK DEVICE GID_INDEX tcp://IP:PORT deepep_rdma_probe.o [TOTAL_WRITES [WRITES_PER_LAUNCH [QP_COUNT [QP_INDEX]]]]
 ```
 
-The runner requests three QPs, reserves QP0, and uses QP1. It verifies 32 writes across four launches, payload bytes, and SQ/WR/CQ counts. This first case does not cover physical ring or 16-bit counter wrap; those remain P5 acceptance work. Do not start SGL or Dispatch tests until the preceding stage passes. A host bootstrap barrier separates source reuse from remote consumers; local Quiet alone is not a remote-consumer barrier.
+Defaults remain 32 writes, eight writes per launch, three QPs and QP1; QP0 is reserved. Total writes are bounded to 16777216, launch size to 1..32 and QP count to the product limit 56. Use the same write count/launch size on both ranks. This runner remains single-SGE only.
+
+For the P5 wrap case, use `65568 32 3 1` after the short candidate smoke test passes. The runner reads and reports actual SQ/CQ depth; wrap acceptance requires all three `sq_wrap_covered`, `cq_wrap_covered`, and `wr16_wrap_covered` fields true. If depth is at least the chosen write count, select a larger bounded count after inspecting the receipt; a payload PASS alone is not wrap PASS.
+
+Persistent queue state is zeroed once, then retained across all launches. The runner tests empty Quiet before and after traffic, verifies all six counters after every launch, changes payload each round and checks every received byte. Each round reuses at most 32 payload slots, with Host barriers before posting, before validation and after both readers finish. No SDK public device send/quiet is used for the tested queue. No device reset is performed.
+
+This validation intentionally includes host synchronization and copies: it is a correctness stress test, not a performance benchmark. Bound the two-peer process group runtime externally and retain stderr progress and the first failure. A successful short case does not replace the wrap case. CPU tests also advance 65568 writes through the model's eight-entry rings; that is not hardware evidence.

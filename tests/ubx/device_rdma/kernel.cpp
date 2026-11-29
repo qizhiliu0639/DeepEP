@@ -30,7 +30,7 @@ extern "C" __global__ __aicore__ void deepep_rdma_probe(__gm__ ubx::RdmaProbeArg
         }
     }
     if (status == deep_ep::rdma::Status::success) {
-        status = deep_ep::rdma::poll_completion(context, scratch);
+        status = args->count ? deep_ep::rdma::poll_completion(context, scratch) : deep_ep::rdma::Status::success;
         if (status == deep_ep::rdma::Status::pending || status == deep_ep::rdma::Status::success)
             status = deep_ep::rdma::quiet(context, scratch);
     }

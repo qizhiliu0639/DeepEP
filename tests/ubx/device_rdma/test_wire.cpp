@@ -197,6 +197,28 @@ int main()
         assert(quiet(nic.queue, state, nic, 3) == Status::success);
         assert(state.syndrome == 0 && state.sq_completed == 1 && state.cq_completed == 1);
     }
+    {
+        Nic nic;
+        QueueState state;
+        assert(quiet(nic.queue, state, nic, 0) == Status::success);
+        // Exercise real monotonically advancing counters, not just a seeded
+        // boundary. Change payload every WRITE to detect stale ring contents.
+        for (uint32_t request = 0; request < 65568; ++request) {
+            std::memcpy(nic.local.data(), &request, sizeof(request));
+            assert(post_send(nic.queue, state, nic, 0, 0, 32) == Status::success);
+            nic.execute();
+            QueueState restored = state;
+            assert(quiet(nic.queue, restored, nic, 10) == Status::success);
+            state = restored;
+            assert(state.sq_head == request + 1 && state.sq_completed == request + 1);
+            assert(state.wr_head == request + 1 && state.wr_completed == request + 1);
+            assert(state.cq_head == request + 1 && state.cq_completed == request + 1);
+            assert(!std::memcmp(nic.remote.data(), nic.local.data(), 32));
+            nic.order.clear();
+            nic.published_addresses.clear();
+        }
+        assert(quiet(nic.queue, state, nic, 0) == Status::success);
+    }
     for (uint32_t failure = 0; failure < 4; ++failure) {
         Nic nic;
         QueueState state;

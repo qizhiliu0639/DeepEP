@@ -4,6 +4,7 @@
 #include "runtime/rt.h"
 #include "host/init/shmem_host_init.h"
 #include "host/mem/shmem_host_heap.h"
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -24,9 +25,20 @@ void barrier()
 {
     check(aclshmemi_control_barrier_all(), "Host bootstrap barrier");
 }
-uint8_t pattern(uint32_t rank, uint32_t offset)
+uint8_t pattern(uint32_t rank, uint32_t round, uint32_t offset)
 {
-    return uint8_t((rank * 13 + offset * 7) % 251);
+    // Every four-byte group carries a round-dependent word, so stale payload
+    // cannot pass after repeated use of the same 32 landing slots.
+    const uint32_t word = (round * 0x9e3779b1U) ^ (rank * 0x85ebca6bU) ^ ((offset / 4) * 0xc2b2ae35U);
+    return uint8_t(word >> ((offset % 4) * 8));
+}
+uint32_t number(const char* text, uint32_t limit)
+{
+    size_t end = 0;
+    const auto value = std::stoull(text, &end);
+    if (text[0] == '-' || text[end] != '\0' || value > limit)
+        throw std::runtime_error("Invalid numeric argument");
+    return uint32_t(value);
 }
 
 struct Kernel {
@@ -65,7 +77,8 @@ struct Kernel {
     }
 };
 
-void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoint, const char* elf)
+void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoint, const char* elf,
+         uint32_t total_writes, uint32_t launch_writes, uint32_t qp_count, uint32_t qp_index)
 {
     check(aclInit(nullptr), "aclInit");
     check(aclrtSetDevice(device), "aclrtSetDevice");
@@ -86,7 +99,7 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
     attr.option_attr.shm_init_timeout = 120;
     attr.option_attr.shm_create_timeout = 120;
     attr.option_attr.control_operation_timeout = 120;
-    check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, 3), "set QP count");
+    check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, qp_count), "set QP count");
     std::cerr << "shmem_init_begin rank=" << rank << std::endl;
     check(aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_DEFAULT, &attr), "SHMEM init");
     std::cerr << "shmem_init_pass rank=" << rank << std::endl;
@@ -98,55 +111,75 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
     check(aclrtMalloc(&result, sizeof(ubx::RdmaProbeResult), ACL_MEM_MALLOC_HUGE_FIRST), "allocate result");
     check(aclrtMalloc(&arguments, sizeof(ubx::RdmaProbeArgs), ACL_MEM_MALLOC_HUGE_FIRST), "allocate args");
     Kernel kernel(elf);
-    for (uint32_t count : {1U}) {
-        std::vector<uint8_t> data(ubx::kRdmaProbeRegionBytes, 0);
-        for (uint32_t i = 0; i < ubx::kRdmaProbeTargetOffset; ++i) data[i] = pattern(rank, i);
-        check(aclrtMemcpy(region, data.size(), data.data(), data.size(), ACL_MEMCPY_HOST_TO_DEVICE),
-              "initialize region");
-        check(aclrtMemset(state, 64, 0, 64), "initialize queue state");
-        barrier();
-        ubx::RdmaProbeResult observed{};
-        for (uint32_t first = 0; first < 32; first += 8) {
-            ubx::RdmaProbeArgs args{reinterpret_cast<uint64_t>(region),
-                                    reinterpret_cast<uint64_t>(state),
-                                    reinterpret_cast<uint64_t>(pending),
-                                    reinterpret_cast<uint64_t>(result),
-                                    1U - rank,
-                                    count == 1 ? 1U : 2U,
-                                    count,
-                                    first,
-                                    8,
-                                    gid_index};
-            check(aclrtMemcpy(arguments, sizeof(args), &args, sizeof(args), ACL_MEMCPY_HOST_TO_DEVICE), "copy args");
-            kernel.launch(arguments, stream);
-            check(aclrtMemcpy(&observed, sizeof(observed), result, sizeof(observed), ACL_MEMCPY_DEVICE_TO_HOST),
-                  "read probe result");
-            std::cerr << "probe rank=" << rank << " sges=" << count << " first=" << first
-                      << " status=" << observed.status << " syndrome=" << observed.state.syndrome << std::endl;
-            if (observed.status) throw std::runtime_error("Device RDMA API failed");
-        }
-        barrier();
-        check(aclrtMemcpy(data.data(), data.size(), region, data.size(), ACL_MEMCPY_DEVICE_TO_HOST),
-              "read received region");
-        for (uint32_t packet = 0; packet < 32; ++packet) {
-            uint32_t output = ubx::kRdmaProbeTargetOffset + packet * ubx::kRdmaProbeTransferBytes;
-            for (uint32_t j = 0; j < count; ++j) {
-                const uint32_t offset =
-                    packet * ubx::kRdmaProbeSourceStride + (count == 1 ? 0 : ubx::kRdmaProbeSgeOffsets[j]);
-                const uint32_t bytes = count == 1 ? ubx::kRdmaProbeTransferBytes : ubx::kRdmaProbeSgeBytes[j];
-                for (uint32_t i = 0; i < bytes; ++i)
-                    if (data[output++] != pattern(1U - rank, offset + i))
-                        throw std::runtime_error("Received payload differs");
-            }
+    check(aclrtMemset(state, 64, 0, 64), "initialize queue state");
+    ubx::RdmaProbeResult observed{};
+    uint32_t launches = 0;
+    auto launch = [&](uint32_t first, uint32_t count, uint32_t expected) {
+        ubx::RdmaProbeArgs args{reinterpret_cast<uint64_t>(region), reinterpret_cast<uint64_t>(state),
+                               reinterpret_cast<uint64_t>(pending), reinterpret_cast<uint64_t>(result),
+                               1U - rank, qp_index, 1, first, count, gid_index};
+        check(aclrtMemcpy(arguments, sizeof(args), &args, sizeof(args), ACL_MEMCPY_HOST_TO_DEVICE), "copy args");
+        kernel.launch(arguments, stream);
+        ++launches;
+        check(aclrtMemcpy(&observed, sizeof(observed), result, sizeof(observed), ACL_MEMCPY_DEVICE_TO_HOST),
+              "read probe result");
+        if (observed.status) {
+            std::cerr << "probe rank=" << rank << " expected=" << expected << " status=" << observed.status
+                      << " syndrome=" << observed.state.syndrome << std::endl;
+            throw std::runtime_error("Device RDMA API failed");
         }
         const auto& s = observed.state;
-        const uint32_t blocks = 32 * deep_ep::rdma::wqe_blocks(count);
-        if (s.sq_head != blocks || s.sq_completed != blocks || s.wr_head != 32 || s.wr_completed != 32 ||
-            s.cq_head != 32 || s.cq_completed != 32)
+        if (s.sq_head != expected || s.sq_completed != expected || s.wr_head != expected ||
+            s.wr_completed != expected || s.cq_head != expected || s.cq_completed != expected)
             throw std::runtime_error("SQ/WR/CQ counters differ");
-        std::cout << "{\"rank\":" << rank << ",\"sges\":" << count << ",\"writes\":32,\"sq_blocks\":" << blocks
-                  << ",\"qpn\":" << observed.qpn << ",\"passed\":true}" << std::endl;
+    };
+    barrier();
+    launch(0, 0, 0); // Empty Quiet on a fresh queue.
+    std::cerr << "queue rank=" << rank << " qpn=" << observed.qpn << " qp_index=" << qp_index
+              << " sq_depth=" << observed.sq_depth << " cq_depth=" << observed.cq_depth << std::endl;
+    // Keep each launch below the actual SQ/CQ and Pending capacities.
+    if (launch_writes >= observed.sq_depth || launch_writes > observed.cq_depth)
+        throw std::runtime_error("Launch size exceeds actual queue capacity");
+    uint32_t verified = 0, round = 0;
+    while (verified < total_writes) {
+        const uint32_t packets = std::min(32U, total_writes - verified);
+        std::vector<uint8_t> data(ubx::kRdmaProbeRegionBytes, 0);
+        for (uint32_t i = 0; i < ubx::kRdmaProbeTargetOffset; ++i) data[i] = pattern(rank, round, i);
+        check(aclrtMemcpy(region, data.size(), data.data(), data.size(), ACL_MEMCPY_HOST_TO_DEVICE),
+              "initialize round payload");
+        barrier(); // Both landing areas are initialized before either sender writes.
+        for (uint32_t first = 0; first < packets;) {
+            const uint32_t count = std::min(launch_writes, packets - first);
+            launch(first, count, verified + first + count);
+            first += count;
+        }
+        barrier(); // Both senders are done before payload validation.
+        check(aclrtMemcpy(data.data(), data.size(), region, data.size(), ACL_MEMCPY_DEVICE_TO_HOST),
+              "read received region");
+        for (uint32_t packet = 0; packet < packets; ++packet) {
+            const uint32_t source = packet * ubx::kRdmaProbeSourceStride;
+            const uint32_t target = ubx::kRdmaProbeTargetOffset + packet * ubx::kRdmaProbeTransferBytes;
+            for (uint32_t i = 0; i < ubx::kRdmaProbeTransferBytes; ++i)
+                if (data[target + i] != pattern(1U - rank, round, source + i))
+                    throw std::runtime_error("Received payload differs at round " + std::to_string(round) +
+                                             " packet " + std::to_string(packet) + " byte " + std::to_string(i));
+        }
+        verified += packets;
+        ++round;
+        // Source and landing slots may be reused only after both readers finish.
+        barrier();
+        if (round % 256 == 0) std::cerr << "progress rank=" << rank << " verified_writes=" << verified << std::endl;
     }
+    launch(0, 0, verified); // Empty Quiet after completed traffic, no state reset.
+    std::cout << "{\"rank\":" << rank << ",\"sges\":1,\"writes\":" << verified
+              << ",\"verified_rounds\":" << round << ",\"launches\":" << launches
+              << ",\"qp_count\":" << qp_count << ",\"qp_index\":" << qp_index
+              << ",\"qpn\":" << observed.qpn << ",\"sq_depth\":" << observed.sq_depth
+              << ",\"cq_depth\":" << observed.cq_depth
+              << ",\"sq_wrap_covered\":" << (verified > observed.sq_depth ? "true" : "false")
+              << ",\"cq_wrap_covered\":" << (verified > observed.cq_depth ? "true" : "false")
+              << ",\"wr16_wrap_covered\":" << (verified > 65536 ? "true" : "false")
+              << ",\"empty_quiet_checks\":2,\"passed\":true}" << std::endl;
     barrier();
     kernel.close();
     check(aclrtFree(arguments), "free args");
@@ -163,12 +196,16 @@ void run(uint32_t rank, uint32_t device, uint32_t gid_index, const char* endpoin
 int main(int argc, char** argv)
 {
     try {
-        if (argc != 6)
-            throw std::runtime_error("Usage: deepep_rdma_hardware RANK DEVICE GID_INDEX tcp://IP:PORT PROBE_ELF");
-        const auto rank = uint32_t(std::stoul(argv[1])), device = uint32_t(std::stoul(argv[2]));
-        const auto gid_index = uint32_t(std::stoul(argv[3]));
-        if (rank > 1 || device > 15 || gid_index > 127) throw std::runtime_error("Invalid rank/device/GID");
-        run(rank, device, gid_index, argv[4], argv[5]);
+        if (argc < 6 || argc > 10)
+            throw std::runtime_error("Usage: deepep_rdma_hardware RANK DEVICE GID_INDEX tcp://IP:PORT PROBE_ELF [TOTAL_WRITES [WRITES_PER_LAUNCH [QP_COUNT [QP_INDEX]]]]");
+        const auto rank = number(argv[1], 1), device = number(argv[2], 15), gid_index = number(argv[3], 127);
+        const uint32_t writes = argc > 6 ? number(argv[6], 16777216) : 32;
+        const uint32_t per_launch = argc > 7 ? number(argv[7], 32) : 8;
+        const uint32_t qps = argc > 8 ? number(argv[8], 56) : 3;
+        const uint32_t qp = argc > 9 ? number(argv[9], 55) : 1;
+        if (!writes || !per_launch || !qp || qp >= qps)
+            throw std::runtime_error("Invalid writes/launch size or QP selection (QP0 is reserved)");
+        run(rank, device, gid_index, argv[4], argv[5], writes, per_launch, qps, qp);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;
