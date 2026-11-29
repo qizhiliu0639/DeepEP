@@ -39,10 +39,15 @@ extern "C" __global__ __vector__ void shmem_transport_probe(
         deep_ep::comm::Packet(view, peer, offset, packet, bytes);
     } else {
         // Mixed lengths, three WRs, one submit. This is NOT token merging.
-        deep_ep::comm::PutBatchState batch{};
-        deep_ep::comm::PutBatch(view, peer, destination, source, 4096, scratch, batch, false);
-        deep_ep::comm::PutBatch(view, peer, destination + 4096, source + 4096, 8192, scratch, batch, false);
-        deep_ep::comm::PutBatch(view, peer, destination + 12288, source + 12288, 4096, scratch, batch, true);
+        // The clean product baseline has no PutBatch wrapper. Use the pinned
+        // SDK's public aggregate API without changing product transport.hpp.
+        aclshmemx_submit_state_t batch{};
+        aclshmemx_roce_qp_put_nbi(destination, source, scratch, 4096, peer, 0, 7,
+                                aclshmemx_defer_t(batch));
+        aclshmemx_roce_qp_put_nbi(destination + 4096, source + 4096, scratch, 8192, peer, 0, 7,
+                                aclshmemx_defer_t(batch));
+        aclshmemx_roce_qp_put_nbi(destination + 12288, source + 12288, scratch, 4096, peer, 0, 7,
+                                aclshmemx_submit_t(batch));
         deep_ep::comm::Quiet(peer, scratch);
     }
 }
