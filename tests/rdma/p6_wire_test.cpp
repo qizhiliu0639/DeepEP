@@ -124,6 +124,35 @@ struct Nic {
 int main()
 {
     {
+        // Contiguous Dispatch: two single-SGE WRs share a tail CQE, with
+        // occasional odd tails. Exercise SQ/CQ owner and 16-bit WR wrap.
+        Nic nic;
+        QueueState state;
+        uint32_t total = 0;
+        for (uint32_t batch = 0; batch < 40000; ++batch) {
+            const uint32_t count = batch % 3 == 0 ? 1 : 2;
+            for (uint32_t w = 0; w < count; ++w) {
+                const uint32_t bytes = w ? 256 : 128;
+                for (uint32_t j = 0; j < bytes; ++j)
+                    nic.local[w * 1024 + j] = uint8_t(batch + j * 13 + w);
+                const Sge sge{w * 1024, bytes, 0};
+                encode_write(nic.queue, nic, w * kBlockBytes, state.sq_head + w,
+                             state.wr_head + w, w * 512, &sge, 1, bytes, w + 1 == count);
+            }
+            assert(post_send_batch(nic.queue, state, nic, 0, count, count) == Status::success);
+            nic.execute();
+            assert(quiet(nic.queue, state, nic, 10) == Status::success);
+            total += count;
+            assert(state.sq_completed == total && state.wr_completed == total);
+            assert(state.cq_completed == batch + 1);
+            for (uint32_t w = 0; w < count; ++w)
+                assert(!std::memcmp(nic.remote.data() + w * 512,
+                                    nic.local.data() + w * 1024, w ? 256 : 128));
+            nic.order.clear(); nic.published_addresses.clear();
+        }
+        assert(total > 65536);
+    }
+    {
         Nic nic;
         QueueState state;
         assert(post_send(nic.queue, state, nic, 128, 64, 96) == Status::success);

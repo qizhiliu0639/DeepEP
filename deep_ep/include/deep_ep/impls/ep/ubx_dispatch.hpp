@@ -29,11 +29,8 @@ __aicore__ inline void BindRdma(const DispatchContext& ctx,uint32_t peer,uint32_
         comm::RemoteAddress(ctx.view,peer,0),ctx.view.peer_mem_bytes,state,state+64U,gid));
 }
 static_assert(512U+ubx::kCores*ubx::kQueueStateStride<=ubx::kQueueControlBytes);
-// Fixed independent staging bands. A short packet leaves unused gaps; the NIC
-// gathers only the valid H / padded scales / weights / epoch segments.
-constexpr uint32_t kStageScales=ubx::SglPacketLayout::scales;
-constexpr uint32_t kStageWeights=ubx::SglPacketLayout::weights;
-constexpr uint32_t kStageFlag=ubx::SglPacketLayout::flag;
+// UB already holds the final wire packet. Keep independent registered slots,
+// but copy and transmit each valid packet as one continuous interval.
 constexpr uint32_t kStageStride=ubx::SglPacketLayout::stride;
 static_assert(u::kMaxOwnedTasks*kStageStride<=rdma::kCoreBytes);
 
@@ -97,7 +94,7 @@ __aicore__ inline void ReadRelayRoutes(const DispatchContext& ctx,const ubx::Ban
 }
 
 // Preserve UBX vector plan and contiguous OwnedTasks assignment. Only source
-// gathering changes: registered source bands form one four-SGE remote packet.
+// gathering changes: one registered contiguous packet feeds each WRITE.
 __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLayout& mem,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,uint32_t peer,
     rdma::QueueContext& queue) {
@@ -130,22 +127,17 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
         u::Sync<AscendC::HardEvent::V_MTE3>();
         const uint32_t offset=(task-owned.first)*kStageStride;
         auto* source=comm::Stage(ctx.view,offset+kStageStride)+offset;
-        CopyOutGm(uint64_t(source),packet,n*u::kHiddenBytes);
-        CopyOutGm(uint64_t(source)+kStageScales,packet[n*u::kHiddenBytes],n*u::kPaddedScaleBytes);
-        CopyOutGm(uint64_t(source)+kStageWeights,packet[n*(u::kHiddenBytes+u::kPaddedScaleBytes)],n*u::kWeightBytes);
-        CopyOutGm(uint64_t(source)+kStageFlag,packet[body],32U);
+        CopyOutGm(uint64_t(source),packet,bytes);
         // Reusing the packet UB requires completion; registered staging remains
         // untouched until Quiet after local receive, even across batch publishes.
         u::Sync<AscendC::HardEvent::MTE3_S>();
-        const rdma::Sge sges[4]={{offset,n*u::kHiddenBytes,0},
-            {offset+kStageScales,n*u::kPaddedScaleBytes,0},
-            {offset+kStageWeights,n*u::kWeightBytes,0},{offset+kStageFlag,32U,0}};
+        const rdma::Sge sge{offset,bytes,0};
         const bool commit=batch==1U || task+1U==owned.first+owned.count;
-        rdma::encode_write(queue.queue,io,batch*128U,queue.state.sq_head+batch*2U,
-            queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),sges,4U,bytes,commit);
+        rdma::encode_write(queue.queue,io,batch*rdma::kBlockBytes,queue.state.sq_head+batch,
+            queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),&sge,1U,bytes,commit);
         ++batch;
         if(commit) {
-            CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U));
+            CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch));
             rdma::detail::save_state(queue.state_address,queue.state);
             batch=0U;
         }

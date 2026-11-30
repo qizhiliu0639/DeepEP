@@ -23,3 +23,20 @@ Local: production bank/staging layout tests plus the imported P6 CPU wire/queue 
 Initial hardware gate: EP32 BS32/MaxBS32 H3584 E384 K8 FP8, Dispatch-only, fixed route, clock-align off. Build the exact candidate, check outputs/counts, then collect10 warmups and100 profiler iterations with the last50 per rank (1600 samples). Compare with the unmodified native base using identical configuration and routing; record SDK and loaded artifact identities. Do not compare this limited output test with the older complete metadata oracle.
 
 Inherited limitations: variable routes/packet shapes can alias stale payload bytes with packet-tail flags; extra banks or epoch hashing alone do not prove correctness. Combine metadata is not emitted. No full variable-route or Combine acceptance is claimed. Device compilation and EP32 measurements remain pending at this commit.
+
+## Contiguous staging control experiment
+
+Branch `personal/l00826879-ubx-contiguous-batch` starts directly at2609f15,
+without the separate807f934 Count scheduling change. Its sender keeps the
+already-contiguous UB packet intact: one GM staging copy, one SGE per WRITE,
+one64-byte SQ block per WR. A two-WR batch still requests only its tail CQE;
+odd tails, staging slot stride, queue state persistence and Route path remain
+unchanged. The four-SGE implementation remains available at2609f15 for comparison.
+This is a performance hypothesis, not a measured speedup or zero-copy path.
+
+The portable NIC model additionally verifies40000 mixed one/two-WR single-SGE
+batches, exact received bytes and independent WR/SQ/CQ retirement through ring
+and16-bit WR wrap. Existing layout tests also pass. Full Dispatch hardware
+correctness and graph-clock performance are required before accepting this change.
+Compare to2609f15 first; do not combine state/cache/pipeline optimizations in this
+experiment. Test BS32 first and expand BS64/128 only after correctness passes.
