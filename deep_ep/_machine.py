@@ -84,10 +84,20 @@ def classify_root(root, topology, physical):
     declared_mesh = any(level.get("net_type") == "MESH" for level in device_levels)
     declared_clos = any(level.get("net_type") == "CLOS" for level in device_levels)
     descriptor = any(level.get("net_type") == "TOPO_FILE_DESC" for level in device_levels)
+    # A CLOS endpoint list need not enumerate the local Mesh fabric. Accept
+    # that omission only when the referenced topology proves both fabrics;
+    # detect_physical still requires a validated Mesh+Clos board.
+    clos_endpoints_with_mesh = declared_clos and clos and mesh
     if (
         (declared_mesh and not mesh)
         or (declared_clos and not clos)
-        or (not descriptor and (mesh != declared_mesh or clos != declared_clos))
+        or (
+            not descriptor
+            and (
+                (mesh != declared_mesh and not clos_endpoints_with_mesh)
+                or clos != declared_clos
+            )
+        )
     ):
         raise ValueError("rootinfo and topology disagree about current-device fabrics")
     if clos and not mesh:

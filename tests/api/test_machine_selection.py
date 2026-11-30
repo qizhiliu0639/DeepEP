@@ -32,6 +32,44 @@ def test_clos_sixteen_does_not_assume_eight_card_servers():
     assert _machine.classify_root(root, topo, 0) == "global_clos"
 
 
+def test_clos_endpoints_allow_mesh_edges_in_referenced_topology():
+    root, topo = topology("mesh_clos")
+    root["rank_list"][0]["level_list"] = root["rank_list"][0]["level_list"][:1]
+    assert _machine.classify_root(root, topo, 0) == "mesh_and_clos"
+
+
+@pytest.mark.parametrize("board,accepted", [(3, True), (7, True), (0x44, True), (0x46, False)])
+def test_clos_endpoints_with_mesh_still_require_validated_board(monkeypatch, tmp_path, board, accepted):
+    root, topo = topology("mesh_clos")
+    root["rank_list"][0]["level_list"] = root["rank_list"][0]["level_list"][:1]
+    topo_path = tmp_path / "topology.json"
+    topo_path.write_text(json.dumps(topo))
+    root["topo_file_path"] = str(topo_path)
+    root_path = tmp_path / "rootinfo.json"
+    root_path.write_text(json.dumps(root))
+    monkeypatch.setattr(_machine, "board_id", lambda physical: board)
+    if accepted:
+        assert _machine.detect_physical(0, root_path)["machine_type"] == "mesh_clos"
+    else:
+        with pytest.raises(ValueError, match="board is not validated"):
+            _machine.detect_physical(0, root_path)
+
+
+def test_mesh_only_declaration_still_rejects_undeclared_clos():
+    root, topo = topology("mesh_clos")
+    root["rank_list"][0]["level_list"] = root["rank_list"][0]["level_list"][1:]
+    with pytest.raises(ValueError, match="disagree"):
+        _machine.classify_root(root, topo, 0)
+
+
+def test_clos_endpoint_claim_requires_clos_topology_even_with_mesh():
+    root, topo = topology("mesh_clos")
+    root["rank_list"][0]["level_list"] = root["rank_list"][0]["level_list"][:1]
+    topo["edge_list"] = [topo["edge_list"][-1]]
+    with pytest.raises(ValueError, match="disagree"):
+        _machine.classify_root(root, topo, 0)
+
+
 @pytest.mark.parametrize("fault", ["device", "duplicate", "empty", "eid", "mismatch", "pcie"])
 def test_incomplete_or_ambiguous_evidence_is_rejected(fault):
     root, topo = topology()

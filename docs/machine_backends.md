@@ -98,7 +98,10 @@ print(buffer.machine_type, buffer.machine_selection)
 
 `auto` 读取当前物理 device 对应的 `/etc/hccl_rootinfo.json` 及其中引用的 topo 文件。
 `TOPO_FILE_DESC` 按 topo 边声明解释；有 Clos 且无 NPU Mesh 的设备选择 `global_clos`。
-Mesh+Clos 还需已核对的 Mesh+Clos board 规则（0x03/0x07）。完整四卡 Mesh 域与 board `0x6c`
+rootinfo 只列出 `CLOS` 端点时，若引用的 topo 对当前设备同时描述 Mesh 和 Clos，
+仍按 Mesh+Clos 识别；未列出 Mesh 不等于硬件没有 Mesh。声明的网络必须有对应 topo 证据，
+端点和物理设备校验保持不变。
+Mesh+Clos 还需已核对的 Mesh+Clos board 规则（0x03/0x07/0x44）。完整四卡 Mesh 域与 board `0x6c`
 共同选择 `mesh_pcie`；主机 NIC 的 `d2h` 声明不算 NPU Clos。
 缺省文件缺失时可回退到 Mesh+Clos 及 `0x6c` 的
 DCMI board 规则；DCMI 查询超时为 5 秒，不重试。未知 board、缺失端点、文件矛盾或
