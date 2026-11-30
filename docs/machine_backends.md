@@ -109,6 +109,23 @@ DCMI board 规则；DCMI 查询超时为 5 秒，不重试。未知 board、缺�
 `rootinfo_path="/path/to/rootinfo.json"` 可指定文件；显式文件错误不会悄悄回退。
 这些信息是拓扑声明，不证明物理连接健康或带宽利用率。
 
+现场已核对的 `mindcluster-tools rootinfo` 实际入口为
+`unofficial_ascend_tools.rankinfo.main`，不是这里引用的官方格式规范。
+该安装版本的 `product_server.py::process_clos` 在添加 Clos EID 和物理端口后，
+把对应端点层标为 `CLOS`；这个标记不否定引用 topo 中的 Mesh 边。
+其 `--max_level` 默认值为 4，通过 `layer.layer >= max_level` 截断层数，
+不是显式生成 Mesh 的开关。已检查的 CLI 和 13 个 rankinfo 模块没有 Mesh 选项或
+`MESH` 字符串字面量，因此不建议通过猜测参数或改写 rootinfo 来补充 MESH 声明。
+这些结论仅适用于核对过的安装源码；其他生成器版本需要单独核对。
+
+本次源码证据身份（SHA256）：
+
+| 文件 | SHA256 |
+| --- | --- |
+| `main.py` | `014cf7a18d2aea93abd31b6dfd37ac694e61a81f7ca52cc56e5c400a32afaf55` |
+| `npu.py` | `d1cfba92d0cf11fe5a1fb66963382dd8bf142492ce84871ceb2f7a922f13c5ef` |
+| `product_server.py` | `526626a72cad16c801e4f5c07fbc4aaa3ef790789fd37faa81487d73cd3914c5` |
+
 现场没有可靠 rootinfo 时使用 `machine_type="global_clos"` 或 `"mesh_clos"`。显式选择跳过
 自动探测，但不修改 SHMEM 自身的拓扑初始化；依赖的驱动/SDK 仍须支持该环境。
 传入 EP ProcessGroup/MPI communicator 时，构造阶段先核对全组的后端选择和探测错误，
