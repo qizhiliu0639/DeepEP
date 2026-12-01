@@ -12,7 +12,9 @@ constexpr uint32_t kPackOffset=ubx::Align(kTaskOffset+u::kMaxTasks*sizeof(u::Sen
 constexpr uint32_t kSendScratch=kPackOffset+u::kDoubleRelayBytes;
 constexpr uint32_t kLocalBegin=16U, kRelayBegin=24U, kReceiverBegin=40U;
 constexpr uint32_t kRelayWorkers=24U;
-static_assert(kSendScratch+rdma::kScratchBytes < u::ReceiverUbLayout(32U,1U).bytes,"sender scratch fits receiver UB");
+static_assert(ubx::kPayloadWqeBytes==rdma::wqe_blocks(4U)*rdma::kBlockBytes,"four-SGE WQE stride");
+static_assert(ubx::kPayloadWqeOffset>=rdma::kScratchBytes,"payload list excludes CQE and doorbell scratch");
+static_assert(kSendScratch+ubx::kPayloadScratchBytes < u::ReceiverUbLayout(32U,1U).bytes,"sender scratch fits receiver UB");
 
 // P6-validated queue machinery; all application QPs remain exclusively owned
 // by this layer for the Session lifetime. QP0 belongs to SHMEM controls.
@@ -140,12 +142,12 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
         const rdma::Sge sges[4]={{offset,n*u::kHiddenBytes,0},
             {offset+kStageScales,n*u::kPaddedScaleBytes,0},
             {offset+kStageWeights,n*u::kWeightBytes,0},{offset+kStageFlag,32U,0}};
-        const bool commit=batch==1U || task+1U==owned.first+owned.count;
-        rdma::encode_write(queue.queue,io,batch*128U,queue.state.sq_head+batch*2U,
+        const bool commit=batch+1U==ubx::kPayloadBatchWr || task+1U==owned.first+owned.count;
+        rdma::encode_write(queue.queue,io,ubx::kPayloadWqeOffset+batch*ubx::kPayloadWqeBytes,queue.state.sq_head+batch*2U,
             queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),sges,4U,bytes,commit);
         ++batch;
         if(commit) {
-            CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U));
+            CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,ubx::kPayloadWqeOffset,batch,batch*2U));
             rdma::detail::save_state(queue.state_address,queue.state);
             batch=0U;
         }

@@ -40,3 +40,29 @@ writes, one conversion after GlobalReady, and repeated calls do not duplicate it
 Device MTE visibility, actual output equivalence and performance still require
 EP32 verification. Compare to2609f15 with the same fixed inputs and graph clock
 configuration; do not infer a gain from host tests.
+
+## O4 four-WR payload submission experiment
+
+This candidate starts directly at O1 `807f934`, independently of O3/O5 and the
+contiguous single-SGE experiment. Each native sender core owns one peer/QP;
+there is no SIMT Peer Visit loop to merge in this path. The payload sender now
+submits at most four four-SGE WRs per Doorbell rather than two, with only the
+last WR signaled. The final partial batch submits immediately. Route submission,
+scalar WQE encoding, O1 ready scheduling and final Quiet are unchanged.
+
+Each four-SGE WQE is 128 bytes (two SQ blocks). A four-WR batch needs 512 bytes
+at scratch offset 512, separate from the existing CQE/doorbell/control scratch
+below 512. Total sender RDMA scratch grows from 512 to 1024 bytes; its global
+UB start remains 14176, giving an end of 15200. The existing static assertion
+checks this against the smallest supported receiver UB workspace, so allocated
+per-core UB does not grow. Registered per-packet staging remains distinct and
+alive through the original Quiet after local receive. SQ/WR/CQE accounting,
+ring wrap, stop marker and queue capacity checks retain their original rules.
+
+The CPU NIC model verifies production batch constants, partial batches, exact
+four-SGE received bytes, a four-WR batch crossing the SQ ring, one CQE and one
+Doorbell per batch, and refusal to consume an entire SQ without a stop slot.
+For N packets, payload Doorbells become ceil(N/4) instead of ceil(N/2); at BS32
+many sender cores may own at most two packets and therefore see no reduction.
+No hardware correctness or performance improvement is claimed before CANN 9.3
+build/JIT and same-round EP32 B32/M32 testing against O1.

@@ -1,5 +1,6 @@
 // Model the NIC's SGL gather and CQE generation independently of the device publisher.
 #include <deep_ep/comm/rdma_wire.hpp>
+#include <deep_ep/layout/ep/ubx_dispatch.hpp>
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -13,13 +14,14 @@ struct Nic {
                 0x100000, 4096,     0x200000, 4096,   8,      8,      64,     8,      37,
                 0x123456, 0x654321, 4,        4,      7,      1,      0};
     std::array<uint8_t, 1024> scratch{};
-    std::array<uint8_t, 512> sq{};
+    std::array<uint8_t, 1024> sq{};
     std::array<std::array<uint32_t, 16>, 8> cq{};
     std::array<uint32_t, 16> current_cqe{};
     std::map<uint64_t, Pending> pending;
     std::array<uint8_t, 4096> local{}, remote{};
     std::vector<int> order;
     std::vector<uint64_t> published_addresses;
+    uint32_t doorbells = 0;
     uint32_t nic_sq = 0, nic_wr = 0, nic_cq = 0, published_head = 0, sq_tail = 0, cq_tail = 0;
 
     Nic()
@@ -55,6 +57,7 @@ struct Nic {
     void publish_sq(const Queue&, uint32_t head)
     {
         order.push_back(3);
+        ++doorbells;
         published_head = head;
     }
     void read_cqe(uint64_t address)
@@ -73,7 +76,7 @@ struct Nic {
     uint32_t network_word(uint32_t offset) const
     {
         uint32_t value = 0;
-        for (uint32_t byte = 0; byte < 4; ++byte) value = value * 256 + sq[(offset + byte) % sq.size()];
+        for (uint32_t byte = 0; byte < 4; ++byte) value = value * 256 + sq[(offset + byte) % (queue.sq_depth * kBlockBytes)];
         return value;
     }
     uint64_t network_address(uint32_t offset) const
@@ -107,7 +110,7 @@ struct Nic {
             }
             assert(copied == network_word(start + 20));
             if (task & (1U << 29)) {
-                assert(sq[(start + 1) % sq.size()] & 0x80U);
+                assert(sq[(start + 1) % (queue.sq_depth * kBlockBytes)] & 0x80U);
                 auto& entry = cq[nic_cq % queue.cq_depth];
                 entry = {};
                 entry[0] = queue.qpn | ((nic_cq & queue.cq_depth) ? 0x80000000U : 0);
@@ -295,4 +298,44 @@ int main()
         nic.execute();
         assert(quiet(nic.queue, state, nic, 10) == Status::success);
     }
+    // Production payload batch policy, including all partial tails and SQ wrap.
+    for (uint32_t total : {1U, 2U, 3U, 4U, 5U, 7U, 8U, 9U, 17U}) {
+        Nic nic;
+        nic.queue.sq_depth = 16;
+        QueueState state;
+        // Start near the physical ring end so the first full batch splits.
+        state.sq_head = state.sq_completed = nic.nic_sq = nic.sq_tail = 14;
+        state.wr_head = state.wr_completed = nic.nic_wr = 7;
+        const uint32_t max_batch = deep_ep::ubx::kPayloadBatchWr;
+        const uint32_t scratch = deep_ep::ubx::kPayloadWqeOffset;
+        static_assert(deep_ep::ubx::kPayloadScratchBytes == 1024U);
+        const Sge sges[]{{0, 32, 0}, {256, 32, 0}, {512, 32, 0}, {768, 32, 0}};
+        for (uint32_t begin = 0; begin < total; begin += max_batch) {
+            const uint32_t count = total - begin < max_batch ? total - begin : max_batch;
+            for (uint32_t w = 0; w < count; ++w)
+                encode_write(nic.queue, nic, scratch + w * deep_ep::ubx::kPayloadWqeBytes,
+                             state.sq_head + 2 * w, state.wr_head + w, (begin + w) * 128,
+                             sges, 4, 128, w + 1 == count);
+            assert(post_send_batch(nic.queue, state, nic, scratch, count, 2 * count) == Status::success);
+            nic.execute();
+            assert(nic.nic_cq == nic.doorbells);  // exactly one tail CQE per submission
+            assert(quiet(nic.queue, state, nic, 10) == Status::success);
+            assert(state.sq_completed == 14 + 2 * (begin + count));
+            assert(state.wr_completed == 7 + begin + count);
+        }
+        assert(nic.doorbells == (total + max_batch - 1) / max_batch);
+        if (total >= 4) assert(nic.doorbells < (total + 1) / 2);
+        for (uint32_t packet = 0; packet < total; ++packet)
+            for (uint32_t segment = 0; segment < 4; ++segment)
+                assert(!std::memcmp(nic.remote.data() + packet * 128 + segment * 32,
+                                    nic.local.data() + segment * 256, 32));
+    }
+    {
+        Nic nic;
+        QueueState state;
+        // A four-WR/two-block batch cannot consume the entire SQ (stop required).
+        assert(post_send_batch(nic.queue, state, nic, 0, 4, 8) == Status::no_space);
+        assert(nic.doorbells == 0 && state.sq_head == 0 && state.cq_head == 0);
+    }
+
 }

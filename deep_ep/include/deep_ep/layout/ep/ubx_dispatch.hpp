@@ -6,6 +6,11 @@
 #include <deep_ep/impls/ep/ubx_native/route_sync.h>
 namespace deep_ep::ubx {
 constexpr uint32_t kCores = 56U;
+// Payload-only submission policy. CQE/doorbell scratch stays below the WQE list.
+constexpr uint32_t kPayloadBatchWr = 4U;
+constexpr uint32_t kPayloadWqeBytes = 128U;
+constexpr uint32_t kPayloadWqeOffset = 512U;
+constexpr uint32_t kPayloadScratchBytes = kPayloadWqeOffset + kPayloadBatchWr * kPayloadWqeBytes;
 constexpr uint64_t kAlignment = 2ULL * 1024U * 1024U;
 constexpr uint64_t kOriginalBytes = 8ULL << 30U;
 constexpr uint64_t kWindowBytes = 4ULL << 30U;
