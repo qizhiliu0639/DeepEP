@@ -20,6 +20,7 @@ struct Nic {
     std::array<uint8_t, 4096> local{}, remote{};
     std::vector<int> order;
     std::vector<uint64_t> published_addresses;
+    uint32_t completion_publications = 0;
     uint32_t nic_sq = 0, nic_wr = 0, nic_cq = 0, published_head = 0, sq_tail = 0, cq_tail = 0;
 
     Nic()
@@ -57,7 +58,7 @@ struct Nic {
         order.push_back(3);
         published_head = head;
     }
-    void read_cqe(uint64_t address)
+    void read_cqe(uint64_t address, uint32_t /* owner */)
     {
         current_cqe = cq.at((address - queue.cq) / 64);
     }
@@ -67,6 +68,7 @@ struct Nic {
     }
     void publish_completion(const Queue&, uint32_t sq_done, uint32_t cq_done)
     {
+        ++completion_publications;
         sq_tail = sq_done;
         cq_tail = cq_done;
     }
@@ -295,4 +297,33 @@ int main()
         nic.execute();
         assert(quiet(nic.queue, state, nic, 10) == Status::success);
     }
+    // Quiet coalesces tail publication, but never retires an unproven CQE.
+    for (uint32_t failure = 0; failure < 4; ++failure) {
+        Nic nic;
+        QueueState state;
+        for (uint32_t i = 0; i < 3; ++i)
+            assert(post_send(nic.queue, state, nic, i * 32, i * 32, 32) == Status::success);
+        nic.execute();
+        if (failure == 1) nic.cq[1][1] = 31U << 27;  // unready after one success
+        if (failure == 2) { nic.cq[1][1] = 30U << 27; nic.cq[1][7] |= 5U; }
+        if (failure == 3) nic.cq[1][0] ^= 1U;  // wrong QP after one success
+        const Status result = quiet(nic.queue, state, nic, 5);
+        assert(result == (failure == 0 ? Status::success : failure == 1 ? Status::timeout :
+                          failure == 2 ? Status::completion_error : Status::protocol_error));
+        const uint32_t completed = failure ? 1 : 3;
+        assert(state.sq_completed == completed && state.wr_completed == completed);
+        assert(state.cq_completed == completed && nic.sq_tail == completed && nic.cq_tail == completed);
+        assert(nic.completion_publications == 1);
+        if (!failure) {
+            assert(quiet(nic.queue, state, nic, 0) == Status::success);
+            assert(nic.completion_publications == 1);  // empty Quiet does not republish
+            QueueState restored = state;
+            assert(post_send(nic.queue, restored, nic, 128, 128, 32) == Status::success);
+            nic.execute();
+            assert(poll_completion(nic.queue, restored, nic) == Status::success);
+            assert(nic.completion_publications == 2 && nic.cq_tail == 4);
+            assert(!std::memcmp(nic.remote.data(), nic.local.data(), 96));
+        }
+    }
+
 }

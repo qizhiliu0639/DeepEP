@@ -65,6 +65,8 @@ __aicore__ inline void PackRoute(uint32_t bs,const AscendC::LocalTensor<uint8_t>
 __aicore__ inline uint32_t SendRoute(const DispatchContext& ctx,const ubx::BankLayout& mem,
     uint32_t worker,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,
     rdma::QueueContext& queue) {
+    const uint32_t peer=(1U-ctx.view.rank/16U)*16U+worker*4U+ctx.view.rank%4U;
+    BindRdma(ctx,peer,9U,queue);
     ReadGmVector(uint64_t(ctx.expert_ids),w,u::LocalRouteBytes(mem.bs));
     PackRoute(mem.bs,w);
     const auto packet=w[u::kFullRouteBytes];
@@ -73,8 +75,6 @@ __aicore__ inline uint32_t SendRoute(const DispatchContext& ctx,const ubx::BankL
     auto* source=comm::Stage(ctx.view,u::RouteSlotBytes(mem.bs));
     CopyOutGm(uint64_t(source),packet,u::RouteSlotBytes(mem.bs));
     u::Sync<AscendC::HardEvent::MTE3_S>();
-    const uint32_t peer=(1U-ctx.view.rank/16U)*16U+worker*4U+ctx.view.rank%4U;
-    BindRdma(ctx,peer,9U,queue);
     CheckRdma(rdma::post_send(queue,mem.RouteRx(ctx.view.rank%16U),0,
                               u::RouteSlotBytes(mem.bs),w));
     return peer;
@@ -101,6 +101,8 @@ __aicore__ inline void ReadRelayRoutes(const DispatchContext& ctx,const ubx::Ban
 __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLayout& mem,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,uint32_t peer,
     rdma::QueueContext& queue) {
+    // Acquire immutable QP/MR context before vector route and packet preparation.
+    BindRdma(ctx,peer,ctx.core.index%8U+1U,queue);
     ReadGmVector(uint64_t(ctx.expert_ids),w,mem.bs*8U*4U);
     u::Sync<AscendC::HardEvent::S_V>();
     const uint32_t group=ctx.core.index/8U;
@@ -110,9 +112,8 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
     uint32_t count=0U;
     u::PackFullMasks(mem.bs,w[kMaskOffset],records,count);
     const auto owned=u::OwnedTasks(count,ctx.core.index%8U);
-    BindRdma(ctx,peer,ctx.core.index%8U+1U,queue);
     const auto scratch=w[kSendScratch];
-    rdma::detail::DeviceIo io(scratch);
+    rdma::detail::DeviceIo io(scratch, &queue.pending_cache);
     uint32_t batch=0U;
     for(uint32_t task=owned.first;task<owned.first+owned.count;++task) {
         const uint32_t token=records.GetValue(task*2U),n=records.GetValue(task*2U+1U);
@@ -145,8 +146,14 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
             queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),sges,4U,bytes,commit);
         ++batch;
         if(commit) {
-            CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U));
-            rdma::detail::save_state(queue.state_address,queue.state);
+            const auto result=rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U);
+            if(result!=rdma::Status::success) {
+                queue.pending_cache.checkpoint();
+                rdma::detail::save_state(queue.state_address,queue.state);
+                CheckRdma(result);
+            }
+            // The context remains live until Quiet after local receive; the
+            // NIC consumes SQ/Payload, not the software QueueState snapshot.
             batch=0U;
         }
     }

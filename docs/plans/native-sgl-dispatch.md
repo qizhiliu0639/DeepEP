@@ -40,3 +40,31 @@ writes, one conversion after GlobalReady, and repeated calls do not duplicate it
 Device MTE visibility, actual output equivalence and performance still require
 EP32 verification. Compare to2609f15 with the same fixed inputs and graph clock
 configuration; do not infer a gain from host tests.
+
+## O1 + O5 queue context and completion experiment
+
+This candidate starts at O1 `807f934`. It retains O1 readiness scheduling,
+four-SGE packet layout and the two-WR submission size. QP context acquisition is
+moved before route/payload preparation; this is early synchronous acquisition,
+not an asynchronous hardware-prefetch API.
+
+Application Pending records use one owner-private cache line per QueueContext.
+A line transition writes back a dirty line and invalidates the next line; a
+persistent state checkpoint also writes back the dirty Pending line. This does
+not remove SQ, CQE or Doorbell visibility operations. The payload context lives
+through the original local receive overlap, so per-batch software QueueState
+snapshots are deferred to Quiet; error submission checkpoints are retained.
+The persistent QueueState/Pending ABI and queue ownership are unchanged.
+
+CQ polling checks owner/opcode through Scalar before moving a ready entry into
+UB. Quiet drains proven completions and publishes their final SQ/CQ boundary
+once, including proven progress before timeout/error. Nonblocking polling still
+publishes its completion immediately. Failed or unready entries are not retired.
+
+CPU NIC tests cover prefix completion followed by timeout/error, empty Quiet,
+state restoration, ring wrap and normal nonblocking publication. Host stubs
+exercise the actual Pending cache and ready/unready CQE paths, but do not prove
+CANN compilation, cache coherence or device ordering. CANN 9.3 compilation and
+EP32 B32/M32 correctness/performance against O1 remain required; no speedup is
+claimed before those results. Fixed-route evidence does not validate arbitrary
+route/packet-shape changes or Combine.

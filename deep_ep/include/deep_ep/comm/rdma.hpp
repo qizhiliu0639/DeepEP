@@ -50,9 +50,31 @@ __aicore__ inline void write_u32(uint64_t address, uint32_t value)
     flush(address, 4);
 }
 
+// Pending is read and written only by this QP's single AIV owner, never by
+// the NIC. Keep one line resident until a transition or persistent checkpoint.
+struct PendingCache {
+    uint64_t line = 0;
+    bool dirty = false;
+
+    __aicore__ inline void checkpoint()
+    {
+        if (dirty) flush(line, 64);
+        dirty = false;
+    }
+    __aicore__ inline void select(uint64_t address)
+    {
+        const uint64_t next = address & ~uint64_t(63);
+        if (next == line) return;
+        checkpoint();
+        flush(next, 64);
+        line = next;
+    }
+};
+
 class DeviceIo {
 public:
-    __aicore__ explicit DeviceIo(const AscendC::LocalTensor<uint8_t>& scratch) : scratch_(scratch) {}
+    __aicore__ explicit DeviceIo(const AscendC::LocalTensor<uint8_t>& scratch, PendingCache* pending = nullptr)
+        : scratch_(scratch), pending_(pending) {}
 
     __aicore__ inline void write_word(uint32_t offset, uint32_t value)
     {
@@ -74,12 +96,15 @@ public:
     }
     __aicore__ inline void store_pending(uint64_t address, Pending pending)
     {
+        if (pending_) pending_->select(address);
         *reinterpret_cast<__gm__ uint64_t*>(address) = uint64_t(pending.sq_end) | (uint64_t(pending.wr_end) << 32);
-        flush(address, sizeof(Pending));
+        if (pending_) pending_->dirty = true;
+        else flush(address, sizeof(Pending));
     }
     __aicore__ inline Pending load_pending(uint64_t address)
     {
-        flush(address, sizeof(Pending));
+        if (pending_) pending_->select(address);
+        else flush(address, sizeof(Pending));
         const uint64_t value = *reinterpret_cast<__gm__ uint64_t*>(address);
         return Pending{uint32_t(value), uint32_t(value >> 32)};
     }
@@ -97,9 +122,15 @@ public:
         sync<AscendC::HardEvent::MTE3_S>();
         st_dev(doorbell, reinterpret_cast<__gm__ uint64_t*>(address), 0);
     }
-    __aicore__ inline void read_cqe(uint64_t address)
+    __aicore__ inline void read_cqe(uint64_t address, uint32_t owner)
     {
         flush(address, 64);
+        const auto* words = reinterpret_cast<const __gm__ uint32_t*>(address);
+        cqe_identity_ = words[0];
+        cqe_opcode_ = words[1];
+        // Owner publication makes a ready entry stable until CQ retirement.
+        // An unready entry needs no MTE2 transfer or event round trip.
+        if ((cqe_identity_ >> 31) != owner || (cqe_opcode_ >> 27) == 31U) return;
         AscendC::GlobalTensor<uint8_t> source;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(address), 64);
         AscendC::DataCopyPad(scratch_[320], source, AscendC::DataCopyExtParams{1, 64, 0, 0, 0},
@@ -108,6 +139,8 @@ public:
     }
     __aicore__ inline uint32_t cqe_word(uint32_t index)
     {
+        if (index == 0) return cqe_identity_;
+        if (index == 1) return cqe_opcode_;
         return scratch_[320].ReinterpretCast<uint32_t>().GetValue(index);
     }
     __aicore__ inline void publish_completion(const Queue& queue, uint32_t sq_tail, uint32_t cq_tail)
@@ -120,6 +153,8 @@ public:
 
 private:
     AscendC::LocalTensor<uint8_t> scratch_;
+    PendingCache* pending_;
+    uint32_t cqe_identity_ = 0, cqe_opcode_ = 0;
 };
 
 __aicore__ inline QueueState load_state(uint64_t address)
@@ -159,6 +194,7 @@ struct QueueContext {
     Queue queue;
     QueueState state;
     uint64_t state_address;
+    detail::PendingCache pending_cache;
 };
 
 // Bind a normalized Host-owned queue/MR view. The caller exclusively owns the
@@ -169,6 +205,7 @@ __aicore__ inline Status bind_queue(QueueContext& context, const Queue& queue, u
     if (valid != Status::success || !state_address || (state_address & 63U)) return Status::invalid;
     context.queue = queue;
     context.state_address = state_address;
+    context.pending_cache = {};
     context.state = detail::load_state(state_address);
     auto& state = context.state;
     if (!state.reserved[0]) {
@@ -234,6 +271,7 @@ __aicore__ inline Status bind_queue(QueueContext& context, uint32_t peer, uint32
     const Status valid = validate_queue(context.queue);
     if (valid != Status::success) return valid;
     context.state_address = state_address;
+    context.pending_cache = {};
     context.state = detail::load_state(state_address);
     auto& state = context.state;
     const uint32_t head = detail::read_u32(sq->head_addr), tail = detail::read_u32(sq->tail_addr);
@@ -256,8 +294,9 @@ __aicore__ inline Status bind_queue(QueueContext& context, uint32_t peer, uint32
 __aicore__ inline Status post_send(QueueContext& context, uint64_t remote_offset, uint64_t local_offset, uint32_t bytes,
                                    const AscendC::LocalTensor<uint8_t>& scratch)
 {
-    detail::DeviceIo io(scratch);
+    detail::DeviceIo io(scratch, &context.pending_cache);
     const Status result = post_send(context.queue, context.state, io, remote_offset, local_offset, bytes);
+    context.pending_cache.checkpoint();
     detail::save_state(context.state_address, context.state);
     return result;
 }
@@ -265,16 +304,18 @@ __aicore__ inline Status post_send(QueueContext& context, uint64_t remote_offset
 __aicore__ inline Status post_send_sgl(QueueContext& context, uint64_t remote_offset, const Sge* sges,
                                        uint32_t num_sges, const AscendC::LocalTensor<uint8_t>& scratch)
 {
-    detail::DeviceIo io(scratch);
+    detail::DeviceIo io(scratch, &context.pending_cache);
     const Status result = post_send_sgl(context.queue, context.state, io, remote_offset, sges, num_sges);
+    context.pending_cache.checkpoint();
     detail::save_state(context.state_address, context.state);
     return result;
 }
 
 __aicore__ inline Status poll_completion(QueueContext& context, const AscendC::LocalTensor<uint8_t>& scratch)
 {
-    detail::DeviceIo io(scratch);
+    detail::DeviceIo io(scratch, &context.pending_cache);
     const Status result = poll_completion(context.queue, context.state, io);
+    context.pending_cache.checkpoint();
     detail::save_state(context.state_address, context.state);
     return result;
 }
@@ -282,8 +323,9 @@ __aicore__ inline Status poll_completion(QueueContext& context, const AscendC::L
 __aicore__ inline Status quiet(QueueContext& context, const AscendC::LocalTensor<uint8_t>& scratch,
                                uint32_t max_polls = 10000000)
 {
-    detail::DeviceIo io(scratch);
+    detail::DeviceIo io(scratch, &context.pending_cache);
     const Status result = quiet(context.queue, context.state, io, max_polls);
+    context.pending_cache.checkpoint();
     detail::save_state(context.state_address, context.state);
     return result;
 }
