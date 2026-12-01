@@ -35,3 +35,9 @@ if(DEEPEP_BUILD_RDMA_PROBE)
     target_link_options(rdma_sgl_probe PRIVATE --cce-fatobj-link)
     target_link_libraries(rdma_sgl_probe PRIVATE ascend_runtime ascendcl shmem stdc++ ${CMAKE_DL_LIBS})
 endif()
+
+add_executable(rdma_fusion_encode_test o3_encode_test.cpp)
+target_include_directories(rdma_fusion_encode_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/o3_stubs" "${DEEPEP_SOURCE_DIR}/deep_ep/include")
+target_compile_options(rdma_fusion_encode_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME rdma_fusion_encode COMMAND rdma_fusion_encode_test)

@@ -5,6 +5,7 @@
 #include <deep_ep/layout/ep/ubx_dispatch.hpp>
 #include <deep_ep/impls/ep/ubx_dispatch_io.hpp>
 #include <deep_ep/comm/rdma.hpp>
+#include <deep_ep/comm/rdma_batch_encode.hpp>
 namespace deep_ep::ubx_dispatch {
 constexpr uint32_t kMaskOffset=u::kFullRouteBytes;
 constexpr uint32_t kTaskOffset=kMaskOffset+u::kVectorPlanBytes;
@@ -12,7 +13,7 @@ constexpr uint32_t kPackOffset=ubx::Align(kTaskOffset+u::kMaxTasks*sizeof(u::Sen
 constexpr uint32_t kSendScratch=kPackOffset+u::kDoubleRelayBytes;
 constexpr uint32_t kLocalBegin=16U, kRelayBegin=24U, kReceiverBegin=40U;
 constexpr uint32_t kRelayWorkers=24U;
-static_assert(kSendScratch+rdma::kScratchBytes < u::ReceiverUbLayout(32U,1U).bytes,"sender scratch fits receiver UB");
+static_assert(kSendScratch+1024U < u::ReceiverUbLayout(32U,1U).bytes,"sender scratch fits receiver UB");
 
 // P6-validated queue machinery; all application QPs remain exclusively owned
 // by this layer for the Session lifetime. QP0 belongs to SHMEM controls.
@@ -138,15 +139,22 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
         // Reusing the packet UB requires completion; registered staging remains
         // untouched until Quiet after local receive, even across batch publishes.
         u::Sync<AscendC::HardEvent::MTE3_S>();
-        const rdma::Sge sges[4]={{offset,n*u::kHiddenBytes,0},
-            {offset+kStageScales,n*u::kPaddedScaleBytes,0},
-            {offset+kStageWeights,n*u::kWeightBytes,0},{offset+kStageFlag,32U,0}};
-        const bool commit=batch==1U || task+1U==owned.first+owned.count;
-        rdma::encode_write(queue.queue,io,batch*128U,queue.state.sq_head+batch*2U,
-            queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),sges,4U,bytes,commit);
+        const bool commit=batch==3U || task+1U==owned.first+owned.count;
         ++batch;
         if(commit) {
-            const auto result=rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U);
+            u::Sync<AscendC::HardEvent::S_V>();
+            for(uint32_t chunk=0;chunk<batch;chunk+=2U) {
+                auto encoded_state=queue.state;
+                encoded_state.sq_head+=chunk*2U;
+                encoded_state.wr_head+=chunk;
+                const uint32_t count=batch-chunk>2U ? 2U : batch-chunk;
+                rdma::encode_four_sge_batch(queue.queue,encoded_state,scratch[512U+chunk*128U],records,
+                    task+1U-batch+chunk,count,(task+1U-batch+chunk-owned.first)*kStageStride,kStageStride,
+                    mem.Landing(ctx.view.rank),u::kRelaySlotBytes,u::kHiddenBytes,
+                    u::kPaddedScaleBytes,u::kWeightBytes,kStageScales,kStageWeights,kStageFlag,chunk+count==batch);
+            }
+            u::Sync<AscendC::HardEvent::V_MTE3>();
+            const auto result=rdma::post_send_batch(queue.queue,queue.state,io,512U,batch,batch*2U);
             if(result!=rdma::Status::success) {
                 queue.pending_cache.checkpoint();
                 rdma::detail::save_state(queue.state_address,queue.state);
