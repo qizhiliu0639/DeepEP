@@ -1,6 +1,7 @@
 // Model the NIC's SGL gather and CQE generation independently of the device publisher.
 #include <deep_ep/comm/rdma_wire.hpp>
 #include <array>
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <map>
@@ -295,4 +296,90 @@ int main()
         nic.execute();
         assert(quiet(nic.queue, state, nic, 10) == Status::success);
     }
+    {
+        // Same two-WR Doorbells, one final CQE for the entire payload list.
+        // Three four-SGE WRs exercise a full batch followed by an odd tail.
+        Nic nic;
+        QueueState state;
+        for (uint32_t round = 0; round < 22000; ++round) {
+            const uint32_t base_wr = state.wr_head;
+            for (uint32_t part = 0; part < 2; ++part) {
+                const uint32_t count = part ? 1 : 2;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t slot = part * 2 + i;
+                    const uint32_t value = round * 3 + slot;
+                    std::memcpy(nic.local.data() + slot * 512, &value, sizeof(value));
+                    const Sge segments[]{{slot * 512, 32, 0}, {slot * 512 + 64, 32, 0},
+                                         {slot * 512 + 128, 32, 0}, {slot * 512 + 192, 32, 0}};
+                    encode_write(nic.queue, nic, i * 128, state.sq_head + i * 2,
+                                 state.wr_head + i, slot * 128, segments, 4, 128, part == 1);
+                }
+                assert(post_send_batch(nic.queue, state, nic, 0, count, count * 2, part == 1) == Status::success);
+                QueueState restored = state;  // native path checkpoints each batch
+                nic.execute();
+                if (!part) {
+                    assert(poll_completion(nic.queue, restored, nic) == Status::pending);
+                    assert(restored.wr_completed == base_wr);  // no CQE, no source reuse
+                } else {
+                    assert(quiet(nic.queue, restored, nic, 10) == Status::success);
+                    assert(restored.wr_completed == base_wr + 3 && restored.sq_completed == (round + 1) * 6);
+                    assert(restored.cq_completed == round + 1);
+                }
+                state = restored;
+            }
+            assert(nic.nic_wr == (round + 1) * 3 && nic.nic_cq == round + 1);
+            assert(std::count(nic.order.begin(), nic.order.end(), 3) == 2);
+            for (uint32_t token = 0; token < 3; ++token)
+                for (uint32_t segment = 0; segment < 4; ++segment)
+                    assert(!std::memcmp(nic.remote.data() + token * 128 + segment * 32,
+                                        nic.local.data() + token * 512 + segment * 64, 32));
+            nic.order.clear(); nic.published_addresses.clear();
+        }
+    }
+    {
+        Nic nic;
+        QueueState state;
+        const Sge sge{0, 32, 0};
+        encode_write(nic.queue, nic, 0, 0, 0, 0, &sge, 1, 32, false);
+        assert(post_send_batch(nic.queue, state, nic, 0, 1, 1, false) == Status::success);
+        nic.execute();
+        assert(poll_completion(nic.queue, state, nic) == Status::pending);
+        assert(quiet(nic.queue, state, nic, 10) == Status::protocol_error); // missing final fence
+        assert(state.wr_completed == 0 && nic.sq_tail == 0);
+    }
+    for (uint32_t fault = 0; fault < 3; ++fault) {
+        Nic nic;
+        QueueState state;
+        const Sge sge{0, 32, 0};
+        for (uint32_t i = 0; i < 3; ++i) {
+            encode_write(nic.queue, nic, 0, state.sq_head, state.wr_head, i * 32, &sge, 1, 32, i == 2);
+            assert(post_send_batch(nic.queue, state, nic, 0, 1, 1, i == 2) == Status::success);
+        }
+        if (fault) nic.execute();
+        if (fault == 1) { nic.cq[0][1] = 30U << 27; nic.cq[0][7] |= 5U; }
+        if (fault == 2) nic.cq[0][7] += 1U << 16;
+        assert(quiet(nic.queue, state, nic, 3) ==
+               (fault == 0 ? Status::timeout : fault == 1 ? Status::completion_error : Status::protocol_error));
+        assert(state.wr_completed == 0 && state.sq_completed == 0 && state.cq_completed == 0);
+    }
+
+    {
+        // Backpressure must leave enough SQ space to close an unsignaled list.
+        Nic nic;
+        QueueState state;
+        const Sge segments[]{{0, 32, 0}, {64, 32, 0}, {128, 32, 0}, {192, 32, 0}};
+        for (uint32_t i = 0; i < 2; ++i) {
+            encode_write(nic.queue, nic, 0, state.sq_head, state.wr_head, i * 128, segments, 4, 128, false);
+            assert(post_send_batch(nic.queue, state, nic, 0, 1, 2, false) == Status::success);
+        }
+        const auto published = nic.order.size();
+        assert(post_send_batch(nic.queue, state, nic, 0, 1, 2, false) == Status::no_space);
+        assert(nic.order.size() == published && state.sq_head == 4 && state.wr_head == 2 && state.cq_head == 0);
+        encode_write(nic.queue, nic, 0, state.sq_head, state.wr_head, 256, segments, 4, 128, true);
+        assert(post_send_batch(nic.queue, state, nic, 0, 1, 2, true) == Status::success);
+        nic.execute();
+        assert(quiet(nic.queue, state, nic, 10) == Status::success);
+        assert(state.sq_completed == 6 && state.wr_completed == 3 && state.cq_completed == 1);
+    }
+
 }

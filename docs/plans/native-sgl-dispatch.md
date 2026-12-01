@@ -40,3 +40,30 @@ writes, one conversion after GlobalReady, and repeated calls do not duplicate it
 Device MTE visibility, actual output equivalence and performance still require
 EP32 verification. Compare to2609f15 with the same fixed inputs and graph clock
 configuration; do not infer a gain from host tests.
+
+## Final-payload CQE experiment (independent of O3/O4/O5)
+
+This candidate starts directly at O1 `807f934`. The native sender already uses
+one fixed peer per payload core, two WRs per Doorbell, and batch-tail CQEs;
+it does not use the separate SIMT Visit/NoCQE+SO path. Here intermediate
+payload batches are unsignaled and only the final payload WR requests a CQE.
+That final boundary retires all preceding ordered WRs on the same QP. Route
+WRs retain their original completion policy; four-SGE encoding, batch size,
+state checkpoints and O1 receiver-ready scheduling are unchanged.
+
+No new early Quiet is introduced. Registered staging stays live while the
+core performs its independent local receive, then the existing Quiet consumes
+the final completion. Pending/SQ/WR/CQ accounting includes the whole payload
+list. Poll with an unfenced outstanding suffix reports pending; Quiet rejects
+an omitted final fence instead of claiming source reuse. Queue capacity still
+reserves a completion slot plus space for one maximum-size signaled tail WR
+and the invalid stop slot. A caller needing a larger final batch must reserve
+that batch separately; the native list is bounded well below its SQ capacity.
+
+CPU model validation covers full two-WR batches plus an odd tail, exact gathered
+bytes, persistent state restart between batches, SQ/CQ/16-bit WR wrap, missing
+fences and timeout/error/protocol CQEs. This is not a device performance result.
+The target experiment compares O1 and this candidate under the same CANN9.3,
+EP32 B32/M32 normal-route seed, fresh Session/cache and timing parameters.
+Report CQE reduction separately from Doorbell count (which is unchanged).
+CPU counts do not substitute for hardware CQ polling/elapsed-time measurements.

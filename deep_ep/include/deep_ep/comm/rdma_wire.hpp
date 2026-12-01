@@ -126,17 +126,24 @@ DEEPEP_RDMA_INLINE void encode_write(const Queue& queue, IO& io, uint32_t scratc
     }
 }
 
-// Publish one prepared, contiguous batch. The last WR requests the only CQE.
+// Publish one prepared, contiguous batch. When signaled, its last WR requests
+// a CQE covering every earlier WR on the same QP, including unsignaled batches.
+// The caller must eventually post a signaled tail before Quiet; all sources
+// remain live until that tail completes. Capacity checks reserve room for it.
 // SQ blocks, WRs and CQEs have separate counters; no SHMEM put/quiet helper may
 // operate on this physical queue while this layer has outstanding work.
 template <class IO>
 DEEPEP_RDMA_INLINE Status post_send_batch(const Queue& queue, QueueState& state, IO& io, uint32_t scratch_offset,
-                                          uint32_t wr_count, uint32_t blocks)
+                                          uint32_t wr_count, uint32_t blocks, bool signaled = true)
 {
     if (state.error != Status::success) return state.error;
     if (!wr_count || blocks < wr_count || uint64_t(blocks) > uint64_t(wr_count) * wqe_blocks(queue.max_sges))
         return Status::invalid;
-    if (blocks >= queue.sq_depth || state.sq_head - state.sq_completed >= queue.sq_depth - blocks ||
+    // An unsignaled prefix must leave room for at least one maximum-size
+    // signaled WR as well as the invalid stop slot. Otherwise it cannot drain.
+    const uint64_t reservation = uint64_t(blocks) + (signaled ? 0U : wqe_blocks(queue.max_sges));
+    if (reservation >= queue.sq_depth ||
+        state.sq_head - state.sq_completed >= queue.sq_depth - uint32_t(reservation) ||
         state.cq_head - state.cq_completed >= queue.cq_depth ||
         state.cq_head - state.cq_completed >= queue.pending_capacity)
         return Status::no_space;
@@ -156,11 +163,13 @@ DEEPEP_RDMA_INLINE Status post_send_batch(const Queue& queue, QueueState& state,
     }
     io.copy_sq(queue.sq + uint64_t(slot) * kBlockBytes, scratch_offset, kBlockBytes);
     const Pending pending{next_head, state.wr_head + wr_count};
-    io.store_pending(queue.pending_address + uint64_t(state.cq_head & (queue.pending_capacity - 1U)) * sizeof(Pending),
-                     pending);
+    if (signaled) {
+        io.store_pending(queue.pending_address + uint64_t(state.cq_head & (queue.pending_capacity - 1U)) * sizeof(Pending),
+                         pending);
+        ++state.cq_head;
+    }
     state.sq_head = next_head;
     state.wr_head = pending.wr_end;
-    ++state.cq_head;
     io.publish_sq(queue, next_head);
     return Status::success;
 }
@@ -197,7 +206,8 @@ template <class IO>
 DEEPEP_RDMA_INLINE Status poll_completion(const Queue& queue, QueueState& state, IO& io)
 {
     if (state.error != Status::success) return state.error;
-    if (state.cq_completed == state.cq_head) return Status::success;
+    if (state.cq_completed == state.cq_head)
+        return state.wr_completed == state.wr_head ? Status::success : Status::pending;
     const uint32_t slot = state.cq_completed & (queue.cq_depth - 1U);
     io.read_cqe(queue.cq + uint64_t(slot) * queue.cqe_bytes);
     const uint32_t identity = io.cqe_word(0), opcode = io.cqe_word(1) >> 27;
@@ -231,6 +241,9 @@ DEEPEP_RDMA_INLINE Status quiet(const Queue& queue, QueueState& state, IO& io, u
         const Status status = poll_completion(queue, state, io);
         if (status != Status::success && status != Status::pending) return status;
     }
+    // An unsignaled suffix has no completion proof. Never let an omitted
+    // final fence make its source storage appear reusable.
+    if (state.wr_completed != state.wr_head) return state.error = Status::protocol_error;
     return Status::success;
 }
 

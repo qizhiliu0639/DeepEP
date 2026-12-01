@@ -140,12 +140,13 @@ __aicore__ inline bool SendPayload(const DispatchContext& ctx,const ubx::BankLay
         const rdma::Sge sges[4]={{offset,n*u::kHiddenBytes,0},
             {offset+kStageScales,n*u::kPaddedScaleBytes,0},
             {offset+kStageWeights,n*u::kWeightBytes,0},{offset+kStageFlag,32U,0}};
-        const bool commit=batch==1U || task+1U==owned.first+owned.count;
+        const bool tail=task+1U==owned.first+owned.count;
+        const bool commit=batch==1U || tail;
         rdma::encode_write(queue.queue,io,batch*128U,queue.state.sq_head+batch*2U,
-            queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),sges,4U,bytes,commit);
+            queue.state.wr_head+batch,mem.Landing(ctx.view.rank,token),sges,4U,bytes,tail);
         ++batch;
         if(commit) {
-            CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U));
+            CheckRdma(rdma::post_send_batch(queue.queue,queue.state,io,0,batch,batch*2U,tail));
             rdma::detail::save_state(queue.state_address,queue.state);
             batch=0U;
         }
@@ -188,6 +189,8 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
         ReceiverDeviceIo io{w,&pipe,&ctx,&mem};io.Init();
         const auto status=u::ReceiveDenseSource<false>(io,receiver,rank/16U*16U+core,w,trace,epoch);
         EP_DEVICE_ASSERT(status==0U);
+        // Only the final payload WR requests a CQE. It proves completion of
+        // the complete send list; drain it after the independent local receive.
         if(pending) CheckRdma(rdma::quiet(queue,w));
         epoch.Join();
     } else if(core<kReceiverBegin) {
