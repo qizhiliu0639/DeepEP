@@ -76,7 +76,7 @@ DEEPEP_RDMA_INLINE bool power_of_two(uint32_t value)
     return value >= 2 && !(value & (value - 1));
 }
 
-DEEPEP_RDMA_INLINE uint32_t wqe_blocks(uint32_t count)
+DEEPEP_RDMA_INLINE constexpr uint32_t wqe_blocks(uint32_t count)
 {
     return (48U + count * 16U + 63U) / 64U;
 }
