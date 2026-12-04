@@ -94,10 +94,10 @@ int main() {
  assert(sink.calls==calls && sink.writes==0 && ticks[14] && ticks[15]>ticks[14]);
  trace.Traffic(0U,480U);copy.Traffic(0U,32U);trace.Traffic(1U,4096U);
  trace.Export();assert(sink.words[4]==2 && sink.words[5]==512 && sink.words[6]==1 && sink.words[7]==4096);
- assert(sink.writes==37 && sink.words[63]==0x455031365030ULL);
+ assert(sink.writes==53 && sink.words[63]==u::kReceiverCountersTag);
  assert(sink.words[110]==ticks[14] && sink.words[127]==ticks[31]);
  sink.enabled=false;trace.Mark(u::profile::P0RunEnd);trace.Export();
- assert(sink.calls==calls && sink.writes==37);
+ assert(sink.calls==calls && sink.writes==53);
 }
 ''')
     binary = tmp_path / 'trace'

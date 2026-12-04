@@ -24,7 +24,8 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     const uint64_t epochAddress=local+core*512U+ubx::kEpochOffset;
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     uint64_t stageTicks[32]{},stageTraffic[4]{};
-    u::StageTrace trace{ctx.profile,stageTicks,stageTraffic,u::IsSender(core)};
+    u::ReceiverCounters receiverCounters{};
+    u::StageTrace trace{ctx.profile,stageTicks,stageTraffic,u::IsSender(core),&receiverCounters};
 #else
     u::NoSenderProfile trace;
 #endif

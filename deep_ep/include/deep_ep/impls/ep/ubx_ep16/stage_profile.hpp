@@ -1,7 +1,9 @@
-// Diagnostic-only EP16 boundaries in the existing reference-profile record.
+// EP16接收档1：保留原阶段边界，独立tag导出Scalar计数。
+// Diagnostic EP16 boundaries and receiver counters in the existing reference record.
 #pragma once
 #include <deep_ep/comm/device_profile.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/sender_profile.h>
+#include <deep_ep/impls/ep/ubx_ep16/receiver_counters.hpp>
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
 namespace deep_ep::ubx_ep16 {
 struct StageTrace {
@@ -9,9 +11,26 @@ struct StageTrace {
     uint64_t* ticks;
     uint64_t* traffic;
     bool sender;
+    ReceiverCounters* receiver=nullptr;
+    __aicore__ inline void ReceiverLoad() const {
+        if(sink && sink->Enabled() && !sender && receiver) ++receiver->values[RcPayloadLoads];
+    }
+    __aicore__ inline void ReceiverOutput(uint32_t count) const {
+        if(sink && sink->Enabled() && !sender && receiver) receiver->Output(count);
+    }
     template<class Event>
-    __aicore__ inline void Mark(Event event,uint32_t=0U,uint32_t=0U,uint32_t=0U) const {
+    __aicore__ inline void Mark(Event event,uint32_t token=0U,uint32_t count=0U,uint32_t=0U) const {
         if (!sink || !sink->Enabled()) return;
+        if(!sender && receiver) {
+            switch(uint32_t(event)) {
+                case profile::PlanEnd: receiver->values[RcTasks]+=token; break;
+                case profile::ReceiverPayloadsIssued: receiver->values[RcIssued]+=token; break;
+                case profile::LocalIssueBegin: ++receiver->values[RcReadyChunks]; break;
+                case profile::P0ReceiverPass: receiver->Pass(); break;
+                case profile::P0ReceiverScan: receiver->Scan(token,count); break;
+                default: break;
+            }
+        }
         uint32_t slot=32U;
         switch(uint32_t(event)) {
             case profile::P0RunBegin: slot=0U; break;
@@ -57,7 +76,9 @@ struct StageTrace {
     }
     __aicore__ inline void Export() const {
         if (!sink || !sink->Enabled()) return;
-        sink->Detail(63U,0x455031365030ULL);
+        sink->Detail(63U,kReceiverCountersTag);
+        for(uint32_t i=0U;i<RcCounterCount;++i)
+            sink->Detail(kReceiverCounterFirstWord+i,receiver?receiver->values[i]:0U);
         for(uint32_t i=0U;i<4U;++i) sink->Detail(4U+i,traffic[i]);
         for(uint32_t i=0U;i<32U;++i) sink->Detail(96U+i,ticks[i]);
         // DeviceProfile::Finish publishes words0..127, including this extension.

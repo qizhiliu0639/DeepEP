@@ -46,9 +46,15 @@ class ReferenceTrace:
             raise RuntimeError('A reference profile must contain exactly one LL dispatch')
         self.raw = self.tensor.cpu().tolist()
         from .ep16_stage_profile_parse import is_stage_capture, parse_stage_records
-        self.report = (parse_stage_records(self.raw, self.frequency_hz)
-                       if is_stage_capture(self.raw)
-                       else parse_records(self.raw, self.operation, self.frequency_hz))
+        from .ep16_receiver_counts_parse import (
+            is_receiver_counter_capture, parse_receiver_counter_records,
+        )
+        if is_receiver_counter_capture(self.raw):
+            self.report = parse_receiver_counter_records(self.raw, self.frequency_hz)
+        elif is_stage_capture(self.raw):
+            self.report = parse_stage_records(self.raw, self.frequency_hz)
+        else:
+            self.report = parse_records(self.raw, self.operation, self.frequency_hz)
 
     def save(self, path, metadata=None):
         if self.report is None:

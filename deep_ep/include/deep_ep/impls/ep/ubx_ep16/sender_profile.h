@@ -116,7 +116,8 @@ enum Event : uint32_t {
     P0RunBegin = 1600, P0EpochLoadSubmitted, P0LlCountsBegin, P0LlCountsEnd,
     P0EpochJoinBegin, P0EpochJoinEnd, P0RunEnd,
     P0RouteWaitBegin, P0RouteWaitEnd,
-    P0FirstHopBegin, P0FirstHopEnd, P0DirectBegin, P0DirectEnd, P0RelayBegin, P0RelayEnd
+    P0FirstHopBegin, P0FirstHopEnd, P0DirectBegin, P0DirectEnd, P0RelayBegin, P0RelayEnd,
+    P0ReceiverPass, P0ReceiverScan // Scalar counters only; never read the clock
 };
 }
 struct alignas(32) SenderProfileRecord {

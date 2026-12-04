@@ -41,7 +41,7 @@ def is_stage_capture(raw):
     return any(len(core) > 7 and len(core[7]) > 7 and core[7][7] == TAG for core in raw)
 
 
-def parse_stage_records(raw, frequency_hz=None):
+def _parse_stage_records(raw, frequency_hz, expected_tag):
     if frequency_hz is not None and (
         isinstance(frequency_hz, bool) or not isinstance(frequency_hz, (int, float))
         or not math.isfinite(frequency_hz) or frequency_hz <= 0
@@ -56,7 +56,7 @@ def parse_stage_records(raw, frequency_hz=None):
         words = [v for row in slots for v in row]
         if any(type(v) is not int or not 0 <= v < 2**64 for v in words):
             raise ValueError('Invalid uint64 stage word')
-        if words[63] != TAG or words[51:54] != [core, 16, 56]:
+        if words[63] != expected_tag or words[51:54] != [core, 16, 56]:
             raise ValueError('Stage tag or core/world identity mismatch')
         if words[55:57] != [4, 1] or words[59:62] != [0x4C4C4350, 1, 1]:
             raise ValueError('Incomplete diagnostic header')
@@ -128,3 +128,8 @@ def parse_stage_records(raw, frequency_hz=None):
                 'and diagnostic publication; includes flag polling and epoch IO. Clock units '
                 'are raw cycles; microseconds '
                 'use the supplied frequency assumption.')
+
+
+def parse_stage_records(raw, frequency_hz=None):
+    """Parse only the legacy P0 tag; receiver-count records use their own parser."""
+    return _parse_stage_records(raw, frequency_hz, TAG)

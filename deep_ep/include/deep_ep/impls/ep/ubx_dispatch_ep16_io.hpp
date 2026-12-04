@@ -411,6 +411,9 @@ struct ReceiverDeviceIo {
         }
     }
     __aicore__ inline void Load(uint64_t address,uint32_t offset,uint32_t channel) {
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        if(stageTrace) stageTrace->ReceiverLoad();
+#endif
         if(u::kReceiverSlotsPerGroup>1U) {
             // 短批也按通知实际归属等待旧组搬出。
             if(loadOwner[channel]<u::kReceiverGroups) Acquire(loadOwner[channel]);
@@ -453,6 +456,9 @@ struct ReceiverDeviceIo {
         CopyOutput(address,offset,rows);
     }
     __aicore__ inline void OutputDense(uint64_t,uint32_t offset,uint32_t count,const uint32_t* rows) {
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        if(stageTrace) stageTrace->ReceiverOutput(count);
+#endif
         BeginOutput(offset);
         for(uint32_t i=0U;i<count;++i) {
             const auto token=workspace[offset+i*u::kSlotBytes];
