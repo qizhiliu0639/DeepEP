@@ -29,3 +29,44 @@ struct ReceiverCounters {
     }
 };
 }
+
+// 档2附加字段只占24..39；原32阶段和Finish发布范围不变。
+namespace deep_ep::ubx_ep16 {
+#ifndef DEEPEP_EP16_RECEIVER_TIMED
+#define DEEPEP_EP16_RECEIVER_TIMED 0
+#endif
+static_assert(DEEPEP_EP16_RECEIVER_TIMED==0 || DEEPEP_EP16_RECEIVER_TIMED==1,
+    "receiver diagnostic mode must be0 or1");
+constexpr bool kReceiverTimed=DEEPEP_EP16_RECEIVER_TIMED!=0;
+constexpr uint64_t kReceiverEnvelopeCountsTag=0x45503136524332ULL; // EP16RC2
+constexpr uint64_t kReceiverEnvelopeTimedTag=0x45503136525432ULL; // EP16RT2
+constexpr uint32_t kReceiverEnvelopeFirstWord=24U;
+enum ReceiverEnvelopeCounter : uint32_t {
+    RePreFlagBatches, RePreFlagSampled, RePostFlagBatches, RePostFlagSampled,
+    RePreFlagTicks, RePostFlagTicks,
+    ReAcquireCalls, ReAcquirePendingCalls, ReAcquireEmptyCalls,
+    ReAcquireTicks, ReAcquirePendingTicks, ReAcquireEmptyTicks,
+    ReWaitLoadCalls, ReWaitLoadTicks, ReOutputCalls, ReOutputTicks, ReCounterCount
+};
+static_assert(kReceiverEnvelopeFirstWord+ReCounterCount==40U,
+    "receiver envelopes must fit unchanged published words0..127");
+struct ReceiverEnvelopes {
+    uint64_t values[ReCounterCount]{};
+    __aicore__ inline void Flag(uint32_t count,bool afterReady,uint64_t ticks) {
+        const uint32_t i=afterReady?RePostFlagBatches:RePreFlagBatches;
+        ++values[i];values[i+1U]+=count;
+        values[afterReady?RePostFlagTicks:RePreFlagTicks]+=ticks;
+    }
+    __aicore__ inline void Acquire(bool pending,uint64_t ticks) {
+        ++values[ReAcquireCalls];values[ReAcquireTicks]+=ticks;
+        ++values[pending?ReAcquirePendingCalls:ReAcquireEmptyCalls];
+        values[pending?ReAcquirePendingTicks:ReAcquireEmptyTicks]+=ticks;
+    }
+    __aicore__ inline void WaitLoad(uint64_t ticks) {
+        ++values[ReWaitLoadCalls];values[ReWaitLoadTicks]+=ticks;
+    }
+    __aicore__ inline void Output(uint64_t ticks) {
+        ++values[ReOutputCalls];values[ReOutputTicks]+=ticks;
+    }
+};
+}

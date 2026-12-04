@@ -401,6 +401,10 @@ struct ReceiverDeviceIo {
     }
     __aicore__ inline void Acquire(uint32_t group) {
         const uint32_t bit=1U<<group;
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        const bool hadPending=(pending&bit)!=0U;
+        const uint64_t acquireBegin=stageTrace?stageTrace->EnvelopeBegin():0U;
+#endif
         // 覆盖UB组或复用其输入事件前等待本组搬出；其他组不排空，短批也按整组回收。
         if(pending&bit) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(ids[group]);pending&=~bit;
@@ -409,6 +413,9 @@ struct ReceiverDeviceIo {
                     if(loadOwner[channel]==group) loadOwner[channel]=u::kReceiverGroups;
             }
         }
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        if(stageTrace) stageTrace->ReceiverAcquire(hadPending,stageTrace->EnvelopeEnd(acquireBegin));
+#endif
     }
     __aicore__ inline void Load(uint64_t address,uint32_t offset,uint32_t channel) {
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
@@ -429,7 +436,13 @@ struct ReceiverDeviceIo {
     }
     __aicore__ inline void WaitLoad(uint32_t channel) {
         // 等待指令发往Vector流水；同一token的尾字段随后计算，不等凑齐四条搬入。
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        const uint64_t waitBegin=stageTrace?stageTrace->EnvelopeBegin():0U;
+#endif
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loadReady[channel]);
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        if(stageTrace) stageTrace->ReceiverWaitLoad(stageTrace->EnvelopeEnd(waitBegin));
+#endif
     }
     __aicore__ inline void BeforeTail() {
         if(tailPending) {
@@ -458,6 +471,7 @@ struct ReceiverDeviceIo {
     __aicore__ inline void OutputDense(uint64_t,uint32_t offset,uint32_t count,const uint32_t* rows) {
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
         if(stageTrace) stageTrace->ReceiverOutput(count);
+        const uint64_t submitBegin=stageTrace?stageTrace->EnvelopeBegin():0U;
 #endif
         BeginOutput(offset);
         for(uint32_t i=0U;i<count;++i) {
@@ -466,6 +480,9 @@ struct ReceiverDeviceIo {
             CopyOutGm(uint64_t(ctx->dynamic_scales)+uint64_t(rows[i])*u::kScaleBytes,
                 token[u::kHiddenBytes],u::kScaleBytes,TrafficTrace());
         }
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        if(stageTrace) stageTrace->ReceiverSubmit(stageTrace->EnvelopeEnd(submitBegin));
+#endif
     }
     __aicore__ inline void Record(uint32_t group) {
         // 完成通知位于整组DMA之后，下一次覆盖组中任意槽前消费。

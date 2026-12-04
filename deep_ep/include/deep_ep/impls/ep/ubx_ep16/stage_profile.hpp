@@ -12,6 +12,30 @@ struct StageTrace {
     uint64_t* traffic;
     bool sender;
     ReceiverCounters* receiver=nullptr;
+    ReceiverEnvelopes* envelopes=nullptr;
+    __aicore__ inline bool ReceiverEnabled() const {
+        return sink && sink->Enabled() && !sender && envelopes;
+    }
+    __aicore__ inline uint64_t EnvelopeBegin() const {
+        if constexpr(kReceiverTimed) { if(ReceiverEnabled()) return sink->Clock(); }
+        return 0U;
+    }
+    __aicore__ inline uint64_t EnvelopeEnd(uint64_t begin) const {
+        if constexpr(kReceiverTimed) { if(ReceiverEnabled()) return sink->Clock()-begin; }
+        return 0U;
+    }
+    __aicore__ inline void ReceiverFlag(uint32_t count,uint64_t elapsed) const {
+        if(ReceiverEnabled()) envelopes->Flag(count,ticks[17U]!=0U,elapsed);
+    }
+    __aicore__ inline void ReceiverAcquire(bool pending,uint64_t elapsed) const {
+        if(ReceiverEnabled()) envelopes->Acquire(pending,elapsed);
+    }
+    __aicore__ inline void ReceiverWaitLoad(uint64_t elapsed) const {
+        if(ReceiverEnabled()) envelopes->WaitLoad(elapsed);
+    }
+    __aicore__ inline void ReceiverSubmit(uint64_t elapsed) const {
+        if(ReceiverEnabled()) envelopes->Output(elapsed);
+    }
     __aicore__ inline void ReceiverLoad() const {
         if(sink && sink->Enabled() && !sender && receiver) ++receiver->values[RcPayloadLoads];
     }
@@ -76,7 +100,11 @@ struct StageTrace {
     }
     __aicore__ inline void Export() const {
         if (!sink || !sink->Enabled()) return;
-        sink->Detail(63U,kReceiverCountersTag);
+        const uint64_t tag=envelopes?
+            (kReceiverTimed?kReceiverEnvelopeTimedTag:kReceiverEnvelopeCountsTag):kReceiverCountersTag;
+        sink->Detail(63U,tag);
+        if(envelopes) for(uint32_t i=0U;i<ReCounterCount;++i)
+            sink->Detail(kReceiverEnvelopeFirstWord+i,envelopes->values[i]);
         for(uint32_t i=0U;i<RcCounterCount;++i)
             sink->Detail(kReceiverCounterFirstWord+i,receiver?receiver->values[i]:0U);
         for(uint32_t i=0U;i<4U;++i) sink->Detail(4U+i,traffic[i]);

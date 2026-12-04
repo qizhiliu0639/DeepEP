@@ -25,7 +25,8 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     uint64_t stageTicks[32]{},stageTraffic[4]{};
     u::ReceiverCounters receiverCounters{};
-    u::StageTrace trace{ctx.profile,stageTicks,stageTraffic,u::IsSender(core),&receiverCounters};
+    u::ReceiverEnvelopes receiverEnvelopes{};
+    u::StageTrace trace{ctx.profile,stageTicks,stageTraffic,u::IsSender(core),&receiverCounters,&receiverEnvelopes};
 #else
     u::NoSenderProfile trace;
 #endif

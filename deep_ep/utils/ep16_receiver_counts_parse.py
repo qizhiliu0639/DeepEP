@@ -18,10 +18,10 @@ def is_receiver_counter_capture(raw):
     return any(len(core) > 7 and len(core[7]) > 7 and core[7][7] == TAG for core in raw)
 
 
-def parse_receiver_counter_records(raw, frequency_hz=None):
+def _parse_receiver_counter_records(raw, frequency_hz, expected_tag):
     # The common validator reads only the unchanged stage/header/traffic fields.
     # It requires the new tag on every core; public legacy parsing rejects it.
-    result = _parse_stage_records(raw, frequency_hz, TAG)
+    result = _parse_stage_records(raw, frequency_hz, expected_tag)
     for core, slots in zip(result['cores'], raw):
         words = [value for row in slots for value in row]
         counts = dict(zip(COUNTERS, words[FIRST_WORD:FIRST_WORD+len(COUNTERS)]))
@@ -58,10 +58,15 @@ def parse_receiver_counter_records(raw, frequency_hz=None):
         core['stage_ticks_per_task'] = ({r['stage']: r['total_ticks']/tasks
                                         for r in result['records'] if r['core'] == core['core']}
                                        if tasks else None)
-    result.update(format=FORMAT, schema=1, counter_tag=TAG, counter_first_word=FIRST_WORD,
+    result.update(format=FORMAT, schema=1, counter_tag=expected_tag, counter_first_word=FIRST_WORD,
                   counter_names=list(COUNTERS), production_parent='481dfd1d0e2b96e64200019bb415567a7356b52b')
     result['interpretation'] += (' Tier1 adds Scalar counter updates, no per-token clocks. '
                                 'Counters are exported once after business completion. '
                                 'ready_chunks are <=4 issue chunks, not sampled readyCount batches. '
                                 'No per-slot waiting costs or DMA busy time are measured.')
     return result
+
+
+def parse_receiver_counter_records(raw, frequency_hz=None):
+    """Tier1 public parser rejects all tier2 modes."""
+    return _parse_receiver_counter_records(raw, frequency_hz, TAG)

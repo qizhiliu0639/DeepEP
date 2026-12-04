@@ -49,7 +49,12 @@ class ReferenceTrace:
         from .ep16_receiver_counts_parse import (
             is_receiver_counter_capture, parse_receiver_counter_records,
         )
-        if is_receiver_counter_capture(self.raw):
+        from .ep16_receiver_envelopes_parse import (
+            is_receiver_envelope_capture, parse_receiver_envelope_records,
+        )
+        if is_receiver_envelope_capture(self.raw):
+            self.report = parse_receiver_envelope_records(self.raw, self.frequency_hz)
+        elif is_receiver_counter_capture(self.raw):
             self.report = parse_receiver_counter_records(self.raw, self.frequency_hz)
         elif is_stage_capture(self.raw):
             self.report = parse_stage_records(self.raw, self.frequency_hz)

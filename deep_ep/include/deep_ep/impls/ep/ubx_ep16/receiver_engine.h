@@ -99,7 +99,13 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
         for(uint32_t batch=0U;batch<remaining;batch+=kReceiverSampleCopies) {
             const uint32_t count=remaining-batch<kReceiverSampleCopies?remaining-batch:kReceiverSampleCopies;
             const auto sampled=pending[batch];
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+            const uint64_t flagBegin=trace.EnvelopeBegin();
+#endif
             const uint64_t flags=CheckReceiverTasks(io,a,w,sampled,count,epoch,vectorEpoch,layout);
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+            trace.ReceiverFlag(count,trace.EnvelopeEnd(flagBegin));
+#endif
             uint32_t readyCount=0U;
             for(uint32_t i=0U;i<count;++i) {
                 const uint32_t task=sampled.GetValue(i);
