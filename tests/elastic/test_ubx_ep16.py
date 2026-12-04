@@ -283,14 +283,31 @@ void LoadEp16Token(LocalSenderIo& io,const u::LocalSenderLaunchArgs& a,
 ''' + issue + r'''
 int main() {
     uint64_t peers[16];for(unsigned i=0;i<16;++i) peers[i]=(uint64_t(i)+1)<<40;
+    peers[0]=0; // Zero is a valid cached base, never a miss sentinel.
+    {
+        uint64_t mutablePeers[16];std::copy(peers,peers+16,mutablePeers);
+        Ep16PeerBaseCache oldCache;
+        for(unsigned rank=0;rank<16;++rank) {
+            assert(oldCache.Get(mutablePeers,rank)==peers[rank]);
+            mutablePeers[rank]+=12345;
+            assert(oldCache.Get(mutablePeers,rank)==peers[rank]);
+        }
+        assert(oldCache.valid==0xffffU);
+        Ep16PeerBaseCache freshCache;
+        assert(freshCache.valid==0);
+        for(unsigned rank=0;rank<16;++rank)
+            assert(freshCache.Get(mutablePeers,rank)==mutablePeers[rank]);
+        assert(freshCache.valid==0xffffU);
+    }
     unsigned savedCopies=0;
     for(unsigned bs:{32U,64U,128U,256U}) for(unsigned source=0;source<16;++source)
     for(bool largeSegment:{false,true}) {
         const u::BankLayout mem(bs,1);
         std::map<uint64_t,Packet> uncached;std::map<uint64_t,unsigned> uncachedWrites;
         unsigned uncachedCopies=0;
-        for(bool enabled:{false,true}) {
-            memory.clear();writes.clear();unsigned copies=0,mirrors=0;
+        std::map<uint64_t,Packet> peerOff[2];std::map<uint64_t,unsigned> peerOffWrites[2];
+        for(bool peerEnabled:{false,true}) for(bool enabled:{false,true}) {
+            memory.clear();writes.clear();unsigned copies=0,mirrors=0,allDestinations=0;
             for(unsigned worker=0;worker<(largeSegment?1U:24U);++worker) {
                 auto segment=u::Ep16TokenSegment(bs,worker);
                 if(largeSegment) {segment.first=0;segment.count=bs;}
@@ -302,33 +319,38 @@ int main() {
                 std::fill(busy,busy+8,false);std::fill(acquireQueued,acquireQueued+8,false);std::fill(loadEvent,loadEvent+8,false);
                 std::fill(initialized,initialized+8,false);
                 loads=loadSets=loadWaits=firstInits=acquires=records=sourceCopies=0;
-                std::vector<uint32_t> experts,local,relay;
+                std::vector<uint32_t> experts,local,relay;unsigned expectedPeers=0,directPeers=0;
                 // Direct-only, relay-only, mixed, and invalid tokens in every full segment.
                 for(unsigned t=0;t<segment.count;++t) {
                     bool first=true;
                     for(unsigned k=0;k<8;++k) {
                         unsigned token=segment.first+t,mode=token%4;
-                        unsigned dest=mode==0?source:mode==1?((source^2)^4):(k%2?source:((source^2)^4));
+                        unsigned dest=mode==0?source:mode==1?((source^2)^4):((source+(token/4)*8+k)%16);
                         unsigned expert=mode==3?UINT32_MAX:dest*24+k;
                         unsigned pos=t*8+k;experts.push_back(expert);
                         if(expert==UINT32_MAX)continue;
+                        expectedPeers|=1U<<dest;allDestinations|=1U<<dest;
                         bool twoHop=((dest^source)&2) && dest/4!=source/4;
                         if(twoHop) {
                             relay.push_back(pos);
                             if(first) {local.push_back(pos|u::kRelayFirstHopPosition);first=false;++mirrors;}
-                        } else local.push_back(pos);
+                        } else {local.push_back(pos);directPeers|=1U<<dest;}
                     }
                 }
                 unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
                 auto* selected=enabled?&cache:nullptr;
+                Ep16PeerBaseCache peerCache;auto* selectedPeers=peerEnabled?&peerCache:nullptr;
                 IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
-                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected,selectedPeers);
+                assert(peerCache.valid==0); // Mirror publication does not read destination bases.
                 IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
-                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected,selectedPeers);
+                assert(peerCache.valid==(peerEnabled?directPeers:0U));
                 unsigned sourceLoads=loads;
                 assert(firstInits==std::min(sourceLoads,8U));
                 IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
-                    {experts.data()},{relay.data()},w,epoch,io,slot,trace,selected);
+                    {experts.data()},{relay.data()},w,epoch,io,slot,trace,selected,selectedPeers);
+                assert(peerCache.valid==(peerEnabled?expectedPeers:0U));
                 assert(sourceLoads==loads && sourceCopies==4*loads);
                 assert(loadSets==loadWaits && loadWaits==records && acquires==records);
                 for(unsigned i=0;i<8;++i) {io.Acquire(i);assert(!loadEvent[i]);}
@@ -351,6 +373,9 @@ int main() {
                     }
                 }
             }
+            assert(allDestinations==0xffffU);
+            if(!peerEnabled) {peerOff[enabled]=memory;peerOffWrites[enabled]=writes;}
+            else {assert(memory==peerOff[enabled] && writes==peerOffWrites[enabled]);}
             unsigned outputs=0;for(auto& e:writes) {assert(e.second==1);++outputs;}
             assert(outputs==bs/4*3*8+mirrors);
             if(!enabled) {uncached=memory;uncachedWrites=writes;uncachedCopies=copies;}

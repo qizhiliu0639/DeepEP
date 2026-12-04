@@ -36,12 +36,23 @@ struct Ep16SourcePacketCache {
     }
 };
 
+// Peer pointers are immutable for the duration of one dispatch launch.
+struct Ep16PeerBaseCache {
+    uint64_t bases[u::kRanks];
+    uint32_t valid=0U;
+    __aicore__ inline uint64_t Get(const __gm__ uint64_t* peers,uint32_t rank) {
+        const uint32_t bit=1U<<rank;
+        if(!(valid&bit)) { bases[rank]=peers[rank];valid|=bit; }
+        return bases[rank];
+    }
+};
+
 template<Ep16MemPhase Phase,class Trace>
 __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
     const Ep16RouteArgs& routes,uint32_t source,uint32_t firstToken,uint32_t count,
     const AscendC::LocalTensor<uint32_t>& experts,const AscendC::LocalTensor<uint32_t>& tasks,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,LocalSenderIo& io,
-    uint32_t& nextSlot,Trace& trace,Ep16SourcePacketCache* cache=nullptr) {
+    uint32_t& nextSlot,Trace& trace,Ep16SourcePacketCache* cache=nullptr,Ep16PeerBaseCache* peerCache=nullptr) {
     const auto* bases=reinterpret_cast<const __gm__ uint64_t*>(args.recvBases);
     constexpr bool firstHop=Phase==Ep16MemPhase::FirstHop;
     constexpr bool relay=Phase==Ep16MemPhase::Relay;
@@ -85,7 +96,11 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
             do {
                 const uint32_t task=tasks.GetValue(begin++);
                 if(relay || (task&u::kRelayFirstHopPosition)==0U) {
-                    const uint64_t target=Ep16RecvAddress(bases,experts.GetValue(task),source,token,args.bs,io.mem->recv);
+                    const uint32_t expert=experts.GetValue(task);
+                    const uint64_t target=peerCache?
+                        peerCache->Get(bases,expert/u::kExpertsPerRank)+io.mem->recv+
+                            u::LocalSlotOffset(expert%u::kExpertsPerRank,source,token,args.bs):
+                        Ep16RecvAddress(bases,expert,source,token,args.bs,io.mem->recv);
                     CopyOutGm(target,packet,u::kLocalSlotBytes);
                 }
             } while(begin<count && (tasks.GetValue(begin)&~u::kRelayFirstHopPosition)/u::kTopK==segmentToken);
@@ -161,14 +176,15 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
     io.BeginTokens();
     uint32_t nextSlot=0U;
     Ep16SourcePacketCache cache;cache.Init();
+    Ep16PeerBaseCache peerCache;
     trace.Mark(u::profile::LocalIssueBegin);
     IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
+        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache,&peerCache);
     IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
+        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache,&peerCache);
     trace.Mark(u::profile::LocalIssueEnd);
     IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,paired,plan.segment.first,
-        plan.relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,&cache);
+        plan.relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,&cache,&peerCache);
     trace.Mark(u::profile::LocalSenderDrainBegin);
     io.FinishTokenLoads();
     io.FinishTokenWrites();
