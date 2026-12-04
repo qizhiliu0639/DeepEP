@@ -2376,8 +2376,9 @@ def worker(local_rank, args):
                 "result_count": len(results),
                 "config": {key: value for key, value in vars(args).items() if key != "control_group"},
                 "package": deep_ep.__file__,
-                "measurement": "torch_npu profiler kernel tasks; per-rank statistics and slowest rank mean",
-                "alignment": (
+                "measurement": ("Scales guard correctness only; no performance sampling" if getattr(args, "scales_tail_guard", False)
+                                else "torch_npu profiler kernel tasks; per-rank statistics and slowest rank mean"),
+                "alignment": ("not applicable: guard correctness only" if getattr(args, "scales_tail_guard", False) else
                     f"{sampling_protocol(args)}; one initial Host batch alignment; "
                     + clock_note
                     + "; no per-iteration Host collective; Dispatch correctness validated after all repetitions"

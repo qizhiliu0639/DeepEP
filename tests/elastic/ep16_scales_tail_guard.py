@@ -49,7 +49,9 @@ def padding_evidence(deep_ep):
     relative = ["deep_ep/impls/ep/ubx_ep16/sender_plan.h",
                 "deep_ep/impls/ep/ubx_ep16/local_sender_engine.h",
                 "deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp",
-                "deep_ep/impls/ep/ubx_dispatch_ep16_send.hpp"]
+                "deep_ep/impls/ep/ubx_dispatch_ep16_send.hpp",
+                "deep_ep/impls/ep/ubx_ep16/receiver_engine.h",
+                "deep_ep/impls/ep/ubx_ep16/receiver_plan.h"]
     installed = Path(deep_ep.__file__).parent / "include"
     source = Path(__file__).resolve().parents[2] / "deep_ep/include"
     hashes = {}
