@@ -15,7 +15,7 @@ struct StageTrace {
         uint32_t slot=32U;
         switch(uint32_t(event)) {
             case profile::P0RunBegin: slot=0U; break;
-            case profile::P0EpochReady: slot=1U; break;
+            case profile::P0EpochLoadSubmitted: slot=1U; break;
             case profile::LocalRoutePublishBegin: slot=2U; break;
             case profile::LocalRoutePublishEnd: slot=3U; break;
             case profile::LocalRouteReceiveBegin: slot=4U; break;

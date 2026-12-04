@@ -13,11 +13,18 @@ submission count/bytes. The existing `DeviceProfile::Finish` publication covers
 words0–127. No launch ABI, business synchronization or UB layout is changed.
 The recorder adds Scalar clocks/counters and can change scheduling/spills.
 
+The LL dispatch adapter attaches the capture tensor before retaining launch
+resources and recording their stream. A capture requires exactly one attached
+dispatch; a built diagnostic wheel alone does not establish this binding.
+
 The parser distinguishes 24 senders, 16 lower receivers and 16 upper receivers.
 Only core40 emits the LL count-conversion interval, including its three GM reads,
 conversion and drained output writes. Other phases cover route publication,
 route read and flag wait, source/relay planning, first-hop/direct/relay submission,
 receiver planning, first-ready observation, payload loop, drain and epoch join.
+Route publication must appear only on core `24 + (rank ^ 2)`; the parser rejects
+missing owner records or publication on another core. `epoch_load_submitted`
+marks the asynchronous load submission, not completion or data readiness.
 
 All differences use clocks from the same core. Nested phases must not be added.
 Submission endpoints are Scalar observations, not DMA execution intervals.

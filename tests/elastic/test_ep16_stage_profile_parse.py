@@ -31,6 +31,8 @@ def capture():
             for i, value in {12:1101, 13:1400, 16:1401, 17:1420, 18:1700,
                              19:1701, 20:1750}.items():
                 t[i] = value
+        if core == 26:
+            t[2:4] = [1011, 1019]
         if core == 40:
             t[14:16] = [1200, 1300]
         w[96:128] = t
@@ -103,3 +105,12 @@ int main() {
                     '-I', str(tmp_path), '-I', str(ROOT / 'deep_ep/include'),
                     str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+@pytest.mark.parametrize('core,missing', [(26,True),(0,False)])
+def test_route_publication_must_match_owning_core(core, missing):
+    raw = capture()
+    for word, value in [(98,0 if missing else 1011), (99,0 if missing else 1019)]:
+        raw[core][word // 8][word % 8] = value
+    with pytest.raises(ValueError):
+        PARSER['parse_stage_records'](raw)

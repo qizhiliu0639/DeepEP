@@ -113,7 +113,7 @@ enum Event : uint32_t {
     LocalRouteReceiveBegin = 1542, LocalRouteReceiveEnd = 1543,
     ReceiverDrainBegin = 1544, ReceiverDrainEnd = 1545,
     LocalSenderDrainBegin = 1546, LocalSenderDrainEnd = 1547,
-    P0RunBegin = 1600, P0EpochReady, P0LlCountsBegin, P0LlCountsEnd,
+    P0RunBegin = 1600, P0EpochLoadSubmitted, P0LlCountsBegin, P0LlCountsEnd,
     P0EpochJoinBegin, P0EpochJoinEnd, P0RunEnd,
     P0RouteWaitBegin, P0RouteWaitEnd,
     P0FirstHopBegin, P0FirstHopEnd, P0DirectBegin, P0DirectEnd, P0RelayBegin, P0RelayEnd

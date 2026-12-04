@@ -4,7 +4,7 @@ import math
 FORMAT = 'ep16-p0-stage-cycles-v1'
 TAG = 0x455031365030
 POINTS = (
-    'run_begin', 'epoch_ready', 'route_publish_begin', 'route_publish_end',
+    'run_begin', 'epoch_load_submitted', 'route_publish_begin', 'route_publish_end',
     'route_read_begin', 'route_read_end', 'source_plan_begin', 'source_plan_end',
     'relay_plan_begin', 'relay_plan_end', 'send_drain_begin', 'send_drain_end',
     'receiver_plan_begin', 'receiver_plan_end', 'll_counts_begin', 'll_counts_end',
@@ -17,7 +17,7 @@ STAGES = {
     'kernel_envelope': ('kernel_entry', 'before_finalize'),
     'magic_rotate_envelope': ('config_ready', 'magic_end'),
     'entry_to_run': ('kernel_entry', 'run_begin'),
-    'epoch_begin': ('run_begin', 'epoch_ready'),
+    'epoch_load_submit': ('run_begin', 'epoch_load_submitted'),
     'route_publish': ('route_publish_begin', 'route_publish_end'),
     'route_read_including_wait': ('route_read_begin', 'route_read_end'),
     'route_flag_wait': ('route_flag_wait_begin', 'route_flag_wait_end'),
@@ -70,7 +70,7 @@ def parse_stage_records(raw, frequency_hz=None):
         points.update(kernel_entry=words[0], config_ready=words[1],
                       magic_end=words[2], before_finalize=words[57])
         required = ['kernel_entry', 'config_ready', 'magic_end', 'before_finalize',
-                    'run_begin', 'epoch_ready', 'run_end', 'epoch_join_begin',
+                    'run_begin', 'epoch_load_submitted', 'run_end', 'epoch_join_begin',
                     'epoch_join_end', 'route_read_begin', 'route_read_end',
                     'route_flag_wait_begin', 'route_flag_wait_end']
         sender = core < 24
@@ -80,6 +80,11 @@ def parse_stage_records(raw, frequency_hz=None):
                       'send_drain_end'] if sender else
                      ['receiver_plan_begin', 'receiver_plan_end', 'receive_begin',
                       'payloads_issued', 'receive_drain_begin', 'receive_drain_end'])
+        publisher = 24 + (words[50] ^ 2)
+        if core == publisher:
+            required += ['route_publish_begin', 'route_publish_end']
+        elif points['route_publish_begin'] or points['route_publish_end']:
+            raise ValueError('Route publication appeared outside its owning core')
         if core == 40:
             required += ['ll_counts_begin', 'll_counts_end']
         elif points['ll_counts_begin'] or points['ll_counts_end']:

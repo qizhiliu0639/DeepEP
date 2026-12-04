@@ -224,3 +224,31 @@ def test_pod_path_does_not_enter_rdma_adapter(setup, monkeypatch):
     output, _, event = s.buffer.combine(s.x, s.handle)
     assert output.shape == (32, 3584) and event.event is None
     assert next(entry[2] for entry in s.log if entry[0] == "tiling") == {}
+
+
+def test_ll_dispatch_attaches_and_retains_reference_capture(setup):
+    from deep_ep.utils.ll_reference_profile import ReferenceTrace, capture
+
+    s = setup
+    s.runtime.rank, s.runtime.world_size = 0, 16
+    torch = sys.modules['torch']
+    torch.int32, torch.int64, torch.float32 = 'torch.int32', 'torch.int64', 'torch.float32'
+    s.Tensor.to = lambda self, dtype: s.Tensor(self.shape, dtype, self.device)
+    calls = []
+    s.native.dispatch_low_latency = lambda native, tensors, *args: calls.append(dict(tensors))
+    x = s.Tensor((32, 3584), 'torch.float8_e4m3fn')
+    scales = s.Tensor((32, 28), 'torch.int32')
+    indices = s.Tensor((32, 8), 'torch.int64')
+    weights = s.Tensor((32, 8), 'torch.float32')
+    trace = object.__new__(ReferenceTrace)
+    trace.buffer, trace.operation, trace.mode = s.buffer, 'dispatch', 'reference'
+    trace.frequency_hz, trace.launches = None, 0
+    trace.tensor = s.Tensor((56, 80, 8), 'torch.int64')
+    with capture(s.buffer, prepared=trace, frequency_hz=None, defer_complete=True):
+        result = s.buffer._dispatch_low_latency(
+            (x, scales), indices, weights, 384, 256, False, False,
+            {'capacity_rows': 32768})
+    assert trace.launches == 1 and len(calls) == 1
+    assert calls[0]['ll_reference_profile'] is trace.tensor
+    assert any(row[0] == 'use' and row[1] is trace.tensor for row in s.log)
+    assert any(value is trace.tensor for value in result[-1]._retained_objects)

@@ -31,7 +31,7 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     trace.Mark(u::profile::P0RunBegin);
     epoch.Begin(epochAddress);
     trace.Traffic(0U,32U);
-    trace.Mark(u::profile::P0EpochReady);
+    trace.Mark(u::profile::P0EpochLoadSubmitted);
     if(u::IsSender(core)) {
         const u::LocalSenderLaunchArgs args{uint64_t(ctx.expert_ids),uint64_t(ctx.x),
             uint64_t(ctx.input_scales),uint64_t(ctx.expert_scales),uint64_t(ctx.view.peer_words),rank,mem.bs};
