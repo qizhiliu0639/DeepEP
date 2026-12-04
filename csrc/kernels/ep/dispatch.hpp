@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,7 @@
 #include <deep_ep/layout/ep/workspace.hpp>
 
 #include "runtime/jit.hpp"
+#include "receiver_diagnostic_mode.hpp"
 
 namespace deep_ep {
 
@@ -79,6 +81,7 @@ static std::vector<std::string> dispatch_flags()
     };
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     flags.emplace_back("-DDEEPEP_LL_REFERENCE_PROFILE=1");
+    flags.emplace_back(receiver_diagnostic_flag(std::getenv("DEEPEP_EP16_RECEIVER_DIAGNOSTIC")));
 #endif
     return flags;
 }

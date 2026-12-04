@@ -112,7 +112,13 @@ enum Event : uint32_t {
     LocalRoutePublishBegin = 1540, LocalRoutePublishEnd = 1541,
     LocalRouteReceiveBegin = 1542, LocalRouteReceiveEnd = 1543,
     ReceiverDrainBegin = 1544, ReceiverDrainEnd = 1545,
-    LocalSenderDrainBegin = 1546, LocalSenderDrainEnd = 1547
+    LocalSenderDrainBegin = 1546, LocalSenderDrainEnd = 1547,
+    P0RunBegin = 1600, P0EpochLoadSubmitted, P0LlCountsBegin, P0LlCountsEnd,
+    P0EpochJoinBegin, P0EpochJoinEnd, P0RunEnd,
+    P0RouteWaitBegin, P0RouteWaitEnd,
+    P0FirstHopBegin, P0FirstHopEnd, P0DirectBegin, P0DirectEnd, P0RelayBegin, P0RelayEnd,
+    P0ReceiverPass, P0ReceiverScan, // Scalar counters only; never read the clock
+    SourceFirstIssueBegin, SourceFirstIssueEnd, SourceFirstRelayComputeBegin, SourceFirstRelayComputeEnd
 };
 }
 struct alignas(32) SenderProfileRecord {
@@ -123,6 +129,7 @@ struct alignas(32) SenderProfileRecord {
 };
 static_assert(sizeof(SenderProfileRecord) == 192U, "profile record ABI");
 struct NoSenderProfile {
+    DEEPEP_UBX_EP16_PROFILE_INLINE void Traffic(uint32_t, uint64_t) const {}
     template <class Event> DEEPEP_UBX_EP16_PROFILE_INLINE void Mark(Event, uint32_t = 0U, uint32_t = 0U, uint32_t = 0U) const {}
     template <class Event> DEEPEP_UBX_EP16_PROFILE_INLINE void MarkAt(uint64_t, Event, uint32_t = 0U, uint32_t = 0U, uint32_t = 0U) const {}
     DEEPEP_UBX_EP16_PROFILE_INLINE uint64_t Now() const { return 0U; }

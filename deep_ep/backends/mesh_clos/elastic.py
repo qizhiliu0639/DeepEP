@@ -530,6 +530,8 @@ class ElasticBuffer:
                         "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    from ...utils.ll_reference_profile import attach
+                    attach(self, tensors, "dispatch")
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:

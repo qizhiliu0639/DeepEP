@@ -45,7 +45,24 @@ class ReferenceTrace:
         if self.launches != 1:
             raise RuntimeError('A reference profile must contain exactly one LL dispatch')
         self.raw = self.tensor.cpu().tolist()
-        self.report = parse_records(self.raw, self.operation, self.frequency_hz)
+        from .ep16_stage_profile_parse import is_stage_capture, parse_stage_records
+        from .ep16_receiver_counts_parse import (
+            is_receiver_counter_capture, parse_receiver_counter_records,
+        )
+        from .ep16_receiver_envelopes_parse import (
+            is_receiver_envelope_capture, parse_receiver_envelope_records,
+        )
+        from .ep16_source_first_parse import is_source_first_capture, parse_source_first_records
+        if is_source_first_capture(self.raw):
+            self.report = parse_source_first_records(self.raw, self.frequency_hz)
+        elif is_receiver_envelope_capture(self.raw):
+            self.report = parse_receiver_envelope_records(self.raw, self.frequency_hz)
+        elif is_receiver_counter_capture(self.raw):
+            self.report = parse_receiver_counter_records(self.raw, self.frequency_hz)
+        elif is_stage_capture(self.raw):
+            self.report = parse_stage_records(self.raw, self.frequency_hz)
+        else:
+            self.report = parse_records(self.raw, self.operation, self.frequency_hz)
 
     def save(self, path, metadata=None):
         if self.report is None:
@@ -55,7 +72,7 @@ class ReferenceTrace:
             raise ValueError('Resolve profile output from the project root and pass an absolute path')
         path.parent.mkdir(parents=True, exist_ok=True)
         saved = dict(self.report)
-        saved.update(format=FORMAT, raw=self.raw, operation=self.operation,
+        saved.update(format=self.report.get("format", FORMAT), raw=self.raw, operation=self.operation,
                      frequency_hz=self.frequency_hz, metadata=metadata or {})
         with path.open('x', encoding='utf-8') as stream:
             json.dump(saved, stream, indent=2)

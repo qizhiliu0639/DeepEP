@@ -92,19 +92,27 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
     uint32_t remaining=tasks,issued=0U,groupsIssued=0U;
     trace.Mark(profile::WatchBegin);
     while(remaining) {
+        trace.Mark(profile::P0ReceiverPass);
         const auto pending=w[pendingOffset].ReinterpretCast<uint32_t>();
         const auto next=w[nextOffset].ReinterpretCast<uint32_t>();
         uint32_t waiting=0U;
         for(uint32_t batch=0U;batch<remaining;batch+=kReceiverSampleCopies) {
             const uint32_t count=remaining-batch<kReceiverSampleCopies?remaining-batch:kReceiverSampleCopies;
             const auto sampled=pending[batch];
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+            const uint64_t flagBegin=trace.EnvelopeBegin();
+#endif
             const uint64_t flags=CheckReceiverTasks(io,a,w,sampled,count,epoch,vectorEpoch,layout);
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+            trace.ReceiverFlag(count,trace.EnvelopeEnd(flagBegin));
+#endif
             uint32_t readyCount=0U;
             for(uint32_t i=0U;i<count;++i) {
                 const uint32_t task=sampled.GetValue(i);
                 if(((flags>>(8U*i))&0xffU)==0xffU) { ready.SetValue(readyCount++,task); }
                 else { next.SetValue(waiting++,task); }
             }
+            trace.Mark(profile::P0ReceiverScan,count,readyCount);
             if (readyCount && !issued) trace.Mark(profile::ReceiverFirstDataReady);
             for(uint32_t first=0U;first<readyCount;first+=kReceiverBatchRows) {
                 const uint32_t n=readyCount-first<kReceiverBatchRows?readyCount-first:kReceiverBatchRows;
