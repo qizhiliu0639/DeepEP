@@ -41,10 +41,11 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
     const Ep16RouteArgs& routes,uint32_t source,uint32_t firstToken,uint32_t count,
     const AscendC::LocalTensor<uint32_t>& experts,const AscendC::LocalTensor<uint32_t>& tasks,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,LocalSenderIo& io,
-    uint32_t& nextSlot,Trace& trace,Ep16SourcePacketCache* cache=nullptr) {
+    uint32_t& nextSlot,Trace& trace,Ep16SourcePacketCache* cache=nullptr,bool prefetch=false) {
     const auto* bases=reinterpret_cast<const __gm__ uint64_t*>(args.recvBases);
     constexpr bool firstHop=Phase==Ep16MemPhase::FirstHop;
     constexpr bool relay=Phase==Ep16MemPhase::Relay;
+    uint32_t prefetchedToken=UINT32_MAX,prefetchedSlot=0U;
     for(uint32_t begin=0U;begin<count;) {
         const uint32_t first=tasks.GetValue(begin);
         const bool mirror=(first&u::kRelayFirstHopPosition)!=0U;
@@ -56,9 +57,10 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
         const uint32_t token=firstToken+segmentToken;
         const uint64_t mirrorOffset=uint64_t(token)*u::kLocalSlotBytes;
         const uint32_t cached=(!relay && cache)?cache->Find(token):u::kLocalBatchTokens;
+        const bool prefetched=!relay && token==prefetchedToken;
         const bool reuse=cached<u::kLocalBatchTokens;
         const bool firstUse=nextSlot<u::kLocalBatchTokens;
-        const uint32_t slot=reuse?cached:nextSlot++%u::kLocalBatchTokens;
+        const uint32_t slot=prefetched?prefetchedSlot:(reuse?cached:nextSlot++%u::kLocalBatchTokens);
         const uint32_t offset=u::kLocalTokenOffset+slot*u::kLocalSlotBytes;
         const auto packet=w[offset];
         if(relay) {
@@ -67,6 +69,9 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
             trace.Mark(u::profile::WatchEnd,token);
             io.Acquire(slot);
             CopyInGm(routes.mirrorLocal+mirrorOffset,packet,u::kLocalSlotBytes);
+        } else if(prefetched) {
+            // This slot already owns one unconsumed loadReady notification.
+            prefetchedToken=UINT32_MAX;
         } else if(reuse) {
             // Retain the MTE3->MTE2->MTE3 round-trip before rearming Record.
             // Only the source reads are skipped; the packet remains immutable.
@@ -74,9 +79,32 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
         } else {
             LoadEp16Token(io,args,token,slot,firstUse);
         }
-        io.TokenLoaded(slot);
+        if(!prefetched) io.TokenLoaded(slot);
         io.WaitLoad(slot);
         if(cache) cache->tokens[slot]=relay?UINT32_MAX:token;
+        if constexpr(!relay) {
+            if(prefetch) {
+                uint32_t next=begin+1U;
+                if(!firstHop)
+                    while(next<count && (tasks.GetValue(next)&~u::kRelayFirstHopPosition)/u::kTopK==segmentToken) ++next;
+                while(next<count && bool(tasks.GetValue(next)&u::kRelayFirstHopPosition)!=firstHop) ++next;
+                if(next<count) {
+                    const uint32_t nextToken=firstToken+(tasks.GetValue(next)&~u::kRelayFirstHopPosition)/u::kTopK;
+                    const uint32_t nextCached=cache?cache->Find(nextToken):u::kLocalBatchTokens;
+                    const uint32_t nextSlotIndex=nextSlot%u::kLocalBatchTokens;
+                    if(nextCached==u::kLocalBatchTokens && nextSlotIndex!=slot) {
+                        const bool nextFirstUse=nextSlot<u::kLocalBatchTokens;
+                        ++nextSlot;
+                        // Invalidate before overwriting; publication follows the next WaitLoad.
+                        if(cache) cache->tokens[nextSlotIndex]=UINT32_MAX;
+                        LoadEp16Token(io,args,nextToken,nextSlotIndex,nextFirstUse);
+                        io.TokenLoaded(nextSlotIndex);
+                        // Do not wait here: its MTE2 reads may overlap this token's MTE3 output.
+                        prefetchedToken=nextToken;prefetchedSlot=nextSlotIndex;
+                    }
+                }
+            }
+        }
         if(relay) trace.Mark(u::profile::LocalIssueBegin,token);
         if(firstHop) {
             CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
@@ -168,9 +196,9 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
     Ep16SourcePacketCache cache;cache.Init();
     trace.Mark(u::profile::LocalIssueBegin);
     IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
+        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache,true);
     IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
+        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache,true);
     trace.Mark(u::profile::LocalIssueEnd);
     const uint32_t relayCount=PrepareEp16Relay(args,routes,plan.segment,w,epoch,trace);
     IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,paired,plan.segment.first,

@@ -245,12 +245,15 @@ std::map<uint64_t,Packet> memory;
 bool busy[8]{},acquireQueued[8]{},loadEvent[8]{},initialized[8]{};
 uint8_t* packetBase=nullptr;
 unsigned loads=0,loadSets=0,loadWaits=0,firstInits=0,acquires=0,records=0;
-unsigned sourceCopies=0;
+unsigned sourceCopies=0,overlappedOutputs=0;
+std::vector<uint64_t> writeOrder;
 constexpr uint32_t epochValue=0xfffffff1U;
 std::map<uint64_t,unsigned> writes;
 void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
     assert(bytes==4096);unsigned slot=unsigned(packet.p-packetBase)/4096;
     assert(!loadEvent[slot] && !busy[slot]);
+    for(unsigned other=0;other<8;++other)if(other!=slot && loadEvent[other])++overlappedOutputs;
+    writeOrder.push_back(address);
     Packet value;std::memcpy(value.data(),packet.p,4096);
     memory[address]=value;++writes[address];
 }
@@ -283,14 +286,16 @@ void LoadEp16Token(LocalSenderIo& io,const u::LocalSenderLaunchArgs& a,
 ''' + issue + r'''
 int main() {
     uint64_t peers[16];for(unsigned i=0;i<16;++i) peers[i]=(uint64_t(i)+1)<<40;
-    unsigned savedCopies=0;
+    unsigned savedCopies=0,totalOverlaps=0;
     for(unsigned bs:{32U,64U,128U,256U}) for(unsigned source=0;source<16;++source)
     for(bool largeSegment:{false,true}) {
         const u::BankLayout mem(bs,1);
         std::map<uint64_t,Packet> uncached;std::map<uint64_t,unsigned> uncachedWrites;
         unsigned uncachedCopies=0;
-        for(bool enabled:{false,true}) {
-            memory.clear();writes.clear();unsigned copies=0,mirrors=0;
+        std::map<uint64_t,Packet> noPrefetch[2];std::map<uint64_t,unsigned> noPrefetchWrites[2];
+        std::vector<uint64_t> noPrefetchOrder[2];unsigned noPrefetchCopies[2]{};
+        for(bool prefetch:{false,true}) for(bool enabled:{false,true}) {
+            memory.clear();writes.clear();writeOrder.clear();overlappedOutputs=0;unsigned copies=0,mirrors=0;
             for(unsigned worker=0;worker<(largeSegment?1U:24U);++worker) {
                 auto segment=u::Ep16TokenSegment(bs,worker);
                 if(largeSegment) {segment.first=0;segment.count=bs;}
@@ -322,13 +327,16 @@ int main() {
                 unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
                 auto* selected=enabled?&cache:nullptr;
                 IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
-                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected,prefetch);
+                for(bool pending:loadEvent)assert(!pending);
                 IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
-                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected,prefetch);
+                for(bool pending:loadEvent)assert(!pending);
                 unsigned sourceLoads=loads;
                 assert(firstInits==std::min(sourceLoads,8U));
                 IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
-                    {experts.data()},{relay.data()},w,epoch,io,slot,trace,selected);
+                    {experts.data()},{relay.data()},w,epoch,io,slot,trace,selected,prefetch);
+                for(bool pending:loadEvent)assert(!pending);
                 assert(sourceLoads==loads && sourceCopies==4*loads);
                 assert(loadSets==loadWaits && loadWaits==records && acquires==records);
                 for(unsigned i=0;i<8;++i) {io.Acquire(i);assert(!loadEvent[i]);}
@@ -351,6 +359,15 @@ int main() {
                     }
                 }
             }
+            if(!prefetch) {
+                assert(overlappedOutputs==0);
+                noPrefetch[enabled]=memory;noPrefetchWrites[enabled]=writes;
+                noPrefetchOrder[enabled]=writeOrder;noPrefetchCopies[enabled]=copies;
+            } else {
+                assert(memory==noPrefetch[enabled] && writes==noPrefetchWrites[enabled]);
+                assert(writeOrder==noPrefetchOrder[enabled] && copies==noPrefetchCopies[enabled]);
+                totalOverlaps+=overlappedOutputs;
+            }
             unsigned outputs=0;for(auto& e:writes) {assert(e.second==1);++outputs;}
             assert(outputs==bs/4*3*8+mirrors);
             if(!enabled) {uncached=memory;uncachedWrites=writes;uncachedCopies=copies;}
@@ -361,7 +378,7 @@ int main() {
             }
         }
     }
-    assert(savedCopies>0);
+    assert(savedCopies>0 && totalOverlaps>0);
 }
 ''')
 
@@ -730,7 +747,8 @@ template<Ep16MemPhase Phase,class T>
 void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsigned source,
     unsigned,unsigned count,AscendC::LocalTensor<uint32_t>,AscendC::LocalTensor<uint32_t>,
     AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,LocalSenderIo& io,unsigned& slot,T&,
-    Ep16SourcePacketCache* cache) {
+    Ep16SourcePacketCache* cache,bool prefetch=false) {
+    assert(prefetch==(Phase!=Ep16MemPhase::Relay));
     if constexpr(Phase==Ep16MemPhase::FirstHop) {
         assert(events==std::vector<unsigned>({0,1,2}));events.push_back(3);
         assert(slot==0 && count==sourceCount && source==5);
