@@ -66,3 +66,17 @@ CPU测试覆盖实际Source/Relay/Send编排及source/relay空任务、BS32..256
 后续获准并完成只读review后，才独立ON build/JIT，counts正确性/不变量先通过再timed，
 各16rank×3capture，核对已有同输入route hash；与P2a530/589及TileXR12288 tasks逐核比较。
 首个编译、正确性或不变量异常停止，不作为正式性能复测。对称堆及路由复制保留，IPC暂停、guard后置。
+
+## v3 selfsource路由兼容修复
+
+586沿用P2b的selfsource路由直读：receiver source为`(core-24)%16`，当source==rank，
+ReadLocalRoute直接CopyRouteIn，不执行WaitLocalRoute。因此core`24+rank`和`40+rank`的
+route_flag_wait_begin/end必须全0，不能制造假wait；其他54核仍必须具备完整两点。
+仅v3私有解析链启用该约束，公开P0/v1/v2仍按历史P2a严格要求wait，不放宽旧协议。
+缺点/假点错误带rank、core及具体point名称。route_read边界仍要求，合法selfsource不导出wait时长。
+
+原CPU fixture曾为所有receiver填入wait点，漏掉真实selfsource缺点；现按所有16rank构造合法raw，
+并拒绝selfsource假wait、其余核缺任一点或缺整对wait。聚焦回归99 PASS、diff-check通过。
+这一源码缺陷与de508设备日志`Missing required EP16 stage point`一致，但失败raw未落盘，
+不宣称已由该次raw确认具体缺点。没有重跑counts/timed，也不将修复称为设备画像通过。
+本修复不增加失败raw保存接口；其证据落盘若需要，另行review，不修改正式586/19包。

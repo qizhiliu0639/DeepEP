@@ -18,10 +18,10 @@ def is_receiver_counter_capture(raw):
     return any(len(core) > 7 and len(core[7]) > 7 and core[7][7] == TAG for core in raw)
 
 
-def _parse_receiver_counter_records(raw, frequency_hz, expected_tag):
+def _parse_receiver_counter_records(raw, frequency_hz, expected_tag, *, self_source_direct=False):
     # The common validator reads only the unchanged stage/header/traffic fields.
     # It requires the new tag on every core; public legacy parsing rejects it.
-    result = _parse_stage_records(raw, frequency_hz, expected_tag)
+    result = _parse_stage_records(raw, frequency_hz, expected_tag, self_source_direct=self_source_direct)
     for core, slots in zip(result['cores'], raw):
         words = [value for row in slots for value in row]
         counts = dict(zip(COUNTERS, words[FIRST_WORD:FIRST_WORD+len(COUNTERS)]))

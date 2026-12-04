@@ -21,12 +21,12 @@ def is_receiver_envelope_capture(raw):
                for core in raw)
 
 
-def _parse_receiver_envelope_records(raw, frequency_hz, counts_tag, timed_tag):
+def _parse_receiver_envelope_records(raw, frequency_hz, counts_tag, timed_tag, *, self_source_direct=False):
     tags = [core[7][7] for core in raw if len(core) > 7 and len(core[7]) > 7]
     if len(tags) != 56 or len(set(tags)) != 1 or tags[0] not in (counts_tag, timed_tag):
         raise ValueError('Missing/mixed receiver envelope mode tags')
     timed = tags[0] == timed_tag
-    result = _parse_receiver_counter_records(raw, frequency_hz, tags[0])
+    result = _parse_receiver_counter_records(raw, frequency_hz, tags[0], self_source_direct=self_source_direct)
     for core, slots in zip(result['cores'], raw):
         words = [v for row in slots for v in row]
         values = dict(zip(FIELDS, words[24:40]))

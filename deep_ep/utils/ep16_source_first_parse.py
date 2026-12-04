@@ -17,7 +17,7 @@ def is_source_first_capture(raw):
 
 
 def parse_source_first_records(raw, frequency_hz=None):
-    result = _parse_receiver_envelope_records(raw, frequency_hz, COUNTS_TAG, TIMED_TAG)
+    result = _parse_receiver_envelope_records(raw, frequency_hz, COUNTS_TAG, TIMED_TAG, self_source_direct=True)
     for core, slots in zip(result['cores'], raw):
         words = [v for row in slots for v in row]
         extra = dict(zip(SCHEDULE_POINTS, words[40:44]))

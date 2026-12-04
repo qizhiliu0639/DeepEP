@@ -41,7 +41,7 @@ def is_stage_capture(raw):
     return any(len(core) > 7 and len(core[7]) > 7 and core[7][7] == TAG for core in raw)
 
 
-def _parse_stage_records(raw, frequency_hz, expected_tag):
+def _parse_stage_records(raw, frequency_hz, expected_tag, *, self_source_direct=False):
     if frequency_hz is not None and (
         isinstance(frequency_hz, bool) or not isinstance(frequency_hz, (int, float))
         or not math.isfinite(frequency_hz) or frequency_hz <= 0
@@ -71,8 +71,18 @@ def _parse_stage_records(raw, frequency_hz, expected_tag):
                       magic_end=words[2], before_finalize=words[57])
         required = ['kernel_entry', 'config_ready', 'magic_end', 'before_finalize',
                     'run_begin', 'epoch_load_submitted', 'run_end', 'epoch_join_begin',
-                    'epoch_join_end', 'route_read_begin', 'route_read_end',
-                    'route_flag_wait_begin', 'route_flag_wait_end']
+                    'epoch_join_end', 'route_read_begin', 'route_read_end']
+        waits = ('route_flag_wait_begin', 'route_flag_wait_end')
+        # Opt-in v3 contract: source=(core-24)%16, read directly for source==rank.
+        # Legacy P0/v1/v2 keep their unconditional wait requirement.
+        direct_self = self_source_direct and core in (24+words[50], 40+words[50])
+        if direct_self:
+            unexpected = [name for name in waits if points[name]]
+            if unexpected:
+                raise ValueError(f'Unexpected selfsource wait rank={words[50]} core={core}: '
+                                 + ', '.join(unexpected))
+        else:
+            required += waits
         sender = core < 24
         required += (['source_plan_begin', 'source_plan_end', 'relay_plan_begin',
                       'relay_plan_end', 'first_hop_begin', 'first_hop_end', 'direct_begin',
@@ -89,8 +99,10 @@ def _parse_stage_records(raw, frequency_hz, expected_tag):
             required += ['ll_counts_begin', 'll_counts_end']
         elif points['ll_counts_begin'] or points['ll_counts_end']:
             raise ValueError('LL count conversion appeared outside core40')
-        if any(not points[k] for k in required):
-            raise ValueError('Missing required EP16 stage point')
+        missing = [name for name in required if not points[name]]
+        if missing:
+            raise ValueError(f'Missing required EP16 stage point rank={words[50]} core={core}: '
+                             + ', '.join(missing))
         if not points['kernel_entry'] <= points['run_begin'] <= points['run_end'] <= points['before_finalize']:
             raise ValueError('Invalid core interval')
         if any(v and not points['kernel_entry'] <= v <= points['before_finalize'] for v in points.values()):

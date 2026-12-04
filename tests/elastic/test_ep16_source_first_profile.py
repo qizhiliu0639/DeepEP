@@ -14,10 +14,16 @@ BASE = runpy.run_path(str(ROOT / 'tests/elastic/test_ep16_receiver_envelopes.py'
 PARSER = importlib.import_module(BASE['namespace'].__name__ + '.ep16_source_first_parse')
 
 
-def capture(timed=False):
+def capture(timed=False, rank=0):
     raw = BASE['raw_capture'](timed)
     for core, slots in enumerate(raw):
         slots[7][7] = PARSER.TIMED_TAG if timed else PARSER.COUNTS_TAG
+        slots[50//8][50%8] = rank
+        for word in (98,99): slots[word//8][word%8] = 0
+        if core == 24+(rank^2):
+            slots[98//8][98%8],slots[99//8][99%8] = 1011,1019
+        if core in (24+rank,40+rank):
+            slots[120//8][120%8] = slots[121//8][121%8] = 0
         if core >= 24:
             continue
         points = dict(source_plan_begin=1020, source_plan_end=1100,
@@ -121,3 +127,54 @@ int main(){
                     '-DDEEPEP_EP16_RECEIVER_TIMED=' + str(timed), '-I', str(tmp_path),
                     '-I', str(ROOT / 'deep_ep/include'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+@pytest.mark.parametrize('rank', range(16))
+@pytest.mark.parametrize('timed', [False, True])
+def test_v3_selfsource_direct_raw_all_ranks(rank, timed):
+    result = PARSER.parse_source_first_records(capture(timed, rank))
+    for core in (24+rank,40+rank):
+        points = result['cores'][core]['points']
+        assert points['route_flag_wait_begin'] == points['route_flag_wait_end'] == 0
+        assert not any(row['core'] == core and row['stage'] == 'route_flag_wait'
+                       for row in result['records'])
+
+
+@pytest.mark.parametrize('core', [24,40])
+@pytest.mark.parametrize('words', [(120,), (121,), (120,121)])
+def test_v3_selfsource_rejects_invented_wait(core, words):
+    raw = capture()
+    for word in words: raw[core][word//8][word%8] = 1030 if word == 120 else 1050
+    with pytest.raises(ValueError, match=f'Unexpected selfsource wait rank=0 core={core}: route_flag_wait'):
+        PARSER.parse_source_first_records(raw)
+
+
+def test_v3_all_other_cores_still_require_each_wait_point():
+    for core in range(56):
+        if core in (24,40): continue
+        for words in ((120,), (121,), (120,121)):
+            raw = capture()
+            for word in words: raw[core][word//8][word%8] = 0
+            with pytest.raises(ValueError) as error:
+                PARSER.parse_source_first_records(raw)
+            text = str(error.value)
+            assert f'rank=0 core={core}' in text
+            assert all('route_flag_wait_'+('begin' if word == 120 else 'end') in text for word in words)
+
+
+@pytest.mark.parametrize('version', ['P0','v1','v2_counts','v2_timed'])
+def test_legacy_selfsource_wait_contract_remains_strict(version):
+    if version == 'P0':
+        raw = BASE['BASE']['LEGACY']['capture']()
+        parser = BASE['BASE']['LEGACY']['PARSER']['parse_stage_records']
+    elif version == 'v1':
+        raw = BASE['BASE']['capture']()
+        parser = BASE['BASE']['PARSER'].parse_receiver_counter_records
+    else:
+        raw = BASE['raw_capture'](version == 'v2_timed')
+        parser = BASE['PARSER'].parse_receiver_envelope_records
+    # This was legal absence only in production586/v3, not the historical P2a protocols.
+    for core in (24,40):
+        raw[core][120//8][120%8] = raw[core][121//8][121%8] = 0
+    with pytest.raises(ValueError, match='Missing required EP16 stage point rank=0 core=24: route_flag_wait_begin, route_flag_wait_end'):
+        parser(raw)
