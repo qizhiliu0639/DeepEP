@@ -82,7 +82,7 @@ struct DenseReceiverOutput {
 };
 
 // 复用payload流水；完整入口按目录行号写入，独立入口按就绪顺序追加。
-template<class IO,class Trace,class Output>
+template<bool BatchOutput=false,class IO,class Trace,class Output>
 __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
     const AscendC::LocalTensor<uint8_t>& w,const ReceiverUbLayout& layout,uint32_t tasks,Trace trace,
     uint32_t epoch,VectorEpoch* vectorEpoch,Output output) {
@@ -130,9 +130,21 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
                     trace.Mark(profile::ReceiverLoadIssued,input,slot,channel);
                     io.WaitLoad(channel);
                     PrepareReceiverTail(w[slot*kSlotBytes],source/a.bs,source%a.bs,topk,expertId);
-                    if(kReceiverSlotsPerGroup==1U) {
+                    if(kReceiverSlotsPerGroup==1U && !BatchOutput) {
                         output(issued+index,slot*kSlotBytes,1U,rows+index);
                         io.Record(slot);
+                    }
+                }
+                if constexpr (BatchOutput && kReceiverSlotsPerGroup==1U) {
+                    // Retain every loaded slot until output; split at the slot-ring wrap.
+                    static_assert(kReceiverBatchRows<=kReceiverLoadChannels);
+                    for(uint32_t firstRow=0U;firstRow<n;) {
+                        const uint32_t slot=(issued+firstRow)%kReceiverLoadChannels;
+                        const uint32_t available=kReceiverLoadChannels-slot;
+                        const uint32_t count=n-firstRow<available?n-firstRow:available;
+                        output(issued+firstRow,slot*kSlotBytes,count,rows+firstRow);
+                        for(uint32_t i=0U;i<count;++i) io.Record(slot+i);
+                        firstRow+=count;
                     }
                 }
                 if(kReceiverSlotsPerGroup>1U) {
@@ -164,7 +176,7 @@ __aicore__ inline uint32_t RunReceiverWork(IO& io,const ReceiverLaunchArgs& a,Re
         AppendReceiverOutput<IO>{io,begin});
     return 0U;
 }
-template<bool Peer,bool PublishCount=true,class IO,class Trace>
+template<bool Peer,bool PublishCount=true,bool BatchOutput=false,class IO,class Trace>
 __aicore__ inline uint32_t ReceiveDenseSource(IO& io,const ReceiverLaunchArgs& a,uint32_t source,
     const AscendC::LocalTensor<uint8_t>& w,Trace trace,VectorEpoch& epoch,
     uint32_t expertBegin=0U,uint32_t expertEnd=kExpertsPerRank) {
@@ -186,7 +198,7 @@ __aicore__ inline uint32_t ReceiveDenseSource(IO& io,const ReceiverLaunchArgs& a
     io.BeginTokens();
     if(fits) {
         trace.Mark(profile::PlanEnd,tasks,tasks);
-        CopyReceiverPayloads(io,a,w,layout,tasks,trace,UINT32_MAX,&epoch,
+        CopyReceiverPayloads<BatchOutput>(io,a,w,layout,tasks,trace,UINT32_MAX,&epoch,
             DenseReceiverOutput<IO>{io,a.output,bases});
     }
     trace.Mark(profile::ReceiverDrainBegin);

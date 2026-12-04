@@ -415,11 +415,21 @@ struct ReceiverDeviceIo {
     }
     __aicore__ inline void OutputDense(uint64_t,uint32_t offset,uint32_t count,const uint32_t* rows) {
         BeginOutput(offset);
-        for(uint32_t i=0U;i<count;++i) {
-            const auto token=workspace[offset+i*u::kSlotBytes];
-            CopyOutGm(uint64_t(ctx->expand_x)+uint64_t(rows[i])*u::kHiddenBytes,token,u::kHiddenBytes);
-            CopyOutGm(uint64_t(ctx->dynamic_scales)+uint64_t(rows[i])*u::kScaleBytes,
-                token[u::kHiddenBytes],u::kScaleBytes);
+        for(uint32_t first=0U;first<count;) {
+            uint32_t run=1U;
+            while(first+run<count && rows[first+run]==rows[first]+run) ++run;
+            for(uint32_t i=0U;i<run;++i)
+                CopyOutGm(uint64_t(ctx->expand_x)+uint64_t(rows[first+i])*u::kHiddenBytes,
+                    workspace[offset+(first+i)*u::kSlotBytes],u::kHiddenBytes);
+            AscendC::GlobalTensor<uint8_t> scales;
+            scales.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(
+                uint64_t(ctx->dynamic_scales)+uint64_t(rows[first])*u::kScaleBytes),run*u::kScaleBytes);
+            // DataCopyPad rounds each UB source block up to 32 bytes before srcStride.
+            constexpr uint32_t alignedScaleBytes=(u::kScaleBytes+31U)/32U*32U;
+            AscendC::DataCopyPad(scales,workspace[offset+first*u::kSlotBytes+u::kHiddenBytes],
+                AscendC::DataCopyExtParams{uint16_t(run),u::kScaleBytes,
+                    (u::kSlotBytes-alignedScaleBytes)/32U,0U,0U});
+            first+=run;
         }
     }
     __aicore__ inline void Record(uint32_t group) {
