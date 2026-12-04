@@ -22,8 +22,16 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     u::VectorEpoch epoch(w[bytes]);
     const uint64_t local=uint64_t(ctx.view.local_ptr());
     const uint64_t epochAddress=local+core*512U+ubx::kEpochOffset;
-    epoch.Begin(epochAddress);
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+    uint64_t stageTicks[32]{},stageTraffic[4]{};
+    u::StageTrace trace{ctx.profile,stageTicks,stageTraffic,u::IsSender(core)};
+#else
     u::NoSenderProfile trace;
+#endif
+    trace.Mark(u::profile::P0RunBegin);
+    epoch.Begin(epochAddress);
+    trace.Traffic(0U,32U);
+    trace.Mark(u::profile::P0EpochReady);
     if(u::IsSender(core)) {
         const u::LocalSenderLaunchArgs args{uint64_t(ctx.expert_ids),uint64_t(ctx.x),
             uint64_t(ctx.input_scales),uint64_t(ctx.expert_scales),uint64_t(ctx.view.peer_words),rank,mem.bs};
@@ -48,6 +56,9 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
         const u::ReceiverLaunchArgs args{local+mem.recv,uint64_t(ctx.expand_x),local+mem.descriptor,
             0U,16U*mem.bs*8U,rank,mem.bs,local+mem.plan};
         ReceiverDeviceIo io{w,&pipe,&ctx,&mem};io.Init();
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        io.stageTrace=&trace;
+#endif
         // Upper half publishes full counts; only source0 aggregates prefixes.
         const uint32_t status=upper?
             u::ReceiveDenseSource<true>(io,args,source,w,trace,epoch,12U,24U):
@@ -56,10 +67,16 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     }
     // DeepEP launches are stream ordered; all local IO is drained before epoch reuse.
     // Per-core epochs preserve the existing EP32 launch contract (no RDMA barrier).
+    trace.Mark(u::profile::P0EpochJoinBegin);
     epoch.Join();
-    CopyOutGm(epochAddress,epoch.Values().ReinterpretCast<uint8_t>(),32U);
+    CopyOutGm(epochAddress,epoch.Values().ReinterpretCast<uint8_t>(),32U,&trace);
     u::Sync<AscendC::HardEvent::MTE3_S>();
     epoch.ReleaseJoin();
+    trace.Mark(u::profile::P0EpochJoinEnd);
     if(u::IsSender(core)) epoch.ReleaseInput();
+    trace.Mark(u::profile::P0RunEnd);
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+    trace.Export();
+#endif
 }
 }

@@ -180,12 +180,13 @@ struct Workspace {
 };
 struct View { uint64_t address;uint64_t local_ptr() const {return address;} };
 struct Context { View view;unsigned char* send_counts;unsigned char* expert_token_nums; };
-void ReadGm(uint64_t address,Tensor<unsigned char> dst,unsigned n) {std::memcpy(dst.p,(void*)address,n);}
-void WriteGm(uint64_t address,Tensor<unsigned char> src,unsigned n) {std::memcpy((void*)address,src.p,n);}
+void ReadGm(uint64_t address,Tensor<unsigned char> dst,unsigned n,bool=false,const void* =nullptr) {std::memcpy(dst.p,(void*)address,n);}
+void WriteGm(uint64_t address,Tensor<unsigned char> src,unsigned n,const void* =nullptr) {std::memcpy((void*)address,src.p,n);}
 struct IO {
     Workspace workspace;
     const Context* ctx;
     const ep16::BankLayout* mem;
+    const void* TrafficTrace() const {return nullptr;}
 ''' + method + r'''
 };
 int main() {
@@ -242,14 +243,14 @@ namespace u=ep16;
 struct Ep16RouteArgs { uint64_t relayRoute,mirrorTarget,mirrorLocal; };
 std::map<uint64_t,uint32_t> memory;
 std::map<uint64_t,unsigned> writes;
-void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
+void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes,const void* =nullptr) {
     assert(bytes==4096);uint32_t value;std::memcpy(&value,packet.p,4);
     memory[address]=value;++writes[address];
 }
-void CopyInGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
+void CopyInGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes,bool=false,const void* =nullptr) {
     assert(bytes==4096 && memory.count(address));std::memcpy(packet.p,&memory.at(address),4);
 }
-void WaitLocalRoute(uint64_t address,unsigned,AscendC::LocalTensor<uint8_t>,u::VectorEpoch&) {
+void WaitLocalRoute(uint64_t address,unsigned,AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,const void* =nullptr) {
     assert(memory.count(address));
 }
 struct LocalSenderIo {
@@ -353,15 +354,15 @@ struct VectorEpoch {
 }
 namespace u=ep16;
 void CopyLocalRouteBlocks(uint64_t address,AscendC::LocalTensor<uint8_t> dest,
-                          unsigned count,unsigned bytes,unsigned gmGap,unsigned ubGap) {
+                          unsigned count,unsigned bytes,unsigned gmGap,unsigned ubGap,const void* =nullptr) {
     ++reads;readBytes+=count*bytes;
     for(unsigned i=0;i<count;++i)
         std::memcpy(dest.p+i*(bytes+ubGap*32),reinterpret_cast<const void*>(address+i*(bytes+gmGap)),bytes);
 }
-void CopyRouteIn(uint64_t address,AscendC::LocalTensor<uint8_t> dest,unsigned bytes) {
+void CopyRouteIn(uint64_t address,AscendC::LocalTensor<uint8_t> dest,unsigned bytes,const void* =nullptr) {
     ++reads;readBytes+=bytes;std::memcpy(dest.p,reinterpret_cast<const void*>(address),bytes);
 }
-void CopyRouteOut(uint64_t address,AscendC::LocalTensor<uint8_t> source,unsigned bytes) {
+void CopyRouteOut(uint64_t address,AscendC::LocalTensor<uint8_t> source,unsigned bytes,const void* =nullptr) {
     assert(vectorReady);pending.push_back({address,source.p,bytes});
 }
 ''' + method + r'''

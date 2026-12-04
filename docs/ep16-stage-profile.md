@@ -1,0 +1,27 @@
+# EP16 stage diagnosis
+
+This diagnostic branch is based on P2a `481dfd1`. Build a separate wheel with
+`DEEPEP_LL_REFERENCE_PROFILE=ON` and use a separate install and JIT cache. Run
+`tests/elastic/test_ep_low_latency.py` with the normal shape/correctness arguments,
+`--ll-reference-profile --ll-timer-iters 3 --skip-perf-test`. Keep its outputs
+separate from production performance results. This is a diagnostic capture, not
+an optimized production candidate.
+
+The existing reference tensor stays `[56,80,8]` uint64 words. Word63 tags EP16 P0;
+words96–127 hold 32 boundaries. Words4–7 hold MTE2 submission count/bytes and MTE3
+submission count/bytes. The existing `DeviceProfile::Finish` publication covers
+words0–127. No launch ABI, business synchronization or UB layout is changed.
+The recorder adds Scalar clocks/counters and can change scheduling/spills.
+
+The parser distinguishes 24 senders, 16 lower receivers and 16 upper receivers.
+Only core40 emits the LL count-conversion interval, including its three GM reads,
+conversion and drained output writes. Other phases cover route publication,
+route read and flag wait, source/relay planning, first-hop/direct/relay submission,
+receiver planning, first-ready observation, payload loop, drain and epoch join.
+
+All differences use clocks from the same core. Nested phases must not be added.
+Submission endpoints are Scalar observations, not DMA execution intervals.
+Byte counters sum block lengths times block counts: they exclude strides and UB
+padding, include flag polling and epoch IO, and exclude generic bank magic and
+diagnostic publication. They are not link-bandwidth measurements. Raw cycles
+are retained; reported microseconds use the supplied frequency assumption.

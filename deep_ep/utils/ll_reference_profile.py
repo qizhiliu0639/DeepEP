@@ -45,7 +45,10 @@ class ReferenceTrace:
         if self.launches != 1:
             raise RuntimeError('A reference profile must contain exactly one LL dispatch')
         self.raw = self.tensor.cpu().tolist()
-        self.report = parse_records(self.raw, self.operation, self.frequency_hz)
+        from .ep16_stage_profile_parse import is_stage_capture, parse_stage_records
+        self.report = (parse_stage_records(self.raw, self.frequency_hz)
+                       if is_stage_capture(self.raw)
+                       else parse_records(self.raw, self.operation, self.frequency_hz))
 
     def save(self, path, metadata=None):
         if self.report is None:
@@ -55,7 +58,7 @@ class ReferenceTrace:
             raise ValueError('Resolve profile output from the project root and pass an absolute path')
         path.parent.mkdir(parents=True, exist_ok=True)
         saved = dict(self.report)
-        saved.update(format=FORMAT, raw=self.raw, operation=self.operation,
+        saved.update(format=self.report.get("format", FORMAT), raw=self.raw, operation=self.operation,
                      frequency_hz=self.frequency_hz, metadata=metadata or {})
         with path.open('x', encoding='utf-8') as stream:
             json.dump(saved, stream, indent=2)
