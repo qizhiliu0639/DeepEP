@@ -25,7 +25,7 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     epoch.Begin(epochAddress);
     u::NoSenderProfile trace;
     if(u::IsSender(core)) {
-#ifndef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+#if !defined(DEEPEP_EP16_PREREADY_SKIP_SEND) || !DEEPEP_EP16_PREREADY_SKIP_SEND
         const u::LocalSenderLaunchArgs args{uint64_t(ctx.expert_ids),uint64_t(ctx.x),
             uint64_t(ctx.input_scales),uint64_t(ctx.expert_scales),uint64_t(ctx.view.peer_words),rank,mem.bs};
         const uint32_t paired=rank^u::kRelayPairedRankBit;

@@ -55,3 +55,49 @@ int main() {
     assert(rejected);
 }
 ''')
+
+
+def test_real_worker_case_and_summary_receive_diagnostic_comparison(tmp_path):
+    """Execute the worker's actual overwrite/save statements with its patched globals."""
+    import ast
+    import json
+    import runpy
+    from types import SimpleNamespace
+    from tests.elastic import test_ep16_preready_diagnostic as diagnostic
+
+    tree = ast.parse(diagnostic.BASE.read_text())
+    worker = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'worker')
+    comparison = next(node for node in ast.walk(worker)
+                      if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                      and isinstance(node.value.func, ast.Name) and node.value.func.id == 'comparison_metadata')
+    save_case = next(node for node in ast.walk(worker)
+                     if isinstance(node, ast.FunctionDef) and node.name == 'save_case')
+    report_write = next(node for node in ast.walk(worker)
+                        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                        and isinstance(node.value.func, ast.Name) and node.value.func.id == 'write_reports')
+    for mode in ('normal', 'pre-ready'):
+        helpers = runpy.run_path(str(diagnostic.BASE))
+        actual = diagnostic.install_worker_overrides(helpers)
+        directory = tmp_path / mode
+        directory.mkdir()
+        args = SimpleNamespace(preready_mode=mode, group_backend='tcpstore', runtime_identity={'branch': 'fixture'},
+                               run_directory=str(directory), warmup=10, num_iters=100, perf_tail=50)
+        result = {'comparison': {'per_iteration_host_collective': False}, 'mode': mode}
+        scope = dict(actual.__globals__, args=args, case=args, world=16, case_m=256,
+                     rank=0, case_id=0, mode='normal', result=result)
+        # This is the production worker's unconditional overwrite, followed by its case JSON function.
+        exec(compile(ast.Module(body=[comparison, save_case], type_ignores=[]), str(diagnostic.BASE), 'exec'), scope)
+        scope['save_case']()
+        report = {'results': [result], 'config': {'preready_mode': mode}}
+        scope['report'] = report
+        exec(compile(ast.Module(body=[report_write], type_ignores=[]), str(diagnostic.BASE), 'exec'), scope)
+        case = json.loads((directory / 'case_00000/normal/result.json').read_text())
+        summary = json.loads((directory / 'summary.json').read_text())
+        expected = diagnostic.diagnostic_comparison(args, 16, 256)
+        assert case['comparison'] == summary['results'][0]['comparison'] == expected
+        assert expected['per_iteration_host_collective'] is True
+        assert (expected['warmup'], expected['num_iters'], expected['perf_tail'], expected['exp_prefix_repeats']) == (0, 3, 0, 0)
+        assert expected['mode'] == summary['mode'] == mode
+        assert expected['product_performance'] is summary['product_performance'] is False
+        assert expected['perf_enabled'] is False
+        assert (summary['config']['warmup'], summary['config']['num_iters'], summary['config']['perf_tail']) == (0, 3, 0)

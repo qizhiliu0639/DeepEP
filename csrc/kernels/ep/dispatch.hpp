@@ -58,7 +58,11 @@ inline EpMemoryServerDedupLayout get_dispatch_buffer_size(uint32_t num_ranks, ui
     return layout;
 }
 
-static std::vector<std::string> dispatch_flags()
+static std::vector<std::string> dispatch_flags(
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+    bool preready_skip_send
+#endif
+)
 {
 #ifndef DEEPEP_JIT_PI_ON_CHIP
 #error "DEEPEP_JIT_PI_ON_CHIP must be forwarded from the SHMEM SDK identity"
@@ -82,6 +86,7 @@ static std::vector<std::string> dispatch_flags()
 #endif
 #ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
     flags.emplace_back("-DDEEPEP_EP16_PREREADY_DIAGNOSTIC=1");
+    flags.emplace_back(std::format("-DDEEPEP_EP16_PREREADY_SKIP_SEND={}",int(preready_skip_send)));
 #endif
     return flags;
 }
@@ -104,7 +109,11 @@ static void launch_dispatch(
     const int& num_experts, const int& num_vec_cores, const int& num_ub_bytes,
     const int& num_ranks_per_group, const bool& prequantized,
     const bool& dedup, const bool& rdma,
-    void* stream) {
+    void* stream
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+    ,bool preready_skip_send
+#endif
+) {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
     EP_HOST_ASSERT(num_ranks > 0 && num_ranks_per_group > 0 && num_ub_bytes > 0);
@@ -153,7 +162,11 @@ static void __instantiate_kernel() {{
     }
     source += "SK_BIND(dispatch_jit, 0, dispatch_jit_sk0, dispatch_jit_sk1, dispatch_jit_sk2, dispatch_jit_sk3);\n";
     deep_jit::ascend::CompilerOptions options;
-    options.extra_bisheng_flags = dispatch_flags();
+    options.extra_bisheng_flags = dispatch_flags(
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+        preready_skip_send
+#endif
+    );
     const auto kernel = jit->compile("dispatch", source, options);
 
     // Launch. One explicit parameter per kernel argument.

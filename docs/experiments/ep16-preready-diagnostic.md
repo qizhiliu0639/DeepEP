@@ -3,7 +3,9 @@
 这不是产品性能版本。基线为 `586caf8`，未合入 source prefetch。构建时设置
 `DEEPEP_EP16_PREREADY_DIAGNOSTIC=ON`；默认 OFF。请使用独立 wheel、安装目录和
 JIT cache。选项记录在 `_build_info.json`，原生模块导出
-`ep16_preready_diagnostic=True`，`dispatch_flags()` 将同名宏传给 JIT，参与缓存身份。
+`ep16_preready_diagnostic=True`。同一 wheel 支持 `normal` 与 `pre-ready`：Session admission 保存本轮 mode，
+原生 dispatch 将其传给 JIT 的 `DEEPEP_EP16_PREREADY_SKIP_SEND=0/1`，分别生成缓存身份。
+普通 wheel 不存在该 mode 参数或状态。
 
 仅支持 Ascend950、56 AIV、EP16、BS32、hidden3584、topk8、384 experts、FP8/int32 scales、
 8GiB RDMA Session。原生诊断入口只接受 Session 与有固定形状的 CPU tensors，不能写任意地址。
@@ -16,12 +18,13 @@ JIT cache。选项记录在 `_build_info.json`，原生模块导出
    同步读取 56 个 core 的 magic/epoch，检查 magic 首 word 和全部 epoch 广播 word 一致。
 3. 推导下一个 bank 和非零 epoch。`UINT32_MAX` 的下一个 epoch 为 1，遵循生产规则。
    不修改任何控制状态。
-4. 根据全局实际 native routes，仅写本 rank 需要的专家/source/token槽。
+4. `pre-ready` 根据全局实际 native routes，仅写本 rank 需要的专家/source/token槽。
+   `normal` 只校验输入与控制状态并计算覆盖位图，不写或回读 recv payload；实际 H2D/D2H payload字节为零。
    同一槽的重复 route 共用同一 source/token packet，记入 duplicate_routes。
    每次写入后完整 D2H 回读 packet，逐字节相等才通过 admission。
 5. 返回 bank、epoch、槽数、字节数和 coverage bitmap。runner 用 routes 独立核对位图，
    全 rank 同意 bank、epoch 与 logical SHA 后才 dispatch。
-6. 只启动一次诊断 Dispatch：24 个 sender core 不准备或发送 payload，仍执行 epoch
+6. 只启动一次诊断 Dispatch：`normal` 保留全部 sender 工作；`pre-ready` 的24 个 sender core 不准备或发送 payload，仍执行 epoch
    Begin/Join/发布/ReleaseInput。32 个 receiver core 的路由发布、计划、poll、load、output 不变。
 7. 等待完成，用原 `verify_dispatch` 验证，再读取全部 core 状态，要求 bank/epoch 等于本轮 admission。
    每轮重新预填；一个 prefill 只允许一次 dispatch。
@@ -34,7 +37,7 @@ JIT cache。选项记录在 `_build_info.json`，原生模块导出
 
 ```bash
 python -B tests/elastic/test_ep16_preready_diagnostic.py \
-  --preready-manifest /absolute/path/to/native-input-manifest \
+  --mode pre-ready --preready-manifest /absolute/path/to/native-input-manifest \
   --num-processes 16 --num-nodes 1 --node-rank 0 \
   --master-addr HOST --master-port PORT --shmem-port SHMEM_PORT \
   --backend rdma --group-backend tcpstore \
@@ -43,6 +46,9 @@ python -B tests/elastic/test_ep16_preready_diagnostic.py \
   --dtype fp8 --fp8-scale-dtype int32 --route normal --seed 0 \
   --do-cpu-sync 0 --dispatch-only --output-dir OUTPUT --run-name preready
 ```
+
+将 `--mode pre-ready` 改为 `--mode normal`，使用同一 wheel 和相同其余参数运行正常控制。
+两种模式均执行相同的每轮 host gate、独立 profiler、正确性与 post-state 检查。
 
 复用原 `test_ep_low_latency.py` 的 worker/bootstrap/Buffer/验证；仅替换测试 handler，
 固定跑三轮，不调用原 warmup、graph 或 perf loops。clock alignment 和 skip-check 被拒绝。
@@ -60,7 +66,7 @@ Host 预填和全 packet D2H admission 均在 kernel 计时外，但会改变缓
 所有 56 core 仍启动，sender 并非完全不存在；路由与 epoch 工作仍计时。
 这是带逐轮 host gate 的 receiver 路径诊断，不能与 graph perf 直接视为等价。
 正常控制实验若要比较，必须采用相同的逐轮 gate；即使如此也不能宣称缓存状态一致。
-本入口暂不提供正常控制模式。
+case JSON 与顶层 summary 均通过诊断专用 comparison metadata 标明三轮、零 Exp、逐轮 host collective、非产品性能。
 
 CPU 测试执行真实 fixture helper，覆盖布局、零 padding、slot offset、coverage、重复 route、
 bank/epoch切换及回绕、core 状态不一致拒绝、stale flag 和单 word 损坏反例。

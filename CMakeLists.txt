@@ -20,7 +20,7 @@ option(DEEPEP_BUILD_EP_GMM_FUSED "Build Ascend950 communication/GMM experiment" 
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(pybind11 CONFIG REQUIRED)
 include(cmake/Dependencies.cmake)
-option(DEEPEP_EP16_PREREADY_DIAGNOSTIC "Diagnostic only: prefilled EP16 BS32 payloads; disables sender payload work" OFF)
+option(DEEPEP_EP16_PREREADY_DIAGNOSTIC "Diagnostic only: EP16 BS32 normal and prefilled receiver comparison" OFF)
 option(DEEPEP_BUILD_MEGAMOE "Build the optional MegaMoE Beta" OFF)
 option(DEEPEP_MEGAMOE_TIMER "Compile MegaMoE device tracing" OFF)
 include(cmake/Device.cmake)

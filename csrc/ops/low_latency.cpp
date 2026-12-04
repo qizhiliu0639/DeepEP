@@ -14,7 +14,7 @@
 
 #ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
 #include <deep_ep/layout/ep/ubx_ep16_preready.hpp>
-#include <unordered_set>
+#include <unordered_map>
 #endif
 #include <vector>
 #include "runtime/session.hpp"
@@ -39,7 +39,7 @@ namespace {
 using Shape = std::vector<int64_t>;
 #ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
 // One prefill permits exactly one dispatch; no unprepared launches in this wheel.
-std::unordered_set<Session*> preready_armed;
+std::unordered_map<Session*,bool> preready_armed;
 #endif
 constexpr uint64_t kRankBaseBiasBytes = 1024U;
 uint32_t pin_session_cores(Session& session)
@@ -166,7 +166,7 @@ void bind_low_latency(py::module_& module)
 {
 #ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
     module.attr("ep16_preready_diagnostic") = true;
-    module.def("ep16_preready_prefill", [](Session& session,py::dict global) {
+    module.def("ep16_preready_prefill", [](Session& session,py::dict global,bool prefill) {
         namespace fixture=deep_ep::ubx_ep16::preready;
         if(session.world()!=16 || !session.ll_rdma() || session.combine_only() ||
            session.capacity()!=(8ULL<<30) || pin_session_cores(session)!=56)
@@ -191,7 +191,7 @@ void bind_low_latency(py::module_& module)
         for(unsigned core=0;core<56;++core)
             check(aclrtMemcpy(controls[core].data(),64,base+core*512U,64,ACL_MEMCPY_DEVICE_TO_HOST),"read controls");
         const auto plan=fixture::Plan(uint32_t(session.rank()),controls,indices);
-        for(const auto& slot:plan.slots) {
+        if(prefill) for(const auto& slot:plan.slots) {
             const unsigned row=slot.source*32U+slot.token;
             const auto packet=fixture::MakePacket(hidden+row*3584U,scales+row*112U,weights+row*32U,plan.state.epoch);
             check(aclrtMemcpy(base+slot.offset,packet.size(),packet.data(),packet.size(),ACL_MEMCPY_HOST_TO_DEVICE),"write packet");
@@ -200,16 +200,17 @@ void bind_low_latency(py::module_& module)
             if(actual!=packet) throw std::runtime_error("Preready packet admission mismatch");
         }
         check(aclrtSynchronizeDevice(),"synchronize after prefill");
-        preready_armed.insert(&session);
+        preready_armed.emplace(&session,prefill);
         py::dict result;
         result["diagnostic"]="ep16-payload-preready/v1";
         result["rank"]=session.rank();result["bank"]=plan.state.bank;result["epoch"]=plan.state.epoch;
-        result["slots"]=plan.slots.size();result["bytes"]=plan.slots.size()*4096U;
-        result["duplicate_routes"]=plan.duplicates;result["admission_readback_bytes"]=plan.slots.size()*4096U;
+        result["slots"]=plan.slots.size();result["bytes"]=prefill?plan.slots.size()*4096U:0U;
+        result["duplicate_routes"]=plan.duplicates;result["admission_readback_bytes"]=prefill?plan.slots.size()*4096U:0U;
+        result["mode"]=prefill?"pre-ready":"normal";
         result["coverage"]=py::bytes(reinterpret_cast<const char*>(plan.coverage.data()),plan.coverage.size());
         result["previous_magic"]=controls[0][0];result["previous_epoch"]=controls[0][8];
         return result;
-    },py::arg("session"),py::arg("global_tensors"));
+    },py::arg("session"),py::arg("global_tensors"),py::arg("prefill"));
     module.def("ep16_preready_state", [](Session& session) {
         namespace fixture=deep_ep::ubx_ep16::preready;
         if(session.world()!=16 || !session.ll_rdma() || session.capacity()!=(8ULL<<30) || pin_session_cores(session)!=56)
@@ -478,6 +479,7 @@ void bind_low_latency(py::module_& module)
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.
 #ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+        const bool preready_skip_send=preready_armed.at(&session);
         preready_armed.erase(&session);
 #endif
         py::gil_scoped_release release;
@@ -494,7 +496,11 @@ void bind_low_latency(py::module_& module)
             session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
             int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
             int(group), fp8, dedup, session.ll_rdma(),
-            reinterpret_cast<void*>(stream_address));
+            reinterpret_cast<void*>(stream_address)
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+            ,preready_skip_send
+#endif
+            );
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {

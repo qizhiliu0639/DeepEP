@@ -66,7 +66,7 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
         admitted = []
         def prefill():
             start = time.monotonic()
-            meta = dict(native.ep16_preready_prefill(runtime.native, global_data))
+            meta = dict(native.ep16_preready_prefill(runtime.native, global_data, args.preready_mode == 'pre-ready'))
             meta['prefill_host_seconds'] = time.monotonic() - start
             coverage = bytes(meta.pop('coverage'))
             meta['coverage_sha256'] = hashlib.sha256(coverage).hexdigest()
@@ -76,9 +76,9 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
             admitted.append(meta)
         helpers['agree_check'](prefill, args, rank)
         admissions = helpers['host_gather'](args, admitted[0], f'preready.{iteration}.admission')
-        if len({(row['bank'], row['epoch'], row['logical_sha256']) for row in admissions}) != 1:
-            raise AssertionError('Ranks disagree on target bank, epoch or input fixture')
-        directory = Path(args.run_directory) / 'preready' / f'round_{iteration}' / f'rank_{rank:03d}'
+        if len({(row['bank'], row['epoch'], row['logical_sha256'], row['mode']) for row in admissions}) != 1:
+            raise AssertionError('Ranks disagree on target bank, epoch, mode or input fixture')
+        directory = Path(args.run_directory) / args.preready_mode / f'round_{iteration}' / f'rank_{rank:03d}'
         directory.mkdir(parents=True, exist_ok=True)
         with torch_npu.profiler.profile(
             schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
@@ -110,40 +110,59 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
             observed.append(dict(state=state, kernel_us=durations[0]))
         helpers['agree_check'](check, args, rank)
         results = helpers['host_gather'](args, observed[0], f'preready.{iteration}.verified')
-        row = dict(round=iteration, diagnostic='ep16-payload-preready/v1', admissions=admissions, ranks=results)
+        row = dict(round=iteration, mode=args.preready_mode, diagnostic='ep16-payload-preready/v1', admissions=admissions, ranks=results)
         records.append(row)
         (directory / 'diagnostic.json').write_text(json.dumps(row, indent=2) + '\n')
-    result = dict(diagnostic='ep16-payload-preready/v1', product_performance=False,
+    result = dict(diagnostic='ep16-payload-preready/v1', product_performance=False, mode=args.preready_mode,
         correctness='passed', backend='ll', route=mode, config=helpers['case_config'](args, m),
         tested_operations=['dispatch'], rounds=records,
         logical_sha256=manifest['logical_sha256'], installed_build=build,
-        caveats=['Host prefill plus full packet D2H admission warms memory/cache before timing',
-                 'All 56 cores still launch; 24 sender cores retain epoch begin/join/publication',
+        caveats=['Pre-ready has Host prefill/full packet D2H; normal does neither: cache warmth is not matched',
+                 'All 56 cores launch: normal retains sender work; pre-ready retains sender epoch begin/join/publication',
                  'Receiver route publication, planning, flag polling, loads and outputs remain',
                  'Per-round host gates replace graph/perf sampling; no normal-performance claim'])
     return result
 
 
-def worker(local_rank, args):
-    helpers = runpy.run_path(str(BASE))
+def diagnostic_comparison(args, world, m):
+    return dict(diagnostic='ep16-payload-preready/v1', comparison_schema=1,
+        mode=args.preready_mode, product_performance=False, perf_enabled=False,
+        sampling_protocol='three-independent-rounds-with-host-admission/v1',
+        host_coordination=args.group_backend, per_iteration_host_collective=True,
+        per_iteration_all_reduce=False, per_iteration_exp=0, exp_prefix_repeats=0,
+        per_iteration_rank_alignment='host-admission-gate', per_iteration_device_alignment='none',
+        warmup=0, num_iters=3, independent_rounds=3, perf_tail=0, world_size=world,
+        bs=32, capacity=m, logical_sha256=EXPECTED_SHA, cache_warmth_matched=False,
+        runtime_identity=getattr(args, 'runtime_identity', None))
+
+
+def install_worker_overrides(helpers):
     def case(buffer, case_args, rank, world, m, mode):
         return run_preready_case(buffer, case_args, rank, world, m, mode, helpers)
     original = helpers['worker']
     original.__globals__['run_case'] = case
+    original.__globals__['comparison_metadata'] = diagnostic_comparison
     original_reports = helpers['write_reports']
     def diagnostic_reports(directory, report):
         report['diagnostic'] = 'ep16-payload-preready/v1'
         report['product_performance'] = False
-        report['measurement'] = 'One receiver-path diagnostic Dispatch kernel per independently prefilled round'
+        report['measurement'] = 'One diagnostic Dispatch kernel per independently prepared round; mode selects sender execution'
         report['alignment'] = 'Per-round host admission gate; no clock/graph/performance sampling'
+        report['mode'] = report['config']['preready_mode']
+        report['config'].update(warmup=0, num_iters=3, perf_tail=0, delay_exp_before=0, delay_exp_after=0)
         original_reports(directory, report)
     original.__globals__['write_reports'] = diagnostic_reports
-    original(local_rank, args)
+    return original
+
+
+def worker(local_rank, args):
+    install_worker_overrides(runpy.run_path(str(BASE)))(local_rank, args)
 
 
 def main():
     own = argparse.ArgumentParser(add_help=False)
     own.add_argument('--preready-manifest', required=True)
+    own.add_argument('--mode', choices=('normal', 'pre-ready'), required=True)
     extra, remaining = own.parse_known_args()
     helpers = runpy.run_path(str(BASE))
     args = helpers['parse_args'](remaining)
@@ -152,6 +171,7 @@ def main():
     if len(list(helpers['matrix_cases'](args))) != 1:
         raise ValueError('Preready diagnostic accepts exactly one fixed BS32 case')
     args.preready_manifest = str(Path(extra.preready_manifest).resolve())
+    args.preready_mode = extra.mode
     args.do_cpu_sync = 0
     args.do_handle_copy = 0
     world, _, local = helpers['launch_config'](args, os.environ)
