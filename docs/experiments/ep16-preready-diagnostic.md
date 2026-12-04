@@ -1,0 +1,68 @@
+# EP16 Payload 预 ready 诊断
+
+这不是产品性能版本。基线为 `586caf8`，未合入 source prefetch。构建时设置
+`DEEPEP_EP16_PREREADY_DIAGNOSTIC=ON`；默认 OFF。请使用独立 wheel、安装目录和
+JIT cache。选项记录在 `_build_info.json`，原生模块导出
+`ep16_preready_diagnostic=True`，`dispatch_flags()` 将同名宏传给 JIT，参与缓存身份。
+
+仅支持 Ascend950、56 AIV、EP16、BS32、hidden3584、topk8、384 experts、FP8/int32 scales、
+8GiB RDMA Session。原生诊断入口只接受 Session 与有固定形状的 CPU tensors，不能写任意地址。
+非诊断 wheel 不导出预填和状态读取接口。
+
+## 每轮流程
+
+1. 完成上一轮并进行全 rank host gate。
+2. 通过 `peer_buffer_base(session, session.rank())` 取得真正 biased local base。
+   同步读取 56 个 core 的 magic/epoch，检查 magic 首 word 和全部 epoch 广播 word 一致。
+3. 推导下一个 bank 和非零 epoch。`UINT32_MAX` 的下一个 epoch 为 1，遵循生产规则。
+   不修改任何控制状态。
+4. 根据全局实际 native routes，仅写本 rank 需要的专家/source/token槽。
+   同一槽的重复 route 共用同一 source/token packet，记入 duplicate_routes。
+   每次写入后完整 D2H 回读 packet，逐字节相等才通过 admission。
+5. 返回 bank、epoch、槽数、字节数和 coverage bitmap。runner 用 routes 独立核对位图，
+   全 rank 同意 bank、epoch 与 logical SHA 后才 dispatch。
+6. 只启动一次诊断 Dispatch：24 个 sender core 不准备或发送 payload，仍执行 epoch
+   Begin/Join/发布/ReleaseInput。32 个 receiver core 的路由发布、计划、poll、load、output 不变。
+7. 等待完成，用原 `verify_dispatch` 验证，再读取全部 core 状态，要求 bank/epoch 等于本轮 admission。
+   每轮重新预填；一个 prefill 只允许一次 dispatch。
+
+物理 packet 是 8×(480 B payload + 32 B 当轮 epoch)。连续 payload 为：
+`hidden[0:3584]`、`scales[3584:3696]`、16 B 零、`weights[3712:3744]`、96 B 零。
+不得以 `UINT32_MAX` 代替当轮 epoch，也不得复用同一预填运行多次 kernel。
+
+## 专用入口
+
+```bash
+python -B tests/elastic/test_ep16_preready_diagnostic.py \
+  --preready-manifest /absolute/path/to/native-input-manifest \
+  --num-processes 16 --num-nodes 1 --node-rank 0 \
+  --master-addr HOST --master-port PORT --shmem-port SHMEM_PORT \
+  --backend rdma --group-backend tcpstore \
+  --num-tokens 32 --num-max-tokens-per-rank 256 \
+  --hidden 3584 --num-topk 8 --num-experts 384 \
+  --dtype fp8 --fp8-scale-dtype int32 --route normal --seed 0 \
+  --do-cpu-sync 0 --dispatch-only --output-dir OUTPUT --run-name preready
+```
+
+复用原 `test_ep_low_latency.py` 的 worker/bootstrap/Buffer/验证；仅替换测试 handler，
+固定跑三轮，不调用原 warmup、graph 或 perf loops。clock alignment 和 skip-check 被拒绝。
+输入 schema 为 `ep16-deepep-native-inputs/v1`，固定 logical SHA：
+`53c4d760eeed2dcb56bbc94748707b0907dd353539cf262bc428dabc82460de9`。
+`tests/elastic/preready/logical_inputs.py` 的 framing/verify 摘自 TileXR 输入研究的同名模块，
+保留 rank、tensor name、dtype/shape、小端字节长度 framing；运行时不依赖另一个 checkout。
+
+每轮输出 admission 摘要、全 rank kernel 时长、post-state 与 profile 原始记录。
+顶层报告标记 `diagnostic=ep16-payload-preready/v1` 和 `product_performance=false`。
+
+## 解释限制与验证
+
+Host 预填和全 packet D2H admission 均在 kernel 计时外，但会改变缓存热度。
+所有 56 core 仍启动，sender 并非完全不存在；路由与 epoch 工作仍计时。
+这是带逐轮 host gate 的 receiver 路径诊断，不能与 graph perf 直接视为等价。
+正常控制实验若要比较，必须采用相同的逐轮 gate；即使如此也不能宣称缓存状态一致。
+本入口暂不提供正常控制模式。
+
+CPU 测试执行真实 fixture helper，覆盖布局、零 padding、slot offset、coverage、重复 route、
+bank/epoch切换及回绕、core 状态不一致拒绝、stale flag 和单 word 损坏反例。
+这些测试不证明 ACL 拷贝或 NPU 流水行为。坏 flag 仅在 CPU/host admission 测试，
+不向实机发送会无限等待的错误 fixture。原生编译、三轮设备正确性、profile身份均待目标环境验证。

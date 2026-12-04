@@ -254,6 +254,7 @@ def build_configuration(environment=None):
         raise RuntimeError("LL reference profile option accepts ON or OFF only")
     result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine(),
               "ll_reference_profile": ll_reference_profile == "ON"}
+    result["ep16_preready_diagnostic"] = enabled("DEEPEP_EP16_PREREADY_DIAGNOSTIC", env)
     default_shmem = ROOT / "third-party/shmem/install/shmem"
 
     result["build_type"] = env.get("DEEPEP_BUILD_TYPE", "RelWithDebInfo" if lineinfo else "Release")
@@ -580,6 +581,7 @@ class CMakeBuild(build_ext):
             f"-DSHMEM_ROOT={configuration['SHMEM_ROOT']}",
             f"-DDEEPEP_BUILD_MEGAMOE={'ON' if megamoe.get('enabled', False) else 'OFF'}",
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
+            f"-DDEEPEP_EP16_PREREADY_DIAGNOSTIC={'ON' if configuration.get('ep16_preready_diagnostic', False) else 'OFF'}",
             f"-DDEEPEP_LL_REFERENCE_PROFILE={'ON' if configuration.get('ll_reference_profile', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",

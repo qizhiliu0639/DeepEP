@@ -12,6 +12,10 @@
 #include <deep_ep/layout/ep/diagnostics.hpp>
 #include <deep_ep/layout/ep/ubx_dispatch.hpp>
 
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+#include <deep_ep/layout/ep/ubx_ep16_preready.hpp>
+#include <unordered_set>
+#endif
 #include <vector>
 #include "runtime/session.hpp"
 #include "runtime/ll_core_config.hpp"
@@ -33,6 +37,10 @@ namespace deepep {
 extern "C" uint32_t deepep_ll_reference_profile_enabled();
 namespace {
 using Shape = std::vector<int64_t>;
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+// One prefill permits exactly one dispatch; no unprepared launches in this wheel.
+std::unordered_set<Session*> preready_armed;
+#endif
 constexpr uint64_t kRankBaseBiasBytes = 1024U;
 uint32_t pin_session_cores(Session& session)
 {
@@ -156,6 +164,68 @@ extern "C" uint32_t deepep_ll_reference_profile_schema()
 
 void bind_low_latency(py::module_& module)
 {
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+    module.attr("ep16_preready_diagnostic") = true;
+    module.def("ep16_preready_prefill", [](Session& session,py::dict global) {
+        namespace fixture=deep_ep::ubx_ep16::preready;
+        if(session.world()!=16 || !session.ll_rdma() || session.combine_only() ||
+           session.capacity()!=(8ULL<<30) || pin_session_cores(session)!=56)
+            throw std::invalid_argument("Preready diagnostic requires EP16, 56 cores, RDMA Session, 8GiB");
+        auto cpu=[&](const char* name,Shape shape,const char* dtype) {
+            auto value=global[name];
+            if(value.attr("device").attr("type").cast<std::string>()!="cpu")
+                throw std::invalid_argument("Preready fixture requires CPU tensors");
+            return tensor(value,shape,dtype);
+        };
+        auto* indices=reinterpret_cast<const int32_t*>(cpu("indices",{16,32,8},"int32"));
+        auto* hidden=cpu("input",{16,32,3584},"uint8");
+        auto* scales=cpu("scales",{16,32,112},"uint8");
+        auto* weights=cpu("weights",{16,32,32},"uint8");
+        auto check=[](aclError status,const char* action) {
+            if(status!=ACL_SUCCESS) throw std::runtime_error(std::string("Preready ")+action+": "+std::to_string(status));
+        };
+        if(preready_armed.count(&session)) throw std::runtime_error("Previous preready fixture was not dispatched");
+        check(aclrtSynchronizeDevice(),"synchronize before prefill");
+        auto* base=peer_buffer_base(session,session.rank());
+        fixture::Controls controls{};
+        for(unsigned core=0;core<56;++core)
+            check(aclrtMemcpy(controls[core].data(),64,base+core*512U,64,ACL_MEMCPY_DEVICE_TO_HOST),"read controls");
+        const auto plan=fixture::Plan(uint32_t(session.rank()),controls,indices);
+        for(const auto& slot:plan.slots) {
+            const unsigned row=slot.source*32U+slot.token;
+            const auto packet=fixture::MakePacket(hidden+row*3584U,scales+row*112U,weights+row*32U,plan.state.epoch);
+            check(aclrtMemcpy(base+slot.offset,packet.size(),packet.data(),packet.size(),ACL_MEMCPY_HOST_TO_DEVICE),"write packet");
+            fixture::Packet actual{};
+            check(aclrtMemcpy(actual.data(),actual.size(),base+slot.offset,actual.size(),ACL_MEMCPY_DEVICE_TO_HOST),"read packet admission");
+            if(actual!=packet) throw std::runtime_error("Preready packet admission mismatch");
+        }
+        check(aclrtSynchronizeDevice(),"synchronize after prefill");
+        preready_armed.insert(&session);
+        py::dict result;
+        result["diagnostic"]="ep16-payload-preready/v1";
+        result["rank"]=session.rank();result["bank"]=plan.state.bank;result["epoch"]=plan.state.epoch;
+        result["slots"]=plan.slots.size();result["bytes"]=plan.slots.size()*4096U;
+        result["duplicate_routes"]=plan.duplicates;result["admission_readback_bytes"]=plan.slots.size()*4096U;
+        result["coverage"]=py::bytes(reinterpret_cast<const char*>(plan.coverage.data()),plan.coverage.size());
+        result["previous_magic"]=controls[0][0];result["previous_epoch"]=controls[0][8];
+        return result;
+    },py::arg("session"),py::arg("global_tensors"));
+    module.def("ep16_preready_state", [](Session& session) {
+        namespace fixture=deep_ep::ubx_ep16::preready;
+        if(session.world()!=16 || !session.ll_rdma() || session.capacity()!=(8ULL<<30) || pin_session_cores(session)!=56)
+            throw std::invalid_argument("Preready state requires EP16 diagnostic Session");
+        if(aclrtSynchronizeDevice()!=ACL_SUCCESS) throw std::runtime_error("Preready state synchronization failed");
+        auto* base=peer_buffer_base(session,session.rank());fixture::Controls controls{};
+        for(unsigned core=0;core<56;++core)
+            if(aclrtMemcpy(controls[core].data(),64,base+core*512U,64,ACL_MEMCPY_DEVICE_TO_HOST)!=ACL_SUCCESS)
+                throw std::runtime_error("Preready state read failed");
+        fixture::NextState(controls); // Validate agreement before returning the observed state.
+        py::dict result;result["bank"]=controls[0][0];result["epoch"]=controls[0][8];return result;
+    },py::arg("session"));
+#else
+    module.attr("ep16_preready_diagnostic") = false;
+#endif
+
     if (deepep_ll_core_protocol_version() != deep_ep::kLlCoreProtocolVersion)
         throw std::runtime_error("LL Host/device core protocol mismatch; rebuild and reinstall the complete wheel");
     module.attr("low_latency_core_protocol") = deep_ep::kLlCoreProtocolVersion;
@@ -346,6 +416,12 @@ void bind_low_latency(py::module_& module)
     module.def("dispatch_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int rows,
                                           int capacity, const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+        if(session.world()!=16 || b!=32 || h!=3584 || k!=8 || e!=384 || dtype!="float8_e4m3fn")
+            throw std::invalid_argument("Preready diagnostic wheel only supports EP16 BS32 FP8");
+        if(!preready_armed.count(&session))
+            throw std::runtime_error("Preready diagnostic needs a fresh fixture before every dispatch");
+#endif
         check_dispatch_dtype(dtype);
         // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present",
         // everything else is plain BF16 on the same kernel.
@@ -401,6 +477,9 @@ void bind_low_latency(py::module_& module)
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+        preready_armed.erase(&session);
+#endif
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         deep_ep::launch_dispatch(

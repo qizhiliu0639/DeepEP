@@ -1,0 +1,168 @@
+"""DIAGNOSTIC ONLY: three independently prefilled EP16 BS32 dispatches.
+
+Uses the standard test's launch/bootstrap/verification, never its graph or perf loop.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import time
+
+EXPECTED_SHA = '53c4d760eeed2dcb56bbc94748707b0907dd353539cf262bc428dabc82460de9'
+BASE = Path(__file__).with_name('test_ep_low_latency.py')
+
+
+def run_preready_case(buffer, args, rank, world, m, mode, helpers):
+    import torch
+    import torch_npu
+    from deep_ep._native import require_native
+    from deep_ep._runtime import runtime_of
+    import deep_ep
+    from preready.logical_inputs import verify
+
+    native = require_native('EP16 preready diagnostic')
+    runtime = runtime_of(buffer)
+    build = json.loads(Path(deep_ep.__file__).with_name('_build_info.json').read_text())
+    if not getattr(native, 'ep16_preready_diagnostic', False) or not build.get('ep16_preready_diagnostic'):
+        raise RuntimeError('Requires an isolated DEEPEP_EP16_PREREADY_DIAGNOSTIC=ON wheel')
+    if (world, args.num_tokens, args.hidden, args.num_topk, args.num_experts, args.dtype,
+        args.fp8_scale_dtype, mode) != (16, 32, 3584, 8, 384, 'fp8', 'int32', 'normal'):
+        raise ValueError('Preready diagnostic is restricted to the fixed EP16 BS32 FP8 fixture')
+    manifest = verify(args.preready_manifest)
+    if manifest['logical_sha256'] != EXPECTED_SHA:
+        raise ValueError('Preready manifest differs from the agreed logical input fixture')
+    shapes = {'indices': (16, 32, 8), 'input': (16, 32, 3584),
+              'scales': (16, 32, 112), 'weights': (16, 32, 32)}
+    global_data = {}
+    for name, shape in shapes.items():
+        raw = (Path(args.preready_manifest) / (name + '.bin')).read_bytes()
+        dtype = torch.int32 if name == 'indices' else torch.uint8
+        global_data[name] = torch.frombuffer(bytearray(raw), dtype=dtype).clone().reshape(shape)
+    x = global_data['input'][rank].view(torch.float8_e4m3fn).npu()
+    scales = global_data['scales'][rank].view(torch.int32).npu()
+    weights = global_data['weights'][rank].view(torch.float32).npu()
+    indices = global_data['indices'][rank].to(torch.int64).npu()
+    torch.npu.synchronize()
+    for name, value in (('input', x), ('scales', scales), ('weights', weights)):
+        if not torch.equal(value.cpu().contiguous().view(torch.uint8), global_data[name][rank]):
+            raise AssertionError('NPU input bytes differ from manifest: ' + name)
+    if not torch.equal(indices.cpu().to(torch.int32), global_data['indices'][rank]):
+        raise AssertionError('NPU route IDs differ from manifest')
+    routes = global_data['indices'].tolist()
+    entries = helpers['expert_entries'](routes, 384, 16, rank)
+    expected_coverage = bytearray(24 * 16 * 32 // 8)
+    for source, tokens in enumerate(routes):
+        for token, experts in enumerate(tokens):
+            for expert in experts:
+                if expert >= 0 and expert // 24 == rank:
+                    slot = ((expert % 24) * 16 + source) * 32 + token
+                    expected_coverage[slot // 8] |= 1 << (slot % 8)
+    records = []
+    for iteration in range(3):
+        torch.npu.synchronize()
+        helpers['host_barrier'](args, f'preready.{iteration}.completed_previous')
+        admitted = []
+        def prefill():
+            start = time.monotonic()
+            meta = dict(native.ep16_preready_prefill(runtime.native, global_data))
+            meta['prefill_host_seconds'] = time.monotonic() - start
+            coverage = bytes(meta.pop('coverage'))
+            meta['coverage_sha256'] = hashlib.sha256(coverage).hexdigest()
+            if coverage != expected_coverage or sum(byte.bit_count() for byte in coverage) != meta['slots']:
+                raise AssertionError('Preready slot coverage differs from native summary')
+            meta['logical_sha256'] = manifest['logical_sha256']
+            admitted.append(meta)
+        helpers['agree_check'](prefill, args, rank)
+        admissions = helpers['host_gather'](args, admitted[0], f'preready.{iteration}.admission')
+        if len({(row['bank'], row['epoch'], row['logical_sha256']) for row in admissions}) != 1:
+            raise AssertionError('Ranks disagree on target bank, epoch or input fixture')
+        directory = Path(args.run_directory) / 'preready' / f'round_{iteration}' / f'rank_{rank:03d}'
+        directory.mkdir(parents=True, exist_ok=True)
+        with torch_npu.profiler.profile(
+            schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(directory)),
+            experimental_config=torch_npu.profiler._ExperimentalConfig(
+                aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+                export_type=torch_npu.profiler.ExportType.Text,
+                l2_cache=False, data_simplification=False),
+            profile_memory=True, with_stack=False, with_flops=False, with_modules=False,
+        ) as profiler:
+            output = buffer.dispatch((x, scales), topk_idx=indices, topk_weights=weights,
+                num_experts=384, num_max_tokens_per_rank=m, do_expand=True,
+                do_cpu_sync=False, do_handle_copy=False,
+                num_compute_units=args.num_sms, num_qps=args.num_qps)
+            output[-1].current_stream_wait()
+            torch.npu.synchronize()
+            profiler.step()
+        observed = []
+        def check():
+            recv, public_indices, public_weights, handle, _ = output
+            if not handle.is_low_latency or public_indices is not None or public_weights is not None:
+                raise AssertionError('Diagnostic did not execute the LL backend')
+            helpers['verify_dispatch'](recv, handle, entries, args, world, m)
+            state = dict(native.ep16_preready_state(runtime.native))
+            if (state['bank'], state['epoch']) != (admitted[0]['bank'], admitted[0]['epoch']):
+                raise AssertionError('Kernel did not advance all 56 core states to the admitted epoch/bank')
+            durations = helpers['kernel_durations'](directory, 'dispatch_server_dedup_kernel', 1)
+            observed.append(dict(state=state, kernel_us=durations[0]))
+        helpers['agree_check'](check, args, rank)
+        results = helpers['host_gather'](args, observed[0], f'preready.{iteration}.verified')
+        row = dict(round=iteration, diagnostic='ep16-payload-preready/v1', admissions=admissions, ranks=results)
+        records.append(row)
+        (directory / 'diagnostic.json').write_text(json.dumps(row, indent=2) + '\n')
+    result = dict(diagnostic='ep16-payload-preready/v1', product_performance=False,
+        correctness='passed', backend='ll', route=mode, config=helpers['case_config'](args, m),
+        tested_operations=['dispatch'], rounds=records,
+        logical_sha256=manifest['logical_sha256'], installed_build=build,
+        caveats=['Host prefill plus full packet D2H admission warms memory/cache before timing',
+                 'All 56 cores still launch; 24 sender cores retain epoch begin/join/publication',
+                 'Receiver route publication, planning, flag polling, loads and outputs remain',
+                 'Per-round host gates replace graph/perf sampling; no normal-performance claim'])
+    return result
+
+
+def worker(local_rank, args):
+    helpers = runpy.run_path(str(BASE))
+    def case(buffer, case_args, rank, world, m, mode):
+        return run_preready_case(buffer, case_args, rank, world, m, mode, helpers)
+    original = helpers['worker']
+    original.__globals__['run_case'] = case
+    original_reports = helpers['write_reports']
+    def diagnostic_reports(directory, report):
+        report['diagnostic'] = 'ep16-payload-preready/v1'
+        report['product_performance'] = False
+        report['measurement'] = 'One receiver-path diagnostic Dispatch kernel per independently prefilled round'
+        report['alignment'] = 'Per-round host admission gate; no clock/graph/performance sampling'
+        original_reports(directory, report)
+    original.__globals__['write_reports'] = diagnostic_reports
+    original(local_rank, args)
+
+
+def main():
+    own = argparse.ArgumentParser(add_help=False)
+    own.add_argument('--preready-manifest', required=True)
+    extra, remaining = own.parse_known_args()
+    helpers = runpy.run_path(str(BASE))
+    args = helpers['parse_args'](remaining)
+    if args.clock_align or args.skip_check or not args.dispatch_only or args.ll_reference_profile:
+        raise ValueError('Preready diagnostic requires dispatch-only, correctness enabled, no clock graph/reference mode')
+    if len(list(helpers['matrix_cases'](args))) != 1:
+        raise ValueError('Preready diagnostic accepts exactly one fixed BS32 case')
+    args.preready_manifest = str(Path(extra.preready_manifest).resolve())
+    args.do_cpu_sync = 0
+    args.do_handle_copy = 0
+    world, _, local = helpers['launch_config'](args, os.environ)
+    helpers['validate_args'](args, world)
+    helpers['configure_endpoints'](args, os.environ)
+    if local is not None:
+        worker(local, args)
+    else:
+        import torch.multiprocessing as mp
+        mp.spawn(worker, args=(args,), nprocs=args.num_processes, join=True)
+
+
+if __name__ == '__main__':
+    main()

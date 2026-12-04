@@ -25,6 +25,7 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     epoch.Begin(epochAddress);
     u::NoSenderProfile trace;
     if(u::IsSender(core)) {
+#ifndef DEEPEP_EP16_PREREADY_DIAGNOSTIC
         const u::LocalSenderLaunchArgs args{uint64_t(ctx.expert_ids),uint64_t(ctx.x),
             uint64_t(ctx.input_scales),uint64_t(ctx.expert_scales),uint64_t(ctx.view.peer_words),rank,mem.bs};
         const uint32_t paired=rank^u::kRelayPairedRankBit;
@@ -32,6 +33,7 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
             uint64_t(ctx.view.peer_ptr(paired))+mem.mirror,local+mem.mirror};
         const auto plan=PrepareEp16Source(args,core,w,trace);
         SendEp16Mem(args,routes,mem,plan,w,epoch,trace);
+#endif
     } else {
         const uint32_t source=u::ReceiverSource(core);
         const bool upper=core>=u::kUpperReceiverBegin;

@@ -20,6 +20,7 @@ option(DEEPEP_BUILD_EP_GMM_FUSED "Build Ascend950 communication/GMM experiment" 
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(pybind11 CONFIG REQUIRED)
 include(cmake/Dependencies.cmake)
+option(DEEPEP_EP16_PREREADY_DIAGNOSTIC "Diagnostic only: prefilled EP16 BS32 payloads; disables sender payload work" OFF)
 option(DEEPEP_BUILD_MEGAMOE "Build the optional MegaMoE Beta" OFF)
 option(DEEPEP_MEGAMOE_TIMER "Compile MegaMoE device tracing" OFF)
 include(cmake/Device.cmake)
@@ -52,6 +53,9 @@ target_include_directories(_C PRIVATE "${DEEPEP_PLATFORM_INCLUDE}")
 target_link_directories(_C PRIVATE "${ASCEND_HOME_PATH}/lib64" "${TORCH_NPU_PATH}/lib" ${TORCH_LIBRARY_DIRS})
 target_link_libraries(_C PRIVATE platform tiling_api unified_dlog)
 target_compile_definitions(_C PRIVATE DEEPEP_LL_RDMA=1)
+if(DEEPEP_EP16_PREREADY_DIAGNOSTIC)
+    target_compile_definitions(_C PRIVATE DEEPEP_EP16_PREREADY_DIAGNOSTIC=1)
+endif()
 # The JIT builds device code for the same SDK as this host module, so it must
 # use the doorbell mode recorded in the SDK identity instead of a fixed value.
 target_compile_definitions(_C PRIVATE DEEPEP_JIT_PI_ON_CHIP=${DEEPEP_SHMEM_HNS_1825_PI_ON_CHIP})

@@ -80,6 +80,9 @@ static std::vector<std::string> dispatch_flags()
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
     flags.emplace_back("-DDEEPEP_LL_REFERENCE_PROFILE=1");
 #endif
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+    flags.emplace_back("-DDEEPEP_EP16_PREREADY_DIAGNOSTIC=1");
+#endif
     return flags;
 }
 
