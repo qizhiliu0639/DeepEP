@@ -610,3 +610,89 @@ int main() {
     }
 }
 ''')
+
+
+def test_receiver_active_flag_width_matches_fixed_width_oracle(tmp_path):
+    header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_ep16/receiver_engine.h').read_text()
+    start = header.index('__aicore__ inline void ReceiverCheckFlags(')
+    check = header[start:header.index('__aicore__ inline void PrepareReceiverTail(', start)]
+    header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_native/vector_epoch.h').read_text()
+    start = header.index('__aicore__ inline void MatchEpoch(')
+    match = header[start:header.index('\n}}', start)]
+    run_cpp(tmp_path, r'''
+#define __aicore__
+namespace AscendC {
+enum class CMPMODE { EQ };
+enum class RoundMode { CAST_NONE };
+unsigned compared=0,casted=0;
+template<class T> struct LocalTensor {
+    uint8_t* p;
+    LocalTensor operator[](unsigned i) const {return {p+i*sizeof(T)};}
+    template<class U> LocalTensor<U> ReinterpretCast() const {return {p};}
+    T Get(unsigned i) const {T v;std::memcpy(&v,p+i*sizeof(T),sizeof(T));return v;}
+    void Set(unsigned i,T v) const {std::memcpy(p+i*sizeof(T),&v,sizeof(T));}
+};
+void Compares(LocalTensor<uint8_t> dst,LocalTensor<uint32_t> src,uint32_t value,CMPMODE,unsigned n) {
+    compared=n;assert(n%8==0);
+    for(unsigned i=0;i<n/8;++i) {
+        uint8_t bits=0;
+        for(unsigned j=0;j<8;++j)if(src.Get(i*8+j)==value)bits|=uint8_t(1U<<j);
+        dst.Set(i,bits);
+    }
+}
+void Cast(LocalTensor<uint32_t> dst,LocalTensor<uint8_t> src,RoundMode,unsigned n) {
+    casted=n;for(unsigned i=0;i<n;++i)dst.Set(i,src.Get(i));
+}
+}
+namespace deep_ep::ubx_ep16 {
+namespace receiver_plan {void Barrier() {}}
+struct VectorEpoch {
+    uint32_t value;unsigned matched=0;
+    void Match(AscendC::LocalTensor<uint8_t> mask,AscendC::LocalTensor<uint32_t> flags,unsigned n) {
+        matched=n;assert(n%64==0);
+        // Model the production destructive uint32 difference before comparing to zero.
+        for(unsigned i=0;i<n;++i)flags.Set(i,flags.Get(i)-value);
+        AscendC::Compares(mask,flags,uint32_t(0),AscendC::CMPMODE::EQ,n);
+    }
+};
+''' + match + check + r'''
+}
+int main() {
+    ep16::ReceiverUbLayout layout(32,1);
+    for(bool vector:{false,true}) for(uint32_t epoch:{1U,UINT32_MAX-1U,UINT32_MAX,0x80000000U}) {
+        // Keep scratch across long/short transitions; only the resampled flags are refreshed.
+        std::vector<uint8_t> workspace(layout.bytes,0xa5);
+        AscendC::LocalTensor<uint8_t> w{workspace.data()};
+        auto flags=w[layout.flags].ReinterpretCast<uint32_t>();
+        for(unsigned count:{8U,1U,7U,2U,6U,3U,5U,4U,8U,1U}) {
+            for(int bad=-1;bad<int(count*64);++bad) {
+                std::array<uint32_t,512> sampled{};
+                for(unsigned i=0;i<512;++i) {
+                    sampled[i]=i<count*64?epoch:uint32_t(i*7919U)^0xdeadbeefU;
+                    if(int(i)==bad)sampled[i]=epoch^0x80000000U;
+                    // Match destroys active flags in the VectorEpoch path: resample every iteration.
+                    flags.Set(i,sampled[i]);
+                }
+                // Independent fixed-eight oracle: each readiness bit denotes one full eight-word fragment.
+                std::array<uint8_t,8> oracle{};
+                for(unsigned task=0;task<8;++task)for(unsigned fragment=0;fragment<8;++fragment) {
+                    bool equal=true;
+                    for(unsigned word=0;word<8;++word)
+                        equal &= sampled[task*64+fragment*8+word]==epoch;
+                    if(equal)oracle[task]|=uint8_t(1U<<fragment);
+                }
+                ep16::VectorEpoch dynamic{epoch};
+                ep16::ReceiverCheckFlags(w,layout,count,vector?(epoch^1U):epoch,vector?&dynamic:nullptr);
+                assert(AscendC::casted==count*8 && AscendC::compared==count*8);
+                if(vector)assert(dynamic.matched==count*64);
+                for(unsigned task=0;task<count;++task) {
+                    auto result=w[layout.flagMask].Get(task);
+                    assert(result==oracle[task]);
+                    assert((result==255)==(bad<0 || unsigned(bad)/64!=task));
+                }
+                for(unsigned i=count*64;i<512;++i)assert(flags.Get(i)==sampled[i]);
+            }
+        }
+    }
+}
+''')

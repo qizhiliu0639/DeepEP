@@ -8,14 +8,17 @@
 namespace deep_ep::ubx_ep16 {
 // 每个token占一个结果字节，8片Flag均匹配时为0xFF。
 __aicore__ inline void ReceiverCheckFlags(const AscendC::LocalTensor<uint8_t>& w,const ReceiverUbLayout& layout,
-    uint32_t epoch=UINT32_MAX,VectorEpoch* vectorEpoch=nullptr) {
+    uint32_t count,uint32_t epoch=UINT32_MAX,VectorEpoch* vectorEpoch=nullptr) {
     using namespace receiver_plan;
     const auto mask=w[layout.mask];
     const auto flags=w[layout.flags].ReinterpretCast<uint32_t>();
     const auto words=w[layout.flagWords].ReinterpretCast<uint32_t>();
-    MatchEpoch(mask,flags,kReceiverFlagWords,epoch,vectorEpoch); Barrier();
-    AscendC::Cast(words,mask,AscendC::RoundMode::CAST_NONE,kReceiverCompareBytes); Barrier();
-    AscendC::Compares(w[layout.flagMask],words,uint32_t(255),AscendC::CMPMODE::EQ,kReceiverCompareBytes);
+    // Each active task owns 64 flag words (8 fragments x 8 epoch words).
+    // Only the first count readiness bytes are consumed by the caller.
+    const uint32_t flagWords=count*64U,maskBytes=count*8U;
+    MatchEpoch(mask,flags,flagWords,epoch,vectorEpoch); Barrier();
+    AscendC::Cast(words,mask,AscendC::RoundMode::CAST_NONE,maskBytes); Barrier();
+    AscendC::Compares(w[layout.flagMask],words,uint32_t(255),AscendC::CMPMODE::EQ,maskBytes);
 }
 __aicore__ inline void PrepareReceiverTail(const AscendC::LocalTensor<uint8_t>& payload,
     uint32_t sourceRank,uint32_t sourceToken,uint32_t k,uint32_t expertId) {
@@ -56,7 +59,7 @@ __aicore__ inline uint64_t CheckReceiverTasks(IO& io,const ReceiverLaunchArgs& a
         io.Sample(a.recvBuffer+uint64_t(directory.GetValue(record))*kSlotBytes,layout.flags+i*256U);
     }
     io.SampleToVector();
-    ReceiverCheckFlags(w,layout,epoch,vectorEpoch);
+    ReceiverCheckFlags(w,layout,count,epoch,vectorEpoch);
     io.VectorToScalar();
     return w[layout.flagMask].ReinterpretCast<uint64_t>().GetValue(0U);
 }
