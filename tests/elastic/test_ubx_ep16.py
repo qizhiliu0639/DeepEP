@@ -390,3 +390,154 @@ int main() {
     }
 }
 ''')
+
+
+def test_receiver_dense_batch_preserves_async_slot_lifetimes(tmp_path):
+    header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_ep16/receiver_engine.h').read_text()
+    start = header.index('template<bool BatchOutput=false,class IO,class Trace,class Output>')
+    loop = header[start:header.index('template<class IO,class Trace>\n__aicore__ inline uint32_t RunReceiverWork', start)]
+    header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp').read_text()
+    start = header.index('    __aicore__ inline void OutputDense(')
+    dense = header[start:header.index('    __aicore__ inline void Record(', start)]
+    batch_hidden = 'GlobalTensor<uint8_t> hidden;' in dense
+    run_cpp(tmp_path, 'constexpr bool batchHidden=' + str(batch_hidden).lower() + ';\n' + r'''
+#define __aicore__
+#define __gm__
+namespace AscendC {
+template<class T> struct LocalTensor {
+    uint8_t* p;
+    LocalTensor operator[](unsigned i) const { return {p+i*sizeof(T)}; }
+    template<class U> LocalTensor<U> ReinterpretCast() const { return {p}; }
+    T GetValue(unsigned i) const { T v;std::memcpy(&v,p+i*sizeof(T),sizeof(T));return v; }
+    void SetValue(unsigned i,T v) const { std::memcpy(p+i*sizeof(T),&v,sizeof(T)); }
+};
+template<class T> struct GlobalTensor {
+    T* p;unsigned size;
+    void SetGlobalBuffer(T* ptr,unsigned n) {p=ptr;size=n;}
+};
+struct DataCopyExtParams { uint16_t blockCount;unsigned blockLen,srcStride,dstStride,rsv; };
+struct Dma { uint8_t* dst;const uint8_t* src;unsigned bytes,slot; };
+std::vector<Dma> transfers;
+uint8_t* ub=nullptr;
+unsigned hiddenCalls=0,scaleCalls=0;
+void Queue(uint8_t* dst,const uint8_t* src,unsigned bytes) {
+    unsigned slot=unsigned(src-ub)/ep16::kSlotBytes;assert(slot<8);
+    transfers.push_back({dst,src,bytes,slot});
+}
+void Drain(unsigned slot) {
+    for(auto it=transfers.begin();it!=transfers.end();) {
+        if(it->slot==slot) {std::memcpy(it->dst,it->src,it->bytes);it=transfers.erase(it);}
+        else ++it;
+    }
+}
+void DataCopyPad(GlobalTensor<uint8_t> dst,LocalTensor<uint8_t> src,DataCopyExtParams p) {
+    if(p.blockLen==ep16::kHiddenBytes) {++hiddenCalls;assert(p.srcStride==16);}
+    else {assert(p.blockLen==ep16::kScaleBytes);++scaleCalls;assert(p.srcStride==124);}
+    assert(p.dstStride==0 && dst.size==p.blockCount*p.blockLen);
+    for(unsigned i=0;i<p.blockCount;++i)
+        Queue(dst.p+i*p.blockLen,src.p+i*((p.blockLen+31)/32*32+p.srcStride*32),p.blockLen);
+}
+}
+namespace deep_ep::ubx_ep16 {
+namespace u=deep_ep::ubx_ep16;
+struct VectorEpoch {};
+unsigned tails=0;
+void PrepareReceiverTail(AscendC::LocalTensor<uint8_t> w,unsigned r,unsigned t,unsigned k,unsigned e) {
+    ++tails;unsigned v[]={e,r,t,k};std::memcpy(w.p+kReceiverIdentityOffset,v,sizeof(v));
+}
+struct Context {uint8_t* expand_x;uint8_t* dynamic_scales;};
+struct TestIO {
+    AscendC::LocalTensor<uint8_t> workspace;Context* ctx;
+    bool busy[8]{},loaded[8]{};const uint8_t* inputs[8]{};
+    unsigned acquired=0,loads=0,waits=0,records=0,outputs=0,samples=0;
+    bool partial=false,sawSlotSeven=false;
+    void Acquire(unsigned slot) {
+        AscendC::Drain(slot);busy[slot]=false;loaded[slot]=false;++acquired;
+    }
+    void BeforeTail() {}
+    void Load(uint64_t address,unsigned offset,unsigned channel) {
+        assert(offset==channel*kSlotBytes && !busy[channel] && !loaded[channel]);
+        for(auto d:AscendC::transfers)assert(d.slot!=channel);
+        inputs[channel]=reinterpret_cast<const uint8_t*>(address);++loads;
+    }
+    void WaitLoad(unsigned channel) {
+        assert(inputs[channel]);std::memcpy(workspace.p+channel*kSlotBytes,inputs[channel],kSlotBytes);
+        inputs[channel]=nullptr;loaded[channel]=true;++waits;
+    }
+    void BeginOutput(unsigned offset) {
+        unsigned slot=offset/kSlotBytes;assert(loaded[slot]);sawSlotSeven|=slot==7;++outputs;
+    }
+    void CopyOutGm(uint64_t dst,AscendC::LocalTensor<uint8_t> src,unsigned bytes) {
+        if(bytes==kScaleBytes) ++AscendC::scaleCalls;
+        else {assert(bytes==kHiddenBytes);++AscendC::hiddenCalls;}
+        AscendC::Queue(reinterpret_cast<uint8_t*>(dst),src.p,bytes);
+    }
+''' + dense + r'''
+    void Record(unsigned slot) {assert(!busy[slot] && loaded[slot]);busy[slot]=true;++records;}
+    void Finish() {for(unsigned i=0;i<8;++i)AscendC::Drain(i);assert(AscendC::transfers.empty());}
+};
+struct TestTrace {template<class... T> void Mark(T...) const {}};
+template<class IO> uint64_t CheckReceiverTasks(IO& io,const ReceiverLaunchArgs&,
+    const AscendC::LocalTensor<uint8_t>&,const AscendC::LocalTensor<uint32_t>&,
+    unsigned count,unsigned,VectorEpoch*,const ReceiverUbLayout&) {
+    // A short first ready batch shifts later batches across the eight-slot wrap.
+    if(io.partial && io.samples++==0 && count>3) count=3;
+    return count==8?UINT64_MAX:(uint64_t(1)<<(count*8))-1;
+}
+struct TestOutput {
+    TestIO& io;
+    unsigned Row(unsigned,unsigned relative) const {return relative;}
+    void operator()(unsigned,unsigned offset,unsigned count,const unsigned* rows) {
+        assert(count && count<=4 && offset/kSlotBytes+count<=8);
+        for(unsigned i=0;i<count;++i)assert(io.loaded[offset/kSlotBytes+i]);
+        io.OutputDense(0,offset,count,rows);
+    }
+};
+''' + loop + r'''
+}
+int main() {
+    for(unsigned bs:{32U,64U,128U}) for(unsigned tasks:{0U,1U,3U,7U,8U,9U,17U})
+    for(bool partial:{false,true}) for(bool contiguous:{false,true}) {
+        ep16::ReceiverUbLayout layout(bs,1);
+        std::vector<uint8_t> input(tasks*ep16::kSlotBytes);
+        for(unsigned t=0;t<tasks;++t) for(unsigned b=0;b<ep16::kSlotBytes;++b)
+            input[t*ep16::kSlotBytes+b]=(t*37+b*13+17)%251;
+        std::vector<uint8_t> expectedHidden(tasks*ep16::kHiddenBytes+32,0xd3),expectedScales(tasks*ep16::kScaleBytes+32,0xd3);
+        for(unsigned t=0;t<tasks;++t) {
+            unsigned row=contiguous?t:tasks-1-t;
+            std::memcpy(expectedHidden.data()+row*ep16::kHiddenBytes,input.data()+t*ep16::kSlotBytes,ep16::kHiddenBytes);
+            std::memcpy(expectedScales.data()+row*ep16::kScaleBytes,input.data()+t*ep16::kSlotBytes+ep16::kHiddenBytes,ep16::kScaleBytes);
+        }
+        unsigned unbatchedCalls=0;
+        for(bool batch:{false,true}) {
+            std::vector<uint8_t> workspace(layout.bytes,0xa5),hidden(expectedHidden.size(),0xd3),scales(expectedScales.size(),0xd3);
+            AscendC::LocalTensor<uint8_t> w{workspace.data()};AscendC::ub=w.p;
+            auto pending=w[layout.pending].ReinterpretCast<uint32_t>();
+            auto directory=w[layout.directory].ReinterpretCast<uint32_t>();
+            for(unsigned t=0;t<tasks;++t) {
+                pending.SetValue(t,t);directory.SetValue(4*t,t);
+                directory.SetValue(4*t+1,contiguous?t:tasks-1-t);
+                directory.SetValue(4*t+2,3*bs+t);directory.SetValue(4*t+3,t%8);
+            }
+            ep16::Context ctx{hidden.data(),scales.data()};ep16::TestIO io{w,&ctx};io.partial=partial;
+            ep16::ReceiverLaunchArgs a{};a.recvBuffer=uint64_t(input.data());a.bs=bs;a.rank=2;
+            ep16::TestOutput output{io};ep16::tails=0;AscendC::hiddenCalls=AscendC::scaleCalls=0;
+            if(batch)ep16::CopyReceiverPayloads<true>(io,a,w,layout,tasks,ep16::TestTrace{},0,nullptr,output);
+            else ep16::CopyReceiverPayloads(io,a,w,layout,tasks,ep16::TestTrace{},0,nullptr,output);
+            if(tasks)assert(!AscendC::transfers.empty());
+            io.Finish();assert(hidden==expectedHidden && scales==expectedScales);
+            assert(ep16::tails==tasks && io.acquired==tasks && io.loads==tasks && io.waits==tasks && io.records==tasks);
+            unsigned mergedCalls=batchHidden?AscendC::hiddenCalls:AscendC::scaleCalls;
+            unsigned plainCalls=batchHidden?AscendC::scaleCalls:AscendC::hiddenCalls;
+            assert(plainCalls==tasks);
+            if(!batch) {assert(io.outputs==tasks && mergedCalls==tasks);unbatchedCalls=mergedCalls;}
+            else {
+                assert(mergedCalls<=unbatchedCalls);
+                if(contiguous && tasks>=8) assert(mergedCalls<unbatchedCalls);
+                if(!contiguous)assert(mergedCalls==tasks);
+                if(partial && tasks==17)assert(io.sawSlotSeven);
+            }
+        }
+    }
+}
+''')

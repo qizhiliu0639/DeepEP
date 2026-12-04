@@ -51,8 +51,8 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
         ReceiverDeviceIo io{w,&pipe,&ctx,&mem};io.Init();
         // Upper half publishes full counts; only source0 aggregates prefixes.
         const uint32_t status=upper?
-            u::ReceiveDenseSource<true>(io,args,source,w,trace,epoch,12U,24U):
-            u::ReceiveDenseSource<false,false>(io,args,source,w,trace,epoch,0U,12U);
+            u::ReceiveDenseSource<true,true,true>(io,args,source,w,trace,epoch,12U,24U):
+            u::ReceiveDenseSource<false,false,true>(io,args,source,w,trace,epoch,0U,12U);
         EP_DEVICE_ASSERT(status==0U);
     }
     // DeepEP launches are stream ordered; all local IO is drained before epoch reuse.
