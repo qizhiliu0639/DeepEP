@@ -399,8 +399,7 @@ def test_receiver_dense_batch_preserves_async_slot_lifetimes(tmp_path):
     header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp').read_text()
     start = header.index('    __aicore__ inline void OutputDense(')
     dense = header[start:header.index('    __aicore__ inline void Record(', start)]
-    batch_hidden = 'GlobalTensor<uint8_t> hidden;' in dense
-    run_cpp(tmp_path, 'constexpr bool batchHidden=' + str(batch_hidden).lower() + ';\n' + r'''
+    run_cpp(tmp_path, r'''
 #define __aicore__
 #define __gm__
 namespace AscendC {
@@ -527,9 +526,8 @@ int main() {
             if(tasks)assert(!AscendC::transfers.empty());
             io.Finish();assert(hidden==expectedHidden && scales==expectedScales);
             assert(ep16::tails==tasks && io.acquired==tasks && io.loads==tasks && io.waits==tasks && io.records==tasks);
-            unsigned mergedCalls=batchHidden?AscendC::hiddenCalls:AscendC::scaleCalls;
-            unsigned plainCalls=batchHidden?AscendC::scaleCalls:AscendC::hiddenCalls;
-            assert(plainCalls==tasks);
+            assert(AscendC::hiddenCalls==AscendC::scaleCalls);
+            unsigned mergedCalls=AscendC::hiddenCalls;
             if(!batch) {assert(io.outputs==tasks && mergedCalls==tasks);unbatchedCalls=mergedCalls;}
             else {
                 assert(mergedCalls<=unbatchedCalls);

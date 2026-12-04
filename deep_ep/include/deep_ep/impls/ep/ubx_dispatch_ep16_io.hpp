@@ -425,9 +425,13 @@ struct ReceiverDeviceIo {
             // UB source stride is in 32-byte blocks; GM rows are tightly packed.
             AscendC::DataCopyPad(hidden,token,AscendC::DataCopyExtParams{
                 uint16_t(run),u::kHiddenBytes,(u::kSlotBytes-u::kHiddenBytes)/32U,0U,0U});
-            for(uint32_t i=0U;i<run;++i)
-                CopyOutGm(uint64_t(ctx->dynamic_scales)+uint64_t(rows[first+i])*u::kScaleBytes,
-                    workspace[offset+(first+i)*u::kSlotBytes+u::kHiddenBytes],u::kScaleBytes);
+            AscendC::GlobalTensor<uint8_t> scales;
+            scales.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(
+                uint64_t(ctx->dynamic_scales)+uint64_t(rows[first])*u::kScaleBytes),run*u::kScaleBytes);
+            // UB source rows advance by 4096 B; GM scales remain packed at 112 B.
+            constexpr uint32_t alignedScaleBytes=(u::kScaleBytes+31U)/32U*32U;
+            AscendC::DataCopyPad(scales,token[u::kHiddenBytes],AscendC::DataCopyExtParams{
+                uint16_t(run),u::kScaleBytes,(u::kSlotBytes-alignedScaleBytes)/32U,0U,0U});
             first+=run;
         }
     }
