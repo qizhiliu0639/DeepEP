@@ -37,6 +37,9 @@ JIT cache。选项记录在 `_build_info.json`，原生模块导出
 
 ```bash
 python -B tests/elastic/test_ep16_preready_diagnostic.py \
+  --clock-align --clock-align-mode stream \
+  --clock-align-calibration-windows 4 --clock-align-calibration-gap-secs 20 \
+  --clock-align-samples 64 --clock-align-lead-us 2000000 \
   --mode pre-ready --preready-manifest /absolute/path/to/native-input-manifest \
   --num-processes 16 --num-nodes 1 --node-rank 0 \
   --master-addr HOST --master-port PORT --shmem-port SHMEM_PORT \
@@ -48,17 +51,17 @@ python -B tests/elastic/test_ep16_preready_diagnostic.py \
 ```
 
 将 `--mode pre-ready` 改为 `--mode normal`，使用同一 wheel 和相同其余参数运行正常控制。
-两种模式均执行相同的每轮 host gate、独立 profiler、正确性与 post-state 检查。
+两种模式均执行相同的逐轮准备、原 ST measure/stream clock alignment、正确性与 post-state 检查。
 
 复用原 `test_ep_low_latency.py` 的 worker/bootstrap/Buffer/验证；仅替换测试 handler，
-固定执行两轮同模式、不采样的预热，再采集三轮；不调用原 graph 或 perf loops。clock alignment 和 skip-check 被拒绝。
+固定执行两轮同模式、不采样的预热，再采集三轮；不调用原 graph 或 perf loops。必须启用原脚本的 stream clock alignment；graph 模式和 skip-check 被拒绝。
 输入 schema 为 `ep16-deepep-native-inputs/v1`，固定 logical SHA：
 `53c4d760eeed2dcb56bbc94748707b0907dd353539cf262bc428dabc82460de9`。
 `tests/elastic/preready/logical_inputs.py` 的 framing/verify 摘自 TileXR 输入研究的同名模块，
 保留 rank、tensor name、dtype/shape、小端字节长度 framing；运行时不依赖另一个 checkout。
 
 每轮输出 admission 摘要、全 rank kernel 时长、post-state 与 profile 原始记录。
-顶层报告标记 `diagnostic=ep16-payload-preready/v2` 和 `product_performance=false`。
+顶层报告标记 `diagnostic=ep16-payload-preready/v3` 和 `product_performance=false`。
 
 ## 解释限制与验证
 
@@ -105,3 +108,24 @@ v2 仅修改 Python runner，复用 e7ce3df 的原诊断 wheel，无需重编 na
 CPU 调度和后续 launch 偏斜仍未定量排除。如果时长仍明显离散，应停止数值归因，
 先只读检查现存 trace，不以最小值挑选样本。两模式必须使用同一 v2 协议和 wheel。
 DeepEP 的物理 recv prefix/suffix guard 尚未布置，packet D2H admission 不能替代该检测。
+
+## v3：接回原 ST 的 clock alignment
+
+v2 正确性与 Host gate 检查通过，但时长仍明显离散，不能给出 SEND 成本或稳态结论。
+问题是本诊断 runner 绕过原采样路径并拒绝了已有的 `--clock-align`。
+v3 不新增 clock 模型、native 包装或设备等待实现，而直接调用 `test_ep_low_latency.py` 的
+`measure`，复用其 `prepare_clock_alignment`、`enqueue_clock_alignment`、`finish_clock_alignment`。
+原 test/native/kernel 均不改，仍复用 e7ce3df wheel。
+
+外层两轮预热保持逐轮独立 prefill/arm/dispatch/verify；之后三轮各自预填一次。
+每轮将参数复制为 `warmup=0, num_iters=1, perf_tail=1` 交原 `measure`，
+避免其内部预热或多次调用消耗同一个预填 epoch。适配器检查恰好一次 invoke，
+若重复调用，会在第二次 dispatch 前报错。clock 模型和释放记录由原函数保存，
+其误差界、reported_only/threshold_met 状态原样保留，不额外声称通过精度阈值。
+
+必须显式传 `--clock-align --clock-align-mode stream`。graph 路径有 capture/probe/replay，
+与当前一次预填/一次原生许可不兼容，因此显式拒绝，不静默换模式。
+stream 对齐仍有 Host 入队间隙，不能等同正式586 graph计时；若 duration 继续离散，
+停止归因，不能因 clock 已启用就认定时序问题已排除。两模式须同一 v3 协议。
+CPU 回归直接执行原 measure，核对 prepare→enqueue→单次dispatch→finish 路径及原参数未变；
+这不证明实机精度或性能，先只提交 normal 验证，再决定 pre-ready。

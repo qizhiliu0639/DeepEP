@@ -175,3 +175,81 @@ def test_failed_profiler_ready_gate_never_dispatches():
         pytest.fail('dispatch before all-rank readiness')
     with pytest.raises(RuntimeError, match='peer not ready'):
         diagnostic.dispatch_window(nullcontext(), dispatch, lambda: None, fail, None, 'ready')
+
+
+def test_single_epoch_uses_actual_standard_measure_clock_path(tmp_path, monkeypatch):
+    import runpy
+    import sys
+    from types import SimpleNamespace
+    from tests.elastic import test_ep16_preready_diagnostic as diagnostic
+    helpers = runpy.run_path(str(diagnostic.BASE))
+    measure = helpers['measure']
+    events = []
+    class Profiler:
+        def __enter__(self):
+            events.append('profiler_enter')
+            return self
+        def step(self):
+            events.append('step')
+        def __exit__(self, *unused):
+            events.append('profiler_exit')
+    class Event:
+        def current_stream_wait(self):
+            events.append('output_wait')
+    distributed = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(distributed=distributed,
+        npu=SimpleNamespace(synchronize=lambda: events.append('sync'))))
+    monkeypatch.setitem(sys.modules, 'torch.distributed', distributed)
+    fake_profiler = SimpleNamespace(profile=lambda **kw: Profiler(), schedule=lambda **kw: None,
+        tensorboard_trace_handler=lambda directory: None, _ExperimentalConfig=lambda **kw: None,
+        AiCMetrics=SimpleNamespace(PipeUtilization=0), ProfilerLevel=SimpleNamespace(Level1=0),
+        ExportType=SimpleNamespace(Text=0))
+    monkeypatch.setitem(sys.modules, 'torch_npu', SimpleNamespace(profiler=fake_profiler))
+    def prepare(buffer, args, operation):
+        assert args.warmup == 0 and args.num_iters == 1
+        events.append('original_prepare_clock')
+        return 'state'
+    def enqueue(state, args, iteration):
+        assert state == 'state' and iteration == 0
+        events.append('original_enqueue_clock')
+    def finish(state, args, operation, directory):
+        events.append('original_finish_clock')
+        return {'accuracy_status': 'reported_only'}
+    replacements = dict(completion_boundary=lambda args: None, initial_alignment=lambda *a: None,
+        prepare_clock_alignment=prepare, enqueue_clock_alignment=enqueue, finish_clock_alignment=finish,
+        host_barrier=lambda *a: events.append('submitted'), agree_check=lambda action, *a: action(),
+        kernel_durations=lambda *a: [30.0], host_gather=lambda args, samples, *a: [samples],
+        summarize_kernel=lambda *a: {'mean_us': 30.0})
+    for name, value in replacements.items():
+        monkeypatch.setitem(measure.__globals__, name, value)
+    args = SimpleNamespace(clock_align=True, clock_align_mode='stream', warmup=10, num_iters=100,
+        perf_tail=50, group_backend='tcpstore', control_group=SimpleNamespace(rank=lambda: 0))
+    def dispatch():
+        events.append('dispatch')
+        return (Event(),)
+    output, metadata = diagnostic.measure_prepared_round(None, dispatch, args, tmp_path, helpers)
+    assert events.count('dispatch') == 1
+    assert events.index('original_prepare_clock') < events.index('original_enqueue_clock') < events.index('dispatch')
+    assert events.index('profiler_exit') < events.index('original_finish_clock')
+    assert metadata['sampling_path'] == 'test_ep_low_latency.measure'
+    assert metadata['clock_alignment']['accuracy_status'] == 'reported_only'
+    assert (args.warmup, args.num_iters, args.perf_tail) == (10, 100, 50)
+
+
+def test_measure_adapter_rejects_second_dispatch_before_consuming_another_epoch():
+    import pytest
+    from types import SimpleNamespace
+    from tests.elastic import test_ep16_preready_diagnostic as diagnostic
+    events = []
+    class Event:
+        def current_stream_wait(self):
+            pass
+    def dispatch():
+        events.append('dispatch')
+        return (Event(),)
+    def invalid_measure(buffer, invoke, *unused):
+        invoke()
+        invoke()
+    with pytest.raises(RuntimeError, match='more than once'):
+        diagnostic.measure_prepared_round(None, dispatch, SimpleNamespace(), None, {'measure': invalid_measure})
+    assert events == ['dispatch']

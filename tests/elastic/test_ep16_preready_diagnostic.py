@@ -4,6 +4,7 @@ Uses the standard test's launch/bootstrap/verification, never its graph or perf 
 """
 import argparse
 from contextlib import nullcontext
+from copy import copy
 import hashlib
 import json
 import os
@@ -34,9 +35,30 @@ def dispatch_window(context, dispatch, synchronize, host_barrier, args, key):
 
 
 
+def measure_prepared_round(buffer, dispatch, args, directory, helpers):
+    """Use the original ST clock-aligned measure path for exactly one armed epoch."""
+    measured = copy(args)
+    measured.warmup = 0  # The outer runner already prepared two independent warmup epochs.
+    measured.num_iters = 1
+    measured.perf_tail = 1
+    outputs = []
+    def invoke():
+        if outputs:
+            raise RuntimeError('Cannot dispatch a prepared epoch more than once')
+        output = dispatch()
+        outputs.append(output)
+        output[-1].current_stream_wait()
+        return output
+    summary = helpers['measure'](buffer, invoke, measured, 'dispatch', directory)
+    if len(outputs) != 1 or 'clock_alignment' not in summary:
+        raise RuntimeError('Expected one dispatch measured by the original ST clock alignment')
+    return outputs[0], dict(sampling_path='test_ep_low_latency.measure',
+        clock_align_mode='stream', clock_alignment=summary['clock_alignment'])
+
+
 def run_preready_case(buffer, args, rank, world, m, mode, helpers):
     import torch
-    import torch_npu
+    import torch_npu  # Register the original ST profiler/runtime integration.
     from deep_ep._native import require_native
     from deep_ep._runtime import runtime_of
     import deep_ep
@@ -102,23 +124,16 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
             raise AssertionError('Ranks disagree on target bank, epoch, mode or input fixture')
         directory = Path(args.run_directory) / args.preready_mode / (f'round_{iteration - WARMUP_ROUNDS}' if sampled else f'warmup_{iteration}') / f'rank_{rank:03d}'
         directory.mkdir(parents=True, exist_ok=True)
-        context = torch_npu.profiler.profile(
-            schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
-            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(directory)),
-            experimental_config=torch_npu.profiler._ExperimentalConfig(
-                aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
-                profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
-                export_type=torch_npu.profiler.ExportType.Text,
-                l2_cache=False, data_simplification=False),
-            profile_memory=True, with_stack=False, with_flops=False, with_modules=False,
-        ) if sampled else nullcontext()
         def dispatch():
             return buffer.dispatch((x, scales), topk_idx=indices, topk_weights=weights,
                 num_experts=384, num_max_tokens_per_rank=m, do_expand=True,
                 do_cpu_sync=False, do_handle_copy=False,
                 num_compute_units=args.num_sms, num_qps=args.num_qps)
-        output, launch = dispatch_window(context, dispatch, torch.npu.synchronize,
-            helpers['host_barrier'], args, f'preready.{iteration}.profiler_ready')
+        if sampled:
+            output, launch = measure_prepared_round(buffer, dispatch, args, directory, helpers)
+        else:
+            output, launch = dispatch_window(nullcontext(), dispatch, torch.npu.synchronize,
+                helpers['host_barrier'], args, f'preready.{iteration}.warmup_ready')
         observed = []
         def check():
             recv, public_indices, public_weights, handle, _ = output
@@ -132,10 +147,10 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
             observed.append(dict(state=state, kernel_us=durations[0] if sampled else None, launch=launch))
         helpers['agree_check'](check, args, rank)
         results = helpers['host_gather'](args, observed[0], f'preready.{iteration}.verified')
-        row = dict(round=iteration, sampled=sampled, mode=args.preready_mode, diagnostic='ep16-payload-preready/v2', admissions=admissions, ranks=results)
+        row = dict(round=iteration, sampled=sampled, mode=args.preready_mode, diagnostic='ep16-payload-preready/v3', admissions=admissions, ranks=results)
         (records if sampled else warmup_records).append(row)
         (directory / 'diagnostic.json').write_text(json.dumps(row, indent=2) + '\n')
-    result = dict(diagnostic='ep16-payload-preready/v2', product_performance=False, mode=args.preready_mode,
+    result = dict(diagnostic='ep16-payload-preready/v3', product_performance=False, mode=args.preready_mode,
         correctness='passed', backend='ll', route=mode, config=helpers['case_config'](args, m),
         tested_operations=['dispatch'], rounds=records, warmup_rounds=warmup_records,
         logical_sha256=manifest['logical_sha256'], installed_build=build,
@@ -143,19 +158,22 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
                  'All 56 cores launch: normal retains sender work; pre-ready retains sender epoch begin/join/publication',
                  'Receiver route publication, planning, flag polling, loads and outputs remain',
                  'Two unprofiled same-mode warmups precede three sampled rounds',
-                 'Profiler-active host gate is not device clock alignment; residual launch skew is unmeasured',
+                 'Reuses original ST stream clock alignment; no new clock implementation',
+                 'Stream mode is not the formal graph protocol; wait release is not dispatch start',
                  'Physical recv boundary guards are not instrumented',
                  'Per-round host gates replace graph/perf sampling; no normal-performance claim'])
     return result
 
 
 def diagnostic_comparison(args, world, m):
-    return dict(diagnostic='ep16-payload-preready/v2', comparison_schema=2,
+    return dict(diagnostic='ep16-payload-preready/v3', comparison_schema=3,
         mode=args.preready_mode, product_performance=False, perf_enabled=False,
-        sampling_protocol='two-warmups-three-rounds-profiler-ready/v2',
+        sampling_protocol='two-warmups-three-single-call-ST-clock-measurements/v3',
         host_coordination=args.group_backend, per_iteration_host_collective=True,
         per_iteration_all_reduce=False, per_iteration_exp=0, exp_prefix_repeats=0,
-        per_iteration_rank_alignment='profiler-active-host-ready-gate', per_iteration_device_alignment='none',
+        per_iteration_rank_alignment='original-ST-stream-clock', per_iteration_device_alignment='original-ST-stream-clock',
+        clock_align=True, clock_align_mode='stream', sampling_path='test_ep_low_latency.measure',
+        measured_calls_per_prepared_epoch=1,
         warmup=WARMUP_ROUNDS, num_iters=3, independent_rounds=3, perf_tail=0, world_size=world,
         bs=32, capacity=m, logical_sha256=EXPECTED_SHA, cache_warmth_matched=False,
         runtime_identity=getattr(args, 'runtime_identity', None))
@@ -169,10 +187,10 @@ def install_worker_overrides(helpers):
     original.__globals__['comparison_metadata'] = diagnostic_comparison
     original_reports = helpers['write_reports']
     def diagnostic_reports(directory, report):
-        report['diagnostic'] = 'ep16-payload-preready/v2'
+        report['diagnostic'] = 'ep16-payload-preready/v3'
         report['product_performance'] = False
         report['measurement'] = 'One diagnostic Dispatch kernel per independently prepared round; mode selects sender execution'
-        report['alignment'] = 'Two same-mode unprofiled warmups; profiler-active host ready gate; no device clock alignment'
+        report['alignment'] = 'Two same-mode warmups; original ST measure with --clock-align --clock-align-mode stream, one call per epoch'
         report['mode'] = report['config']['preready_mode']
         report['config'].update(warmup=WARMUP_ROUNDS, num_iters=3, perf_tail=0, delay_exp_before=0, delay_exp_after=0)
         original_reports(directory, report)
@@ -191,8 +209,10 @@ def main():
     extra, remaining = own.parse_known_args()
     helpers = runpy.run_path(str(BASE))
     args = helpers['parse_args'](remaining)
-    if args.clock_align or args.skip_check or not args.dispatch_only or args.ll_reference_profile:
-        raise ValueError('Preready diagnostic requires dispatch-only, correctness enabled, no clock graph/reference mode')
+    if not args.clock_align or args.clock_align_mode != 'stream':
+        raise ValueError('Preready requires --clock-align --clock-align-mode stream; graph replay is incompatible with one prefill per dispatch')
+    if args.skip_check or not args.dispatch_only or args.ll_reference_profile:
+        raise ValueError('Preready requires dispatch-only, correctness enabled, reference OFF')
     if len(list(helpers['matrix_cases'](args))) != 1:
         raise ValueError('Preready diagnostic accepts exactly one fixed BS32 case')
     args.preready_manifest = str(Path(extra.preready_manifest).resolve())
