@@ -96,11 +96,11 @@ def test_real_worker_case_and_summary_receive_diagnostic_comparison(tmp_path):
         expected = diagnostic.diagnostic_comparison(args, 16, 256)
         assert case['comparison'] == summary['results'][0]['comparison'] == expected
         assert expected['per_iteration_host_collective'] is True
-        assert (expected['warmup'], expected['num_iters'], expected['perf_tail'], expected['exp_prefix_repeats']) == (0, 3, 0, 0)
+        assert (expected['warmup'], expected['num_iters'], expected['perf_tail'], expected['exp_prefix_repeats']) == (2, 3, 0, 0)
         assert expected['mode'] == summary['mode'] == mode
         assert expected['product_performance'] is summary['product_performance'] is False
         assert expected['perf_enabled'] is False
-        assert (summary['config']['warmup'], summary['config']['num_iters'], summary['config']['perf_tail']) == (0, 3, 0)
+        assert (summary['config']['warmup'], summary['config']['num_iters'], summary['config']['perf_tail']) == (2, 3, 0)
 
 
 def test_session_owned_preready_state_lifecycle(tmp_path):
@@ -132,3 +132,46 @@ int main() {
     fresh->arm(false);assert(!fresh->consume());fresh->~PrereadyState();
 }
 ''', compiler_flags=('-I', str(root / 'csrc')))
+
+
+def test_dispatch_window_waits_for_profiler_and_all_rank_readiness():
+    from contextlib import nullcontext
+    from tests.elastic import test_ep16_preready_diagnostic as diagnostic
+    for sampled in (False, True):
+        events = []
+        class Profiler:
+            def __enter__(self):
+                events.append('profiler_enter')
+                return self
+            def step(self):
+                events.append('step')
+            def __exit__(self, *unused):
+                events.append('profiler_exit')
+        class Event:
+            def current_stream_wait(self):
+                events.append('wait')
+        def barrier(args, key):
+            assert key == 'ready'
+            events.append('all_rank_ready')
+        def dispatch():
+            events.append('dispatch')
+            return (Event(),)
+        output, meta = diagnostic.dispatch_window(
+            Profiler() if sampled else nullcontext(), dispatch,
+            lambda: events.append('sync'), barrier, None, 'ready')
+        expected = ['sync', 'all_rank_ready', 'dispatch', 'wait', 'sync']
+        assert events == (['profiler_enter'] + expected + ['step', 'profiler_exit'] if sampled else expected)
+        assert meta['profiler_active_at_ready_gate'] is sampled
+        assert meta['ready_gate_release_monotonic'] >= meta['ready_gate_enter_monotonic']
+
+
+def test_failed_profiler_ready_gate_never_dispatches():
+    from contextlib import nullcontext
+    import pytest
+    from tests.elastic import test_ep16_preready_diagnostic as diagnostic
+    def fail(*unused):
+        raise RuntimeError('peer not ready')
+    def dispatch():
+        pytest.fail('dispatch before all-rank readiness')
+    with pytest.raises(RuntimeError, match='peer not ready'):
+        diagnostic.dispatch_window(nullcontext(), dispatch, lambda: None, fail, None, 'ready')

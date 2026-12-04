@@ -1,8 +1,9 @@
-"""DIAGNOSTIC ONLY: three independently prefilled EP16 BS32 dispatches.
+"""DIAGNOSTIC ONLY: two warmups then three independently prepared EP16 dispatches.
 
 Uses the standard test's launch/bootstrap/verification, never its graph or perf loop.
 """
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -12,6 +13,25 @@ import time
 
 EXPECTED_SHA = '53c4d760eeed2dcb56bbc94748707b0907dd353539cf262bc428dabc82460de9'
 BASE = Path(__file__).with_name('test_ep_low_latency.py')
+WARMUP_ROUNDS = 2
+
+
+def dispatch_window(context, dispatch, synchronize, host_barrier, args, key):
+    # Finish profiler setup before agreeing to launch; this is not device clock alignment.
+    with context as profiler:
+        synchronize()
+        entered = time.monotonic()
+        host_barrier(args, key)
+        released = time.monotonic()
+        output = dispatch()
+        output[-1].current_stream_wait()
+        synchronize()
+        if profiler is not None:
+            profiler.step()
+    return output, dict(ready_gate_enter_monotonic=entered,
+        ready_gate_release_monotonic=released,
+        profiler_active_at_ready_gate=profiler is not None)
+
 
 
 def run_preready_case(buffer, args, rank, world, m, mode, helpers):
@@ -60,7 +80,9 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
                     slot = ((expert % 24) * 16 + source) * 32 + token
                     expected_coverage[slot // 8] |= 1 << (slot % 8)
     records = []
-    for iteration in range(3):
+    warmup_records = []
+    for iteration in range(WARMUP_ROUNDS + 3):
+        sampled = iteration >= WARMUP_ROUNDS
         torch.npu.synchronize()
         helpers['host_barrier'](args, f'preready.{iteration}.completed_previous')
         admitted = []
@@ -78,9 +100,9 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
         admissions = helpers['host_gather'](args, admitted[0], f'preready.{iteration}.admission')
         if len({(row['bank'], row['epoch'], row['logical_sha256'], row['mode']) for row in admissions}) != 1:
             raise AssertionError('Ranks disagree on target bank, epoch, mode or input fixture')
-        directory = Path(args.run_directory) / args.preready_mode / f'round_{iteration}' / f'rank_{rank:03d}'
+        directory = Path(args.run_directory) / args.preready_mode / (f'round_{iteration - WARMUP_ROUNDS}' if sampled else f'warmup_{iteration}') / f'rank_{rank:03d}'
         directory.mkdir(parents=True, exist_ok=True)
-        with torch_npu.profiler.profile(
+        context = torch_npu.profiler.profile(
             schedule=torch_npu.profiler.schedule(wait=0, warmup=0, active=1, repeat=1, skip_first=0),
             on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(directory)),
             experimental_config=torch_npu.profiler._ExperimentalConfig(
@@ -89,14 +111,14 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
                 export_type=torch_npu.profiler.ExportType.Text,
                 l2_cache=False, data_simplification=False),
             profile_memory=True, with_stack=False, with_flops=False, with_modules=False,
-        ) as profiler:
-            output = buffer.dispatch((x, scales), topk_idx=indices, topk_weights=weights,
+        ) if sampled else nullcontext()
+        def dispatch():
+            return buffer.dispatch((x, scales), topk_idx=indices, topk_weights=weights,
                 num_experts=384, num_max_tokens_per_rank=m, do_expand=True,
                 do_cpu_sync=False, do_handle_copy=False,
                 num_compute_units=args.num_sms, num_qps=args.num_qps)
-            output[-1].current_stream_wait()
-            torch.npu.synchronize()
-            profiler.step()
+        output, launch = dispatch_window(context, dispatch, torch.npu.synchronize,
+            helpers['host_barrier'], args, f'preready.{iteration}.profiler_ready')
         observed = []
         def check():
             recv, public_indices, public_weights, handle, _ = output
@@ -106,32 +128,35 @@ def run_preready_case(buffer, args, rank, world, m, mode, helpers):
             state = dict(native.ep16_preready_state(runtime.native))
             if (state['bank'], state['epoch']) != (admitted[0]['bank'], admitted[0]['epoch']):
                 raise AssertionError('Kernel did not advance all 56 core states to the admitted epoch/bank')
-            durations = helpers['kernel_durations'](directory, 'dispatch_server_dedup_kernel', 1)
-            observed.append(dict(state=state, kernel_us=durations[0]))
+            durations = helpers['kernel_durations'](directory, 'dispatch_server_dedup_kernel', 1) if sampled else []
+            observed.append(dict(state=state, kernel_us=durations[0] if sampled else None, launch=launch))
         helpers['agree_check'](check, args, rank)
         results = helpers['host_gather'](args, observed[0], f'preready.{iteration}.verified')
-        row = dict(round=iteration, mode=args.preready_mode, diagnostic='ep16-payload-preready/v1', admissions=admissions, ranks=results)
-        records.append(row)
+        row = dict(round=iteration, sampled=sampled, mode=args.preready_mode, diagnostic='ep16-payload-preready/v2', admissions=admissions, ranks=results)
+        (records if sampled else warmup_records).append(row)
         (directory / 'diagnostic.json').write_text(json.dumps(row, indent=2) + '\n')
-    result = dict(diagnostic='ep16-payload-preready/v1', product_performance=False, mode=args.preready_mode,
+    result = dict(diagnostic='ep16-payload-preready/v2', product_performance=False, mode=args.preready_mode,
         correctness='passed', backend='ll', route=mode, config=helpers['case_config'](args, m),
-        tested_operations=['dispatch'], rounds=records,
+        tested_operations=['dispatch'], rounds=records, warmup_rounds=warmup_records,
         logical_sha256=manifest['logical_sha256'], installed_build=build,
         caveats=['Pre-ready has Host prefill/full packet D2H; normal does neither: cache warmth is not matched',
                  'All 56 cores launch: normal retains sender work; pre-ready retains sender epoch begin/join/publication',
                  'Receiver route publication, planning, flag polling, loads and outputs remain',
+                 'Two unprofiled same-mode warmups precede three sampled rounds',
+                 'Profiler-active host gate is not device clock alignment; residual launch skew is unmeasured',
+                 'Physical recv boundary guards are not instrumented',
                  'Per-round host gates replace graph/perf sampling; no normal-performance claim'])
     return result
 
 
 def diagnostic_comparison(args, world, m):
-    return dict(diagnostic='ep16-payload-preready/v1', comparison_schema=1,
+    return dict(diagnostic='ep16-payload-preready/v2', comparison_schema=2,
         mode=args.preready_mode, product_performance=False, perf_enabled=False,
-        sampling_protocol='three-independent-rounds-with-host-admission/v1',
+        sampling_protocol='two-warmups-three-rounds-profiler-ready/v2',
         host_coordination=args.group_backend, per_iteration_host_collective=True,
         per_iteration_all_reduce=False, per_iteration_exp=0, exp_prefix_repeats=0,
-        per_iteration_rank_alignment='host-admission-gate', per_iteration_device_alignment='none',
-        warmup=0, num_iters=3, independent_rounds=3, perf_tail=0, world_size=world,
+        per_iteration_rank_alignment='profiler-active-host-ready-gate', per_iteration_device_alignment='none',
+        warmup=WARMUP_ROUNDS, num_iters=3, independent_rounds=3, perf_tail=0, world_size=world,
         bs=32, capacity=m, logical_sha256=EXPECTED_SHA, cache_warmth_matched=False,
         runtime_identity=getattr(args, 'runtime_identity', None))
 
@@ -144,12 +169,12 @@ def install_worker_overrides(helpers):
     original.__globals__['comparison_metadata'] = diagnostic_comparison
     original_reports = helpers['write_reports']
     def diagnostic_reports(directory, report):
-        report['diagnostic'] = 'ep16-payload-preready/v1'
+        report['diagnostic'] = 'ep16-payload-preready/v2'
         report['product_performance'] = False
         report['measurement'] = 'One diagnostic Dispatch kernel per independently prepared round; mode selects sender execution'
-        report['alignment'] = 'Per-round host admission gate; no clock/graph/performance sampling'
+        report['alignment'] = 'Two same-mode unprofiled warmups; profiler-active host ready gate; no device clock alignment'
         report['mode'] = report['config']['preready_mode']
-        report['config'].update(warmup=0, num_iters=3, perf_tail=0, delay_exp_before=0, delay_exp_after=0)
+        report['config'].update(warmup=WARMUP_ROUNDS, num_iters=3, perf_tail=0, delay_exp_before=0, delay_exp_after=0)
         original_reports(directory, report)
     original.__globals__['write_reports'] = diagnostic_reports
     return original

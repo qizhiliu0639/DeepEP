@@ -51,14 +51,14 @@ python -B tests/elastic/test_ep16_preready_diagnostic.py \
 两种模式均执行相同的每轮 host gate、独立 profiler、正确性与 post-state 检查。
 
 复用原 `test_ep_low_latency.py` 的 worker/bootstrap/Buffer/验证；仅替换测试 handler，
-固定跑三轮，不调用原 warmup、graph 或 perf loops。clock alignment 和 skip-check 被拒绝。
+固定执行两轮同模式、不采样的预热，再采集三轮；不调用原 graph 或 perf loops。clock alignment 和 skip-check 被拒绝。
 输入 schema 为 `ep16-deepep-native-inputs/v1`，固定 logical SHA：
 `53c4d760eeed2dcb56bbc94748707b0907dd353539cf262bc428dabc82460de9`。
 `tests/elastic/preready/logical_inputs.py` 的 framing/verify 摘自 TileXR 输入研究的同名模块，
 保留 rank、tensor name、dtype/shape、小端字节长度 framing；运行时不依赖另一个 checkout。
 
 每轮输出 admission 摘要、全 rank kernel 时长、post-state 与 profile 原始记录。
-顶层报告标记 `diagnostic=ep16-payload-preready/v1` 和 `product_performance=false`。
+顶层报告标记 `diagnostic=ep16-payload-preready/v2` 和 `product_performance=false`。
 
 ## 解释限制与验证
 
@@ -66,7 +66,7 @@ Host 预填和全 packet D2H admission 均在 kernel 计时外，但会改变缓
 所有 56 core 仍启动，sender 并非完全不存在；路由与 epoch 工作仍计时。
 这是带逐轮 host gate 的 receiver 路径诊断，不能与 graph perf 直接视为等价。
 正常控制实验若要比较，必须采用相同的逐轮 gate；即使如此也不能宣称缓存状态一致。
-case JSON 与顶层 summary 均通过诊断专用 comparison metadata 标明三轮、零 Exp、逐轮 host collective、非产品性能。
+case JSON 与顶层 summary 均通过诊断专用 comparison metadata 标明两轮预热、三轮采样、零 Exp、逐轮 host collective、非产品性能。
 
 CPU 测试执行真实 fixture helper，覆盖布局、零 padding、slot offset、coverage、重复 route、
 bank/epoch切换及回绕、core 状态不一致拒绝、stale flag 和单 word 损坏反例。
@@ -87,3 +87,21 @@ CPU 测试包括 normal(false) 许可、重复 arm/consume 拒绝、reset 和同
 
 因此 `SKIP_SEND=0/1` 的参数差异进入缓存身份。目标机仍应记录真实编译参数和产物 hash；
 也可为两个 mode 使用独立 JIT cache 目录，不能把源码核查当作目标 binary 已验证。
+
+## v2 计时协议修正
+
+v1 normal 三轮正确性通过，但 task duration 严重离散，不能用于稳态差距或 SEND 成本。
+源码确认 v1 没有同模式预热，且 admission gate 位于每 rank profiler 初始化之前；
+这两项属于协议缺口，不足以单独解释既有 trace 中的长耗时。旧数据保留为 v1，不与 v2 混算。
+
+v2 仅修改 Python runner，复用 e7ce3df 的原诊断 wheel，无需重编 native/kernel。
+先执行两轮同模式未采样 dispatch，每轮仍做 admission、输出及 epoch 校验，
+以完成实际 mode 的 JIT 和 kernel 首次执行。其记录保存在 `warmup_rounds`，时长为 null。
+随后三轮每次进入 profiler、同步本地设备后，再执行全 rank host ready gate，
+全部通过才提交 dispatch。`rounds` 只包含这三轮采样；每个 rank 保存本地 monotonic
+的 gate 进入/返回时刻和 profiler 是否激活。这些 Host 时刻不能跨进程当作统一设备时间轴。
+
+该 gate 证明各 rank 已完成 profiler 初始化，不等价于设备 clock alignment；
+CPU 调度和后续 launch 偏斜仍未定量排除。如果时长仍明显离散，应停止数值归因，
+先只读检查现存 trace，不以最小值挑选样本。两模式必须使用同一 v2 协议和 wheel。
+DeepEP 的物理 recv prefix/suffix guard 尚未布置，packet D2H admission 不能替代该检测。
