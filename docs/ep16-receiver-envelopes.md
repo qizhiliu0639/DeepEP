@@ -29,6 +29,23 @@
   不含之后Record、不含Finish drain、不包含原PrepareReceiverTail。原档1Output计数在包络前，
   新包络汇总在调用后；没有合并输出或改变count粒度。
 
+### Scalar包络与事件消费流水
+
+`WaitFlag` 的消费/阻塞发生在对应目标流水，不能将Scalar调用返回等同于该流水完成等待：
+
+|受测调用|原事件|消费Wait的流水|Scalar包络不能直接给出的量|
+|---|---|---|---|
+|WaitLoad|MTE2_V|Vector|Vector实际stall、payload DMA完成时间|
+|Acquire pending分支|MTE3_MTE2|MTE2|MTE2实际复用等待、MTE3输出完成时间|
+|OutputDense内BeginOutput|V_MTE3|MTE3|MTE3实际等待Vector的时间、输出DMA完成时间|
+
+因此小Scalar ticks不能排除下游流水长等待，大ticks也不能自动解释为该事件的纯stall。
+pending命中只确认原WaitFlag分支执行；空Acquire的Scalar成本不能记成等待。
+flag的CheckReceiverTasks包含原SampleToVector及VectorToScalar等依赖，包络涵盖其
+整体Scalar可观察过程，仍不能拆出网络到达、MTE2 busy或Vector纯等待。
+若后续执行，先counts再timed，独立cache，并比较计数/重扫/阶段分布的插桩扰动；
+不能仅依据包络大小选定根因或排除某条依赖链。未经另行授权不启动这两次设备实验。
+
 原业务分支前后会执行诊断Scalar操作，timed每调用两次Clock也可能改变到达/重扫/事件调度。
 所有ticks都是插桩后的Scalar包络，不是DMA busy；不能相加/相减推导未插桩成本，
 也不能把此P2a画像写成28d037d的profile。计数、次数归一化和原始ticks优先保留；µs若给出仍假定1GHz。
