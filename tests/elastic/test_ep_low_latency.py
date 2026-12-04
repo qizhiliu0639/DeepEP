@@ -248,6 +248,7 @@ def make_parser():
     )
     parser.add_argument("--skip-check", action="store_true")
     parser.add_argument("--skip-perf-test", action="store_true")
+    parser.add_argument("--scales-tail-guard", action="store_true", help="Test-only guarded Scales allocation; no performance capture")
     parser.add_argument("--test-first-only", action="store_true")
     parser.add_argument("--delay-rows", type=int, default=118260)
     parser.add_argument("--delay-cols", type=int, default=30720)
@@ -579,6 +580,12 @@ def validate_args(args, world):
                 values = {key: getattr(case, key) for key in MATRIX_FIELDS}
                 raise ValueError(f"Unsupported LL combination {values}: {exc}") from exc
         return max(capacities)
+    if getattr(args, "scales_tail_guard", False):
+        if (world, args.num_tokens, args.num_max_tokens_per_rank, args.hidden,
+            args.num_topk, args.num_experts, args.dtype, args.fp8_scale_dtype) != (16, 32, 256, 3584, 8, 384, "fp8", "int32"):
+            raise ValueError("Scales guard is fixed to EP16 BS32 M256 H3584 K8 E384 FP8/int32")
+        if not args.skip_perf_test or not args.dispatch_only or args.skip_check or args.clock_align or args.do_cpu_sync != 0 or diagnostic_requested(args):
+            raise ValueError("Scales guard requires standalone checked dispatch-only mode without graph/perf/diagnostics")
     if args.num_bytes != 8 << 30:
         raise ValueError("LL ST requires --num-bytes 8589934592 (exactly 8 GiB)")
     if world not in (16, 32, 64, 128, 256):
@@ -1975,6 +1982,10 @@ def sample_operation(buffer, invoke, check, args, operation, rank, m, mode, prog
 
 def run_case(buffer, args, rank, world, m, mode):
     import torch
+
+    if getattr(args, "scales_tail_guard", False):
+        from ep16_scales_tail_guard import run_guard_case
+        return run_guard_case(buffer, args, rank, world, m, mode, globals())
 
     def progress(phase):
         record_case_progress(args, rank, m, mode, phase)
