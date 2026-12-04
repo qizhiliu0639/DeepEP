@@ -581,6 +581,8 @@ def validate_args(args, world):
                 raise ValueError(f"Unsupported LL combination {values}: {exc}") from exc
         return max(capacities)
     if getattr(args, "scales_tail_guard", False):
+        if args.route != "normal":
+            raise ValueError("Scales guard requires normal routes")
         if (world, args.num_tokens, args.num_max_tokens_per_rank, args.hidden,
             args.num_topk, args.num_experts, args.dtype, args.fp8_scale_dtype) != (16, 32, 256, 3584, 8, 384, "fp8", "int32"):
             raise ValueError("Scales guard is fixed to EP16 BS32 M256 H3584 K8 E384 FP8/int32")

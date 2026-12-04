@@ -174,11 +174,18 @@ def run_guard_case(buffer, args, rank, world, m, mode, helpers):
         # Same Buffer, no resets: changed routes and both bank parities. Empty
         # output is checked separately and never counted as nonempty tail proof.
         for seed in [args.seed, args.seed + 1, args.seed + 2, None]:
-            routes = ([[[-1] * 8 for _ in range(args.num_tokens)] for _ in range(world)] if seed is None
-                      else helpers["make_routes"](world, args.num_tokens, 8, args.num_experts, seed, mode))
-            entries = helpers["expert_entries"](routes, args.num_experts, world, rank)
-            if seed is not None and not any(entries):
-                raise AssertionError("Declared nonempty guard case has no output on this rank")
+            prepared = {}
+            def prepare_round():
+                routes = ([[[-1] * 8 for _ in range(args.num_tokens)] for _ in range(world)] if seed is None
+                          else helpers["make_routes"](world, args.num_tokens, 8, args.num_experts, seed, mode))
+                entries = helpers["expert_entries"](routes, args.num_experts, world, rank)
+                if seed is not None and not any(entries):
+                    raise AssertionError("Declared nonempty guard case has no output on this rank")
+                prepared.update(routes=routes, entries=entries,
+                                indices=torch.tensor(routes[rank], dtype=torch.int64, device="npu"))
+            # All ranks finish route checks and allocation before any dispatch.
+            agree(prepare_round, args, rank)
+            routes, entries, indices = (prepared[key] for key in ("routes", "entries", "indices"))
             attempt = dict(sequence=len(report["calls"]), poison=poison, seed=seed,
                            route_sha256=hashlib.sha256(json.dumps(routes, separators=(",", ":")).encode()).hexdigest(),
                            expected_rows=sum(map(len, entries)), status="RUNNING")
@@ -186,7 +193,6 @@ def run_guard_case(buffer, args, rank, world, m, mode, helpers):
             report["status"] = "RUNNING"
             save()
             def invoke_and_check():
-                indices = torch.tensor(routes[rank], dtype=torch.int64, device="npu")
                 with NativeGuard(native, torch, poison, attempt, save) as guard:
                     recv, public_idx, public_weights, handle, event = buffer.dispatch(
                         x, topk_idx=indices, topk_weights=weights, num_experts=args.num_experts,
@@ -196,10 +202,12 @@ def run_guard_case(buffer, args, rank, world, m, mode, helpers):
                     torch.npu.synchronize()
                     if not handle.is_low_latency or public_idx is not None or public_weights is not None:
                         raise AssertionError("Guard did not use the LL dispatch contract")
-                    helpers["verify_dispatch"](recv, handle, entries, args, world, m)
+                    # Save post-dispatch pointers/prefixes/guard bytes before any
+                    # payload assertion can fail and hide the evidence.
                     evidence = guard.check(recv[1], handle)
                     if evidence["actual_counts"] != list(map(len, entries)):
                         raise AssertionError("Actual output prefixes differ from expert layout")
+                    helpers["verify_dispatch"](recv, handle, entries, args, world, m)
                     attempt.update(evidence, status="PASS", content_correctness="passed")
             def checked():
                 try:

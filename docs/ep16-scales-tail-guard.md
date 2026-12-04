@@ -6,7 +6,8 @@ private installation. Set `DEEPEP_LL_TEST_REVISION` to the fixed guard commit.
 Run the branch's `tests/elastic/test_ep_low_latency.py`
 with the usual EP16 BS32 M256 H3584 K8 E384 FP8/int32 parameters, plus
 `--dispatch-only --do-cpu-sync 0 --skip-perf-test --scales-tail-guard`.
-Do not enable graph clocks, profiling or skip-check. No performance is measured.
+Only normal routes are supported. Do not enable graph clocks, profiling or
+skip-check. No performance is measured.
 
 The test intercepts the actual `native.dispatch_low_latency` tensor dictionary.
 It replaces only its `output_scales` with a contiguous view on a byte-poisoned
@@ -22,7 +23,9 @@ must be monotonic, match all24 expected expert counts, and locate the dense last
 valid row. Its following16 bytes, all unused capacity, and the additional16 bytes
 must remain poisoned. Empty output is checked separately and is never counted
 as evidence of a nonempty tail. Any content or guard failure stops subsequent
-calls through the existing cross-rank agree_check.
+calls through the existing cross-rank agree_check. Each round agrees on route
+prechecks and index allocation before any rank enters dispatch. After
+synchronization, guard evidence is saved before effective-row content assertions.
 
 Installed production header hashes must match this pinned test branch. The
 unchanged sender calls ReadLocalToken with rightPadding16 and padValue0; both
