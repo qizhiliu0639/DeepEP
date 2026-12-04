@@ -8,6 +8,9 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+#include "runtime/preready_state.hpp"
+#endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
 #include <memory>
 #include <vector>
@@ -41,6 +44,11 @@ public:
     ~Session() = default;  // Never start collectives from Python GC/interpreter exit.
     void barrier(bool host_coordinated = false);
     void close(bool host_coordinated = false);
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+    bool preready_has() const { return preready_state_.has(); }
+    void preready_arm(bool prefill) { check_context();preready_state_.arm(prefill); }
+    bool preready_consume() { check_context();return preready_state_.consume(); }
+#endif
     bool closed() const
     {
         return closed_;
@@ -130,6 +138,9 @@ public:
     const std::string& peer_access_error() const { return peer_access_error_; }
 
 private:
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+    PrereadyState preready_state_;
+#endif
 #ifdef DEEPEP_BUILD_EP_GMM_FUSED
     Session() = default;
 #endif

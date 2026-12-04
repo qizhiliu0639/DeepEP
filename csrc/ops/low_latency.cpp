@@ -14,7 +14,6 @@
 
 #ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
 #include <deep_ep/layout/ep/ubx_ep16_preready.hpp>
-#include <unordered_map>
 #endif
 #include <vector>
 #include "runtime/session.hpp"
@@ -37,10 +36,6 @@ namespace deepep {
 extern "C" uint32_t deepep_ll_reference_profile_enabled();
 namespace {
 using Shape = std::vector<int64_t>;
-#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
-// One prefill permits exactly one dispatch; no unprepared launches in this wheel.
-std::unordered_map<Session*,bool> preready_armed;
-#endif
 constexpr uint64_t kRankBaseBiasBytes = 1024U;
 uint32_t pin_session_cores(Session& session)
 {
@@ -184,7 +179,7 @@ void bind_low_latency(py::module_& module)
         auto check=[](aclError status,const char* action) {
             if(status!=ACL_SUCCESS) throw std::runtime_error(std::string("Preready ")+action+": "+std::to_string(status));
         };
-        if(preready_armed.count(&session)) throw std::runtime_error("Previous preready fixture was not dispatched");
+        if(session.preready_has()) throw std::runtime_error("Previous preready fixture was not dispatched");
         check(aclrtSynchronizeDevice(),"synchronize before prefill");
         auto* base=peer_buffer_base(session,session.rank());
         fixture::Controls controls{};
@@ -200,7 +195,7 @@ void bind_low_latency(py::module_& module)
             if(actual!=packet) throw std::runtime_error("Preready packet admission mismatch");
         }
         check(aclrtSynchronizeDevice(),"synchronize after prefill");
-        preready_armed.emplace(&session,prefill);
+        session.preready_arm(prefill);
         py::dict result;
         result["diagnostic"]="ep16-payload-preready/v1";
         result["rank"]=session.rank();result["bank"]=plan.state.bank;result["epoch"]=plan.state.epoch;
@@ -420,7 +415,7 @@ void bind_low_latency(py::module_& module)
 #ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
         if(session.world()!=16 || b!=32 || h!=3584 || k!=8 || e!=384 || dtype!="float8_e4m3fn")
             throw std::invalid_argument("Preready diagnostic wheel only supports EP16 BS32 FP8");
-        if(!preready_armed.count(&session))
+        if(!session.preready_has())
             throw std::runtime_error("Preready diagnostic needs a fresh fixture before every dispatch");
 #endif
         check_dispatch_dtype(dtype);
@@ -479,8 +474,7 @@ void bind_low_latency(py::module_& module)
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.
 #ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
-        const bool preready_skip_send=preready_armed.at(&session);
-        preready_armed.erase(&session);
+        const bool preready_skip_send=session.preready_consume();
 #endif
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();

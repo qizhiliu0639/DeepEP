@@ -72,3 +72,18 @@ CPU 测试执行真实 fixture helper，覆盖布局、零 padding、slot offset
 bank/epoch切换及回绕、core 状态不一致拒绝、stale flag 和单 word 损坏反例。
 这些测试不证明 ACL 拷贝或 NPU 流水行为。坏 flag 仅在 CPU/host admission 测试，
 不向实机发送会无限等待的错误 fixture。原生编译、三轮设备正确性、profile身份均待目标环境验证。
+
+## 一次性许可与 JIT 缓存证据
+
+诊断许可保存在 Session 自己的 `PrereadyState`（`optional<bool>`）中。
+一次 arm 只允许一次 consume，`close` 显式 reset，析构后不会有全局指针表残留。
+全部 Session host TU 属于 `_C`，共享 target 级诊断宏；普通构建不增加该成员或接口。
+CPU 测试包括 normal(false) 许可、重复 arm/consume 拒绝、reset 和同地址重建。
+
+固定 DeepJIT 子模块提交 `65f513952b8771408a19202f65e36398522db6db` 的只读源码核查：
+
+- [Ascend options.hpp](https://github.com/deepseek-ai/DeepJIT/blob/65f513952b8771408a19202f65e36398522db6db/include/deep_jit/backend/ascend/options.hpp#L95)：`extra_bisheng_flags` 加入最终编译参数，`update_hash`（L107）将参数串写入 hash。
+- [runtime.hpp](https://github.com/deepseek-ai/DeepJIT/blob/65f513952b8771408a19202f65e36398522db6db/include/deep_jit/runtime/runtime.hpp#L92)：`cache_key` 调用 `options.update_hash`；同一 key 用于内存缓存（L58）及磁盘缓存（L80）。
+
+因此 `SKIP_SEND=0/1` 的参数差异进入缓存身份。目标机仍应记录真实编译参数和产物 hash；
+也可为两个 mode 使用独立 JIT cache 目录，不能把源码核查当作目标 binary 已验证。

@@ -501,6 +501,9 @@ void Session::barrier(bool host_coordinated)
 void Session::close(bool host_coordinated)
 {
     std::lock_guard<std::mutex> guard(runtime_mutex);
+#ifdef DEEPEP_EP16_PREREADY_DIAGNOSTIC
+    preready_state_.reset();
+#endif
     if (closed_) {
         return;
     }

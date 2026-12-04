@@ -101,3 +101,34 @@ def test_real_worker_case_and_summary_receive_diagnostic_comparison(tmp_path):
         assert expected['product_performance'] is summary['product_performance'] is False
         assert expected['perf_enabled'] is False
         assert (summary['config']['warmup'], summary['config']['num_iters'], summary['config']['perf_tail']) == (0, 3, 0)
+
+
+def test_session_owned_preready_state_lifecycle(tmp_path):
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    run_cpp(tmp_path, r'''
+#include "runtime/preready_state.hpp"
+#include <new>
+int main() {
+    using deepep::PrereadyState;
+    auto rejected=[](auto action) {
+        bool failed=false;try {action();}catch(const std::runtime_error&) {failed=true;}assert(failed);
+    };
+    PrereadyState first,second;
+    assert(!first.has() && !second.has());
+    rejected([&] {first.consume();});
+    first.arm(false);assert(first.has() && !second.has());
+    rejected([&] {first.arm(true);});
+    assert(!first.consume() && !first.has());
+    rejected([&] {first.consume();});
+    first.arm(true);first.reset();assert(!first.has()); // Session::close uses this reset.
+    rejected([&] {first.consume();});
+    first.arm(true);assert(first.consume() && !first.has());
+    // Recreate an owner at exactly the same address after abandoning an armed round.
+    alignas(PrereadyState) unsigned char storage[sizeof(PrereadyState)];
+    auto* old=new(storage) PrereadyState;old->arm(true);old->~PrereadyState();
+    auto* fresh=new(storage) PrereadyState;
+    assert(!fresh->has());rejected([&] {fresh->consume();});
+    fresh->arm(false);assert(!fresh->consume());fresh->~PrereadyState();
+}
+''', compiler_flags=('-I', str(root / 'csrc')))
