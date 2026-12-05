@@ -83,25 +83,19 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
             CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
             ++begin;
         } else {
-            const uint32_t tokenBegin=begin;
+            bool needsFirstHop=false;
             do {
                 const uint32_t task=tasks.GetValue(begin++);
                 if(relay || (task&u::kRelayFirstHopPosition)==0U) {
                     const uint64_t target=Ep16RecvAddress(bases,experts.GetValue(task),source,token,args.bs,io.mem->recv);
                     CopyOutGm(target,packet,u::kLocalSlotBytes);
+                } else if constexpr(fused) {
+                    needsFirstHop=true;
                 }
             } while(begin<count && (tasks.GetValue(begin)&~u::kRelayFirstHopPosition)/u::kTopK==segmentToken);
             if constexpr(fused) {
-                // Direct destinations have been submitted; send this token's first hop last.
-                // One immutable packet stays live until all its MTE3 submissions precede Record.
-                for(uint32_t probe=tokenBegin;probe<count;++probe) {
-                    const uint32_t task=tasks.GetValue(probe);
-                    if((task&~u::kRelayFirstHopPosition)/u::kTopK!=segmentToken) break;
-                    if((task&u::kRelayFirstHopPosition)!=0U) {
-                        CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
-                        break;
-                    }
-                }
+                // The direct pass also records first-hop demand: no second task scan.
+                if(needsFirstHop) CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
             }
         }
         io.Record(slot);
