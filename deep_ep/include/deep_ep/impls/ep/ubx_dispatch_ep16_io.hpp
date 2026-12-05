@@ -364,6 +364,8 @@ struct ReceiverDeviceIo {
     __aicore__ inline void Sample(uint64_t address,uint32_t offset) {
         AscendC::GlobalTensor<uint8_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(address+480U),4096U-480U);
+        // Only receiver flag samples explicitly request this cache policy.
+        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         AscendC::DataCopyPad(workspace[offset],gm,AscendC::DataCopyExtParams{8U,32U,480U,0U,0U},
             AscendC::DataCopyPadExtParams<uint8_t>{false,0U,0U,0U});
     }
