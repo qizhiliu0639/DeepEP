@@ -89,6 +89,7 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
     const auto directory=w[layout.directory].ReinterpretCast<uint32_t>();
     const auto ready=w[layout.ready].ReinterpretCast<uint32_t>();
     uint32_t pendingOffset=layout.pending,nextOffset=layout.nextPending;
+    constexpr bool prefetch=!PrepareIdentity && kReceiverSlotsPerGroup==1U;
     uint32_t remaining=tasks,issued=0U,groupsIssued=0U;
     trace.Mark(profile::WatchBegin);
     while(remaining) {
@@ -123,10 +124,23 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
                     rows[index]=output.Row(expert,directory.GetValue(record+1U));
                     const uint32_t channel=(issued+index)%kReceiverLoadChannels;
                     const uint32_t slot=kReceiverSlotsPerGroup==1U?channel:baseSlot+index;
-                    if(kReceiverSlotsPerGroup==1U) io.Acquire(slot);
-                    io.Load(a.recvBuffer+uint64_t(input)*kSlotBytes,slot*kSlotBytes,channel);
-                    trace.Mark(profile::ReceiverLoadIssued,input,slot,channel);
+                    if(!prefetch || index==0U) {
+                        if(kReceiverSlotsPerGroup==1U) io.Acquire(slot);
+                        io.Load(a.recvBuffer+uint64_t(input)*kSlotBytes,slot*kSlotBytes,channel);
+                        trace.Mark(profile::ReceiverLoadIssued,input,slot,channel);
+                    }
                     io.WaitLoad(channel);
+                    if constexpr(prefetch) {
+                        if(index+1U<n) {
+                            const uint32_t nextRecord=ready.GetValue(first+index+1U)*kReceiverRecordWords;
+                            const uint32_t nextInput=directory.GetValue(nextRecord);
+                            const uint32_t nextChannel=(issued+index+1U)%kReceiverLoadChannels;
+                            io.Acquire(nextChannel);
+                            io.Load(a.recvBuffer+uint64_t(nextInput)*kSlotBytes,
+                                nextChannel*kSlotBytes,nextChannel);
+                            trace.Mark(profile::ReceiverLoadIssued,nextInput,nextChannel,nextChannel);
+                        }
+                    }
                     if constexpr (PrepareIdentity) {
                         const uint32_t source=directory.GetValue(record+2U);
                         const uint32_t topk=directory.GetValue(record+3U);
