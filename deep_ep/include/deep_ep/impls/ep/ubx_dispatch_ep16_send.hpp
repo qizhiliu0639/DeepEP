@@ -142,6 +142,64 @@ __aicore__ inline void ReadEp16RelaySegment(const Ep16RouteArgs& routes,
     trace.Mark(u::profile::LocalRouteReceiveEnd);
 }
 
+// Relay task groups remain token-local; select ready groups before issuing payload DMA.
+// Prefetch at most one packet per existing slot, then consume all load receipts.
+template<class Trace>
+__aicore__ inline void IssueEp16RelayPipeline(const u::LocalSenderLaunchArgs& args,
+    const Ep16RouteArgs& routes,uint32_t firstToken,uint32_t count,
+    const AscendC::LocalTensor<uint32_t>& targets,const AscendC::LocalTensor<uint32_t>& tasks,
+    const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,LocalSenderIo& io,
+    uint32_t& nextSlot,Trace& trace) {
+    const auto* bases=reinterpret_cast<const __gm__ uint64_t*>(args.recvBases);
+    uint32_t starts[u::kEp16SegmentTokens],ends[u::kEp16SegmentTokens];
+    uint32_t groups=0U;
+    for(uint32_t begin=0U;begin<count;) {
+        starts[groups]=begin;
+        const uint32_t token=tasks.GetValue(begin)/u::kTopK;
+        do { ++begin; } while(begin<count && tasks.GetValue(begin)/u::kTopK==token);
+        ends[groups++]=begin;
+    }
+    uint32_t done=0U,completed=0U;
+    while(completed<groups) {
+        uint32_t selected[u::kLocalBatchTokens],slots[u::kLocalBatchTokens],ready=0U;
+        for(uint32_t group=0U;group<groups && ready<u::kLocalBatchTokens;++group) {
+            if(done&(1U<<group)) continue;
+            const uint32_t token=firstToken+tasks.GetValue(starts[group])/u::kTopK;
+            trace.Mark(u::profile::WatchBegin,token);
+            const bool available=TryLocalRoute(routes.mirrorLocal+uint64_t(token)*u::kLocalSlotBytes,
+                u::kLocalFragments,w[u::kLocalIndexOffset],epoch);
+            trace.Mark(u::profile::WatchEnd,token);
+            if(available) selected[ready++]=group;
+        }
+        // Probe phase ends before prefetch: flag MTE2_V waits do not drain packet prefetches.
+        for(uint32_t i=0U;i<ready;++i) {
+            const uint32_t group=selected[i];
+            const uint32_t token=firstToken+tasks.GetValue(starts[group])/u::kTopK;
+            const uint32_t slot=nextSlot++%u::kLocalBatchTokens;
+            slots[i]=slot;
+            io.Acquire(slot);
+            CopyInGm(routes.mirrorLocal+uint64_t(token)*u::kLocalSlotBytes,
+                w[u::kLocalTokenOffset+slot*u::kLocalSlotBytes],u::kLocalSlotBytes);
+            io.TokenLoaded(slot);
+        }
+        for(uint32_t i=0U;i<ready;++i) {
+            const uint32_t group=selected[i],slot=slots[i];
+            const uint32_t token=firstToken+tasks.GetValue(starts[group])/u::kTopK;
+            io.WaitLoad(slot);
+            trace.Mark(u::profile::LocalIssueBegin,token);
+            const auto packet=w[u::kLocalTokenOffset+slot*u::kLocalSlotBytes];
+            for(uint32_t task=starts[group];task<ends[group];++task) {
+                CopyOutGm(Ep16RecvAddress(bases,targets.GetValue(tasks.GetValue(task)),io.mem->recv),
+                    packet,u::kLocalSlotBytes);
+            }
+            io.Record(slot);
+            trace.Mark(u::profile::LocalIssueEnd,token);
+            done|=1U<<group;
+        }
+        completed+=ready;
+    }
+}
+
 struct Ep16SendPlan { u::Ep16Segment segment; uint32_t sourceCount; };
 
 // A source callback attempts one early read; task planning stays at the original use site.
@@ -242,8 +300,8 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
     trace.Mark(u::profile::LocalIssueEnd);
     const uint32_t relayCount=relayPrepare.planned?relayPrepare.count:
         PrepareEp16Relay(args,routes,plan.segment,w,epoch,trace);
-    IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,plan.segment.first,
-        relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,nullptr);
+    IssueEp16RelayPipeline(args,routes,plan.segment.first,
+        relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace);
     trace.Mark(u::profile::LocalSenderDrainBegin);
     io.FinishTokenLoads();
     io.FinishTokenWrites();

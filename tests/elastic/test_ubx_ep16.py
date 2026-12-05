@@ -814,6 +814,12 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,
         }
     }
 }
+template<class T>void IssueEp16RelayPipeline(const u::LocalSenderLaunchArgs& args,
+    const Ep16RouteArgs& routes,unsigned first,unsigned count,AscendC::LocalTensor<uint32_t> targets,
+    AscendC::LocalTensor<uint32_t> tasks,AscendC::LocalTensor<uint8_t> w,u::VectorEpoch& epoch,
+    LocalSenderIo& io,unsigned& slot,T& trace){
+    IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,first,count,targets,tasks,w,epoch,io,slot,trace,nullptr);
+}
 ''' + plan + r'''
 int main() {
     for(bool tryReady:{false,true})for(unsigned bs:{32U,64U,128U,256U})for(bool emptySource:{false,true})for(bool emptyRelay:{false,true}) {
