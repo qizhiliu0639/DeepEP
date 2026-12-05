@@ -22,6 +22,7 @@ def run_cpp(tmp_path, body, compiler_flags=()):
 #include <array>
 #include <algorithm>
 namespace ep16 = deep_ep::ubx_ep16;
+namespace deep_ep::ubx_ep16 {using StageTrace=NoSenderProfile;}
 ''' + body)
     binary = tmp_path / 'ep16'
     subprocess.run([compiler, '-std=c++17', '-O2', *compiler_flags, '-Wall', '-Wextra', '-Werror',
@@ -180,9 +181,10 @@ struct Workspace {
 };
 struct View { uint64_t address;uint64_t local_ptr() const {return address;} };
 struct Context { View view;unsigned char* send_counts;unsigned char* expert_token_nums; };
-void ReadGm(uint64_t address,Tensor<unsigned char> dst,unsigned n) {std::memcpy(dst.p,(void*)address,n);}
-void WriteGm(uint64_t address,Tensor<unsigned char> src,unsigned n) {std::memcpy((void*)address,src.p,n);}
+void ReadGm(uint64_t address,Tensor<unsigned char> dst,unsigned n,bool=false,const void* =nullptr) {std::memcpy(dst.p,(void*)address,n);}
+void WriteGm(uint64_t address,Tensor<unsigned char> src,unsigned n,const void* =nullptr) {std::memcpy((void*)address,src.p,n);}
 struct IO {
+    const u::StageTrace* TrafficTrace() const {return nullptr;}
     Workspace workspace;
     const Context* ctx;
     const ep16::BankLayout* mem;
@@ -253,17 +255,18 @@ struct AfterTokenProbe {
 constexpr uint32_t epochValue=0xfffffff1U;
 std::map<uint64_t,unsigned> writes;
 std::vector<uint64_t> writeOrder;
-void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
+void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes,const void* =nullptr) {
     assert(bytes==4096);unsigned slot=unsigned(packet.p-packetBase)/4096;
     assert(!loadEvent[slot] && !busy[slot]);
     Packet value;std::memcpy(value.data(),packet.p,4096);
     memory[address]=value;++writes[address];writeOrder.push_back(address);
 }
-void CopyInGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
+void CopyInGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes,bool zeroPad=false,const void* =nullptr) {
+    assert(!zeroPad);
     assert(bytes==4096 && memory.count(address));unsigned slot=unsigned(packet.p-packetBase)/4096;assert((!busy[slot] || acquireQueued[slot]) && !loadEvent[slot]);
     std::memcpy(packet.p,memory.at(address).data(),4096);
 }
-void WaitLocalRoute(uint64_t address,unsigned,AscendC::LocalTensor<uint8_t>,u::VectorEpoch&) {
+void WaitLocalRoute(uint64_t address,unsigned,AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,const void* =nullptr) {
     assert(memory.count(address));
 }
 struct LocalSenderIo {
@@ -437,15 +440,15 @@ struct VectorEpoch {
 }
 namespace u=ep16;
 void CopyLocalRouteBlocks(uint64_t address,AscendC::LocalTensor<uint8_t> dest,
-                          unsigned count,unsigned bytes,unsigned gmGap,unsigned ubGap) {
+                          unsigned count,unsigned bytes,unsigned gmGap,unsigned ubGap,const void* =nullptr) {
     ++reads;readBytes+=count*bytes;
     for(unsigned i=0;i<count;++i)
         std::memcpy(dest.p+i*(bytes+ubGap*32),reinterpret_cast<const void*>(address+i*(bytes+gmGap)),bytes);
 }
-void CopyRouteIn(uint64_t address,AscendC::LocalTensor<uint8_t> dest,unsigned bytes) {
+void CopyRouteIn(uint64_t address,AscendC::LocalTensor<uint8_t> dest,unsigned bytes,const void* =nullptr) {
     ++reads;readBytes+=bytes;std::memcpy(dest.p,reinterpret_cast<const void*>(address),bytes);
 }
-void CopyRouteOut(uint64_t address,AscendC::LocalTensor<uint8_t> source,unsigned bytes) {
+void CopyRouteOut(uint64_t address,AscendC::LocalTensor<uint8_t> source,unsigned bytes,const void* =nullptr) {
     assert(vectorReady);pending.push_back({address,source.p,bytes});
 }
 ''' + method + r'''
@@ -639,11 +642,12 @@ template<AscendC::HardEvent E> void Sync() {
 }
 namespace u=ep16;
 struct DispatchContext {uint8_t* expand_x;uint8_t* dynamic_scales;};
-void CopyOutGm(uint64_t dst,AscendC::LocalTensor<uint8_t> src,unsigned bytes) {
+void CopyOutGm(uint64_t dst,AscendC::LocalTensor<uint8_t> src,unsigned bytes,const void* =nullptr) {
     assert(AscendC::inputDone==AscendC::input.size());
     AscendC::output.push_back({reinterpret_cast<uint8_t*>(dst),src.p,bytes});
 }
 struct Device {
+    const u::StageTrace* TrafficTrace() const {return nullptr;}
 ''' + fields + methods + r'''
 };
 int main() {
@@ -748,14 +752,14 @@ struct Pipe {
     template<AscendC::HardEvent E>void ReleaseEventID(int id){assert(id==3 && owned && !signaled);owned=false;}
 };
 Pipe* GetTPipePtr(){static Pipe p;return &p;}
-bool TryLocalRoute(uint64_t,unsigned,const AscendC::LocalTensor<uint8_t>&,u::VectorEpoch&) {
+bool TryLocalRoute(uint64_t,unsigned,const AscendC::LocalTensor<uint8_t>&,u::VectorEpoch&,const void* =nullptr) {
     assert(events==std::vector<unsigned>({0,1,2,3}));++probes;CheckPackets();return earlyReady;
 }
-void CopyRouteIn(uint64_t,AscendC::LocalTensor<uint8_t> dst,unsigned bytes) {
+void CopyRouteIn(uint64_t,AscendC::LocalTensor<uint8_t> dst,unsigned bytes,const void* =nullptr) {
     std::fill(dst.p,dst.p+bytes,0x37);CheckPackets();
 }
 struct Trace {template<class... T> void Mark(T...) {}};
-void ReadGm(uint64_t address,AscendC::LocalTensor<uint8_t> dst,unsigned bytes) {
+void ReadGm(uint64_t address,AscendC::LocalTensor<uint8_t> dst,unsigned bytes,bool=false,const void* =nullptr) {
     events.push_back(0);std::memcpy(dst.p,reinterpret_cast<void*>(address),bytes);
 }
 void ReadEp16RelaySegment(const Ep16RouteArgs&,u::Ep16Segment segment,

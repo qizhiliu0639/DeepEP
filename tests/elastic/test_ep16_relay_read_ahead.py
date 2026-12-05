@@ -73,14 +73,14 @@ namespace u=ep16;
 struct Ep16RouteArgs {uint64_t relayRoute,mirrorTarget,mirrorLocal;};
 const uint8_t* gmBegin=nullptr;const uint8_t* gmEnd=nullptr;
 void CopyLocalRouteBlocks(uint64_t address,AscendC::LocalTensor<uint8_t> dst,unsigned count,
-    unsigned bytes,unsigned gap,unsigned ubGap){
+    unsigned bytes,unsigned gap,unsigned ubGap,const void* =nullptr){
     ++AscendC::probes;assert(bytes==32 && gap==480 && ubGap==0);
     for(unsigned i=0;i<count;++i){
         auto* src=reinterpret_cast<const uint8_t*>(address)+i*(bytes+gap);
         assert(src>=gmBegin && src+bytes<=gmEnd);std::memcpy(dst.p+i*bytes,src,bytes);
     }
 }
-void CopyRouteIn(uint64_t address,AscendC::LocalTensor<uint8_t> dst,unsigned bytes){
+void CopyRouteIn(uint64_t address,AscendC::LocalTensor<uint8_t> dst,unsigned bytes,const void* =nullptr){
     auto* src=reinterpret_cast<const uint8_t*>(address);
     assert(src>=gmBegin && src+bytes<=gmEnd);
     assert(unsigned(src-gmBegin)%512+bytes<=480); // Never copy route epoch bytes as payload.

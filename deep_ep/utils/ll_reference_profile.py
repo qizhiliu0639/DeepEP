@@ -41,29 +41,67 @@ class ReferenceTrace:
         self.frequency_hz = frequency_hz
         self.launches, self.raw, self.report = 0, None, None
 
-    def complete(self):
+    def complete(self, *, raw_path=None, metadata=None):
         if self.launches != 1:
             raise RuntimeError('A reference profile must contain exactly one LL dispatch')
         self.raw = self.tensor.cpu().tolist()
-        self.report = parse_records(self.raw, self.operation, self.frequency_hz)
+        # Preserve the exact device evidence before any schema/order validation can fail.
+        if raw_path is not None:
+            self.save_raw(raw_path, metadata)
+        self._parse()
 
-    def save(self, path, metadata=None):
-        if self.report is None:
-            raise RuntimeError('Reference profile is not complete')
+    def _parse(self):
+        from .ep16_stage_profile_parse import is_stage_capture, parse_stage_records
+        from .ep16_receiver_counts_parse import (
+            is_receiver_counter_capture, parse_receiver_counter_records,
+        )
+        from .ep16_receiver_envelopes_parse import (
+            is_receiver_envelope_capture, parse_receiver_envelope_records,
+        )
+        from .ep16_source_first_parse import is_source_first_capture, parse_source_first_records
+        from .ep16_fused_early_parse import is_fused_early_capture, parse_fused_early_records
+        if is_fused_early_capture(self.raw):
+            self.report = parse_fused_early_records(self.raw, self.frequency_hz)
+        elif is_source_first_capture(self.raw):
+            self.report = parse_source_first_records(self.raw, self.frequency_hz)
+        elif is_receiver_envelope_capture(self.raw):
+            self.report = parse_receiver_envelope_records(self.raw, self.frequency_hz)
+        elif is_receiver_counter_capture(self.raw):
+            self.report = parse_receiver_counter_records(self.raw, self.frequency_hz)
+        elif is_stage_capture(self.raw):
+            self.report = parse_stage_records(self.raw, self.frequency_hz)
+        else:
+            self.report = parse_records(self.raw, self.operation, self.frequency_hz)
+
+    def save_raw(self, path, metadata=None):
+        """Write raw evidence independently of parser success; never overwrite an earlier capture."""
+        if self.raw is None:
+            raise RuntimeError('Reference raw capture is unavailable')
+        self._write(path, dict(format='ll-reference-raw-v1', raw=self.raw,
+                              operation=self.operation, frequency_hz=self.frequency_hz,
+                              metadata=metadata or {}))
+
+    @staticmethod
+    def _write(path, saved):
         path = Path(path)
         if not path.is_absolute():
             raise ValueError('Resolve profile output from the project root and pass an absolute path')
         path.parent.mkdir(parents=True, exist_ok=True)
-        saved = dict(self.report)
-        saved.update(format=FORMAT, raw=self.raw, operation=self.operation,
-                     frequency_hz=self.frequency_hz, metadata=metadata or {})
         with path.open('x', encoding='utf-8') as stream:
             json.dump(saved, stream, indent=2)
+
+    def save(self, path, metadata=None):
+        if self.report is None:
+            raise RuntimeError('Reference profile is not complete')
+        saved = dict(self.report)
+        saved.update(format=self.report.get("format", FORMAT), raw=self.raw, operation=self.operation,
+                     frequency_hz=self.frequency_hz, metadata=metadata or {})
+        self._write(path, saved)
 
 
 @contextmanager
 def capture(buffer, operation='dispatch', mode='reference', frequency_hz=DEFAULT_FREQUENCY_HZ,
-            *, prepared=None, defer_complete=False):
+            *, prepared=None, defer_complete=False, raw_path=None, metadata=None):
     active = getattr(_state, 'active', {})
     if id(buffer) in active:
         raise RuntimeError('Nested reference contexts for the same buffer are unsupported')
@@ -79,7 +117,7 @@ def capture(buffer, operation='dispatch', mode='reference', frequency_hz=DEFAULT
         if trace.launches != 1:
             raise RuntimeError('A reference profile must contain exactly one LL dispatch')
         if not defer_complete:
-            trace.complete()
+            trace.complete(raw_path=raw_path, metadata=metadata)
     finally:
         active.pop(id(buffer), None)
 

@@ -41,7 +41,8 @@ struct IO {
     bool llCountsPending=false;
     std::vector<uint64_t> writes;
     unsigned conversions=0;
-    void WriteGm(uint64_t address,unsigned,unsigned) { writes.push_back(address); }
+    const void* TrafficTrace() const { return nullptr; }
+    void WriteGm(uint64_t address,unsigned,unsigned,const void* =nullptr) { writes.push_back(address); }
     void EmitLlCounts() {
         assert(!writes.empty());
         assert(writes.back()==ctx->view.local_ptr()+mem->plan+u::kDenseGlobalReady);

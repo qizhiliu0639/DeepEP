@@ -66,10 +66,10 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
         const auto packet=w[offset];
         if(relay) {
             trace.Mark(u::profile::WatchBegin,token);
-            WaitLocalRoute(routes.mirrorLocal+mirrorOffset,u::kLocalFragments,w[u::kLocalIndexOffset],epoch);
+            WaitLocalRoute(routes.mirrorLocal+mirrorOffset,u::kLocalFragments,w[u::kLocalIndexOffset],epoch,&trace);
             trace.Mark(u::profile::WatchEnd,token);
             io.Acquire(slot);
-            CopyInGm(routes.mirrorLocal+mirrorOffset,packet,u::kLocalSlotBytes);
+            CopyInGm(routes.mirrorLocal+mirrorOffset,packet,u::kLocalSlotBytes,false,&trace);
         } else if(reuse) {
             // Retain the MTE3->MTE2->MTE3 round-trip before rearming Record.
             // Only the source reads are skipped; the packet remains immutable.
@@ -82,7 +82,7 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
         if(cache) cache->tokens[slot]=relay?UINT32_MAX:token;
         if(relay) trace.Mark(u::profile::LocalIssueBegin,token);
         if(firstHop) {
-            CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
+            CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes,&trace);
             ++begin;
         } else {
             const uint32_t tokenBegin=begin;
@@ -90,7 +90,7 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
                 const uint32_t task=tasks.GetValue(begin++);
                 if(relay || (task&u::kRelayFirstHopPosition)==0U) {
                     const uint64_t target=Ep16RecvAddress(bases,experts.GetValue(task),source,token,args.bs,io.mem->recv);
-                    CopyOutGm(target,packet,u::kLocalSlotBytes);
+                    CopyOutGm(target,packet,u::kLocalSlotBytes,&trace);
                 }
             } while(begin<count && (tasks.GetValue(begin)&~u::kRelayFirstHopPosition)/u::kTopK==segmentToken);
             if constexpr(fused) {
@@ -100,7 +100,7 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
                     const uint32_t task=tasks.GetValue(probe);
                     if((task&~u::kRelayFirstHopPosition)/u::kTopK!=segmentToken) break;
                     if((task&u::kRelayFirstHopPosition)!=0U) {
-                        CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
+                        CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes,&trace);
                         break;
                     }
                 }
@@ -113,7 +113,7 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
 }
 
 __aicore__ inline void CopyEp16RelaySegment(const Ep16RouteArgs& routes,u::Ep16Segment segment,
-    const AscendC::LocalTensor<uint8_t>& dest) {
+    const AscendC::LocalTensor<uint8_t>& dest,const u::StageTrace* trace=nullptr) {
     constexpr uint32_t tokensPerFragment=u::kLocalRouteFragmentDataBytes/u::LocalRouteBytes(1U);
     uint32_t token=segment.first, copied=0U;
     while(copied<segment.count) {
@@ -121,7 +121,7 @@ __aicore__ inline void CopyEp16RelaySegment(const Ep16RouteArgs& routes,u::Ep16S
         uint32_t count=tokensPerFragment-inFragment;
         if(count>segment.count-copied) count=segment.count-copied;
         CopyRouteIn(routes.relayRoute+uint64_t(token/tokensPerFragment)*u::kLocalRouteFragmentBytes+
-            u::LocalRouteBytes(inFragment),dest[u::LocalRouteBytes(copied)],u::LocalRouteBytes(count));
+            u::LocalRouteBytes(inFragment),dest[u::LocalRouteBytes(copied)],u::LocalRouteBytes(count),trace);
         token+=count;
         copied+=count;
     }
@@ -137,8 +137,10 @@ __aicore__ inline void ReadEp16RelaySegment(const Ep16RouteArgs& routes,
     const uint32_t last=(segment.first+segment.count-1U)/tokensPerFragment;
     const uint64_t slot=routes.relayRoute+uint64_t(first)*u::kLocalRouteFragmentBytes;
     trace.Mark(u::profile::LocalRouteReceiveBegin);
-    WaitLocalRoute(slot,last-first+1U,scratch,epoch);
-    CopyEp16RelaySegment(routes,segment,dest);
+    trace.Mark(u::profile::P0RouteWaitBegin);
+    WaitLocalRoute(slot,last-first+1U,scratch,epoch,&trace);
+    trace.Mark(u::profile::P0RouteWaitEnd);
+    CopyEp16RelaySegment(routes,segment,dest,&trace);
     u::Sync<AscendC::HardEvent::MTE2_S>();
     trace.Mark(u::profile::LocalRouteReceiveEnd);
 }
@@ -153,16 +155,34 @@ struct Ep16RelayReadAhead {
     u::VectorEpoch& epoch;
     bool attempted=false;
     int32_t event=-1;
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+    const u::StageTrace* stageTrace=nullptr;
+#endif
+    __aicore__ inline const u::StageTrace* TrafficTrace() const {
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+        return stageTrace;
+#else
+        return nullptr;
+#endif
+    }
     __aicore__ inline void Run() {
         if(attempted) return;
         attempted=true;
         constexpr uint32_t perFragment=u::kLocalRouteFragmentDataBytes/u::LocalRouteBytes(1U);
         const uint32_t first=segment.first/perFragment;
         const uint32_t last=(segment.first+segment.count-1U)/perFragment;
-        if(!TryLocalRoute(routes.relayRoute+uint64_t(first)*u::kLocalRouteFragmentBytes,
-            last-first+1U,w[u::kLocalIndexOffset],epoch)) return;
+        const auto* trace=TrafficTrace();
+        if(trace) trace->Mark(u::profile::RelayProbeBegin);
+        const bool ready=TryLocalRoute(routes.relayRoute+uint64_t(first)*u::kLocalRouteFragmentBytes,
+            last-first+1U,w[u::kLocalIndexOffset],epoch,trace);
+        if(trace) {
+            trace->Mark(u::profile::RelayProbeEnd);
+            trace->Mark(ready?u::profile::RelayProbeHit:u::profile::RelayProbeMiss);
+        }
+        if(!ready) return;
+        if(trace) trace->Mark(u::profile::LocalRouteReceiveBegin);
         event=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_S>();
-        CopyEp16RelaySegment(routes,segment,w[u::kEp16RelayRoutes]);
+        CopyEp16RelaySegment(routes,segment,w[u::kEp16RelayRoutes],trace);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(event);
     }
     __aicore__ inline bool Complete() {
@@ -170,6 +190,7 @@ struct Ep16RelayReadAhead {
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(event);
         GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_S>(event);
         event=-1;
+        if(TrafficTrace()) TrafficTrace()->Mark(u::profile::LocalRouteReceiveEnd);
         return true;
     }
 };
@@ -182,7 +203,7 @@ __aicore__ inline Ep16SendPlan PrepareEp16Source(const u::LocalSenderLaunchArgs&
     const auto sourceExperts=sourceRoutes.ReinterpretCast<uint32_t>();
     const auto sourceTasks=w[u::kEp16SourceTasks].ReinterpretCast<uint32_t>();
     trace.Mark(u::profile::LocalPlanBegin);
-    ReadGm(args.expertIds+u::LocalRouteBytes(segment.first),sourceRoutes,u::LocalRouteBytes(segment.count));
+    ReadGm(args.expertIds+u::LocalRouteBytes(segment.first),sourceRoutes,u::LocalRouteBytes(segment.count),false,&trace);
     const uint32_t sourceCount=u::BuildEp16SegmentTasks<false>(w,sourceExperts,sourceTasks,segment,args.rank);
     trace.Mark(u::profile::LocalPlanEnd);
     return {segment,sourceCount};
@@ -199,8 +220,10 @@ __aicore__ inline uint32_t PrepareEp16Relay(const u::LocalSenderLaunchArgs& args
     const auto relayTasks=w[u::kEp16RelayTasks].ReinterpretCast<uint32_t>();
     trace.Mark(u::profile::PlanBegin);
     if(!routesReady) ReadEp16RelaySegment(routes,segment,relayRoutes,w[u::kLocalIndexOffset],epoch,trace);
+    trace.Mark(u::profile::FusedRelayComputeBegin);
     const uint32_t relayCount=u::BuildEp16SegmentTasks<true>(w,relayExperts,relayTasks,segment,
         args.rank^u::kRelayPairedRankBit);
+    trace.Mark(u::profile::FusedRelayComputeEnd);
     trace.Mark(u::profile::PlanEnd);
     return relayCount;
 }
@@ -227,6 +250,9 @@ template<class Trace>
 __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep16RouteArgs& routes,
     const u::BankLayout& mem,const Ep16SendPlan& plan,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace& trace) {
     LocalSenderIo io{w,w[u::kLocalTokenOffset],&mem,&epoch};
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+    io.stageTrace=&trace;
+#endif
     const auto sourceExperts=w[u::kEp16SourceRoutes].ReinterpretCast<uint32_t>();
     const auto relayExperts=w[u::kEp16RelayRoutes].ReinterpretCast<uint32_t>();
     const auto sourceTasks=w[u::kEp16SourceTasks].ReinterpretCast<uint32_t>();
@@ -236,14 +262,21 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
     io.BeginTokens();
     uint32_t nextSlot=0U;
     Ep16RelayPrepareAhead<Trace> relayPrepare{{routes,plan.segment,w,epoch},args,trace};
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+    relayPrepare.read.stageTrace=&trace;
+#endif
+    trace.Mark(u::profile::FusedSourceIssueBegin);
     trace.Mark(u::profile::LocalIssueBegin);
     IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,args.rank,plan.segment.first,
         plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,nullptr,&relayPrepare);
     trace.Mark(u::profile::LocalIssueEnd);
+    trace.Mark(u::profile::FusedSourceIssueEnd);
     const uint32_t relayCount=relayPrepare.planned?relayPrepare.count:
         PrepareEp16Relay(args,routes,plan.segment,w,epoch,trace);
+    trace.Mark(u::profile::P0RelayBegin);
     IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,paired,plan.segment.first,
         relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,nullptr);
+    trace.Mark(u::profile::P0RelayEnd);
     trace.Mark(u::profile::LocalSenderDrainBegin);
     io.FinishTokenLoads();
     io.FinishTokenWrites();
