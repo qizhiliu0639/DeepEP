@@ -89,21 +89,33 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
     const auto directory=w[layout.directory].ReinterpretCast<uint32_t>();
     const auto ready=w[layout.ready].ReinterpretCast<uint32_t>();
     uint32_t pendingOffset=layout.pending,nextOffset=layout.nextPending;
+    constexpr bool swapPending=!PrepareIdentity && kReceiverSlotsPerGroup==1U;
     uint32_t remaining=tasks,issued=0U,groupsIssued=0U;
     trace.Mark(profile::WatchBegin);
     while(remaining) {
         const auto pending=w[pendingOffset].ReinterpretCast<uint32_t>();
         const auto next=w[nextOffset].ReinterpretCast<uint32_t>();
-        uint32_t waiting=0U;
+        uint32_t waiting=0U,live=remaining;
         for(uint32_t batch=0U;batch<remaining;batch+=kReceiverSampleCopies) {
             const uint32_t count=remaining-batch<kReceiverSampleCopies?remaining-batch:kReceiverSampleCopies;
-            const auto sampled=pending[batch];
+            const uint32_t sampledBegin=swapPending?remaining-batch-count:batch;
+            const auto sampled=pending[sampledBegin];
             const uint64_t flags=CheckReceiverTasks(io,a,w,sampled,count,epoch,vectorEpoch,layout);
             uint32_t readyCount=0U;
             for(uint32_t i=0U;i<count;++i) {
-                const uint32_t task=sampled.GetValue(i);
-                if(((flags>>(8U*i))&0xffU)==0xffU) { ready.SetValue(readyCount++,task); }
-                else { next.SetValue(waiting++,task); }
+                // Reverse traversal keeps tail replacements outside the unprocessed prefix.
+                const uint32_t position=swapPending?count-1U-i:i;
+                const uint32_t task=sampled.GetValue(position);
+                if(((flags>>(8U*position))&0xffU)==0xffU) {
+                    ready.SetValue(readyCount++,task);
+                    if constexpr(swapPending) {
+                        --live;
+                        const uint32_t index=sampledBegin+position;
+                        if(index!=live) pending.SetValue(index,pending.GetValue(live));
+                    }
+                } else if constexpr(!swapPending) {
+                    next.SetValue(waiting++,task);
+                }
             }
             if (readyCount && !issued) trace.Mark(profile::ReceiverFirstDataReady);
             for(uint32_t first=0U;first<readyCount;first+=kReceiverBatchRows) {
@@ -146,8 +158,12 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
                 issued+=n;++groupsIssued;
             }
         }
-        remaining=waiting;
-        const uint32_t old=pendingOffset;pendingOffset=nextOffset;nextOffset=old;
+        if constexpr(swapPending) {
+            remaining=live;
+        } else {
+            remaining=waiting;
+            const uint32_t old=pendingOffset;pendingOffset=nextOffset;nextOffset=old;
+        }
     }
     trace.Mark(profile::ReceiverPayloadsIssued,issued);
     trace.Mark(profile::WatchEnd);
