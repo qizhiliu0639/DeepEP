@@ -115,4 +115,46 @@ __aicore__ inline uint32_t BuildEp16SegmentTasks(const AscendC::LocalTensor<uint
     return uint32_t(count);
 }
 
+// Replace expert IDs after task classification with one 32-bit target descriptor:
+// low 4 bits = peer rank; upper bits = receive-slot index (4096-byte slots).
+// Each source/relay table is independent and stays within its original UB allocation.
+__aicore__ inline void PackEp16SendTargets(const AscendC::LocalTensor<uint32_t>& routes,
+    Ep16Segment segment,uint32_t source,uint32_t bs) {
+    auto* data=reinterpret_cast<__ubuf__ uint32_t*>(routes.GetPhyAddr());
+    const uint32_t count=segment.count*kTopK;
+    for(uint32_t base=0U;base<count;base+=64U) {
+        const uint32_t remaining=count-base;
+        __VEC_SCOPE__ {
+            namespace R=AscendC::MicroAPI;
+            auto all=R::CreateMask<uint32_t>();
+            R::RegTensor<int32_t> index;
+            R::Arange(index,0);
+            auto& lanes=reinterpret_cast<R::RegTensor<uint32_t>&>(index);
+            R::RegTensor<uint32_t> expert,rank,local,slot,token,descriptor,invalid;
+            R::MaskReg active,valid;
+            R::DataCopy(expert,data+base);
+            R::Compares<uint32_t,AscendC::CMPMODE::LT>(active,lanes,remaining,all);
+            R::Compares<uint32_t,AscendC::CMPMODE::LT>(valid,expert,kRanks*kExpertsPerRank,active);
+            RelayExpertRank(rank,expert,valid);
+            R::Muls(local,rank,kExpertsPerRank,valid);
+            R::Sub(local,expert,local,valid);
+            R::Muls(slot,local,kRanks,valid);
+            R::Adds(slot,slot,source,valid);
+            R::Muls(slot,slot,bs,valid);
+            R::Adds(token,lanes,base,valid);
+            R::ShiftRights(token,token,int16_t(3),valid);
+            R::Adds(token,token,segment.first,valid);
+            R::Add(slot,slot,token,valid);
+            R::ShiftLefts(descriptor,slot,int16_t(4),valid);
+            R::Or(descriptor,descriptor,rank,valid);
+            R::Duplicate(invalid,UINT32_MAX);
+            R::Select(descriptor,descriptor,invalid,valid);
+            R::DataCopyScatter(data+base,descriptor,lanes,active);
+        }
+    }
+    AscendC::PipeBarrier<PIPE_V>();
+    Sync<AscendC::HardEvent::V_S>();
+}
+
+
 }

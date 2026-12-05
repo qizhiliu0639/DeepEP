@@ -325,18 +325,24 @@ int main() {
                         } else local.push_back(pos);
                     }
                 }
+                std::vector<uint32_t> targets;
+                for(unsigned pos=0;pos<experts.size();++pos) {
+                    const unsigned e=experts[pos];
+                    targets.push_back(e==UINT32_MAX?UINT32_MAX:
+                        uint32_t(u::LocalSlotOffset(e%24,source,segment.first+pos/8,bs)/4096)*16+e/24);
+                }
                 unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
                 auto* selected=strategy==1U?&cache:nullptr;
                 AfterTokenProbe afterToken;
                 writeOrder.clear();
                 if(strategy==2U) {
-                    IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,source,segment.first,local.size(),
-                        {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr,&afterToken);
+                    IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,segment.first,local.size(),
+                        {targets.data()},{local.data()},w,epoch,io,slot,trace,nullptr,&afterToken);
                 } else {
-                IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
-                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
-                IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
-                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,segment.first,local.size(),
+                    {targets.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,segment.first,local.size(),
+                    {targets.data()},{local.data()},w,epoch,io,slot,trace,selected);
                 }
                 unsigned sourceLoads=loads;
                 if(strategy==2U) {
@@ -360,8 +366,8 @@ int main() {
                     assert(writeOrder==expectedOrder);
                 }
                 assert(firstInits==std::min(sourceLoads,8U));
-                IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
-                    {experts.data()},{relay.data()},w,epoch,io,slot,trace,selected);
+                IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,segment.first,relay.size(),
+                    {targets.data()},{relay.data()},w,epoch,io,slot,trace,selected);
                 assert(sourceLoads==loads && sourceCopies==4*loads);
                 assert(loadSets==loadWaits && loadWaits==records && acquires==records);
                 for(unsigned i=0;i<8;++i) {io.Acquire(i);assert(!loadEvent[i]);}
@@ -736,6 +742,10 @@ unsigned BuildEp16SegmentTasks(AscendC::LocalTensor<uint8_t> workspace,
     events.push_back(Relay?5:1);CheckPackets();
     (Relay?relayCount:sourceCount)=count;return count;
 }
+void PackEp16SendTargets(AscendC::LocalTensor<uint32_t> routes,Ep16Segment,unsigned rank,unsigned) {
+    assert(rank==(routes.p==reinterpret_cast<uint32_t*>(base+kEp16SourceRoutes)?5U:5U^kRelayPairedRankBit));
+    assert(events.back()==(rank==5U?1U:5U));CheckPackets();
+}
 }
 struct Ep16RouteArgs {uint64_t relayRoute=0,mirrorTarget=0,mirrorLocal=0;};
 namespace AscendC {
@@ -778,14 +788,14 @@ enum class Ep16MemPhase { FirstHop,Direct,Relay,SourceFused };
 ''' + cache + r'''
 unsigned* sharedSlot=nullptr;Ep16SourcePacketCache* sharedCache=nullptr;LocalSenderIo* sharedIo=nullptr;
 template<Ep16MemPhase Phase,class T,class AfterToken=Ep16NoAfterToken>
-void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsigned source,
+void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,
     unsigned,unsigned count,AscendC::LocalTensor<uint32_t>,AscendC::LocalTensor<uint32_t>,
     AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,LocalSenderIo& io,unsigned& slot,T&,
     Ep16SourcePacketCache* cache,AfterToken* afterToken=nullptr) {
     assert(cache==nullptr);
     if constexpr(Phase==Ep16MemPhase::SourceFused) {
         assert(events==std::vector<unsigned>({0,1,2}));events.push_back(3);
-        assert(slot==0 && count==sourceCount && source==5);
+        assert(slot==0 && count==sourceCount);
         sharedSlot=&slot;sharedCache=cache;sharedIo=&io;
         if(count) slot=2;
     } else {
@@ -793,7 +803,7 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsi
         assert(&slot==sharedSlot && cache==sharedCache && &io==sharedIo);
         const std::vector<unsigned> expected=(earlyReady && !sourceEmpty)?std::vector<unsigned>{0,1,2,3,5}:std::vector<unsigned>{0,1,2,3,6,5};
         assert(events==expected);events.push_back(7);
-        assert(slot==(sourceCount?2U:0U) && count==relayCount && source==(5U^u::kRelayPairedRankBit));
+        assert(slot==(sourceCount?2U:0U) && count==relayCount);
         CheckPackets();
     }
     if constexpr(Phase!=Ep16MemPhase::Relay) {
