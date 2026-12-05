@@ -245,13 +245,15 @@ std::map<uint64_t,Packet> memory;
 bool busy[8]{},acquireQueued[8]{},loadEvent[8]{},initialized[8]{};
 uint8_t* packetBase=nullptr;
 unsigned loads=0,loadSets=0,loadWaits=0,firstInits=0,acquires=0,records=0;
-unsigned sourceCopies=0;
+unsigned sourceCopies=0,overlapSubmissions=0;
+bool fusedSourceActive=false;
 constexpr uint32_t epochValue=0xfffffff1U;
 std::map<uint64_t,unsigned> writes;
 std::vector<uint64_t> writeOrder;
 void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
     assert(bytes==4096);unsigned slot=unsigned(packet.p-packetBase)/4096;
     assert(!loadEvent[slot] && !busy[slot]);
+    if(fusedSourceActive && std::any_of(loadEvent,loadEvent+8,[](bool v){return v;})) ++overlapSubmissions;
     Packet value;std::memcpy(value.data(),packet.p,4096);
     memory[address]=value;++writes[address];writeOrder.push_back(address);
 }
@@ -325,6 +327,7 @@ int main() {
                 auto* selected=strategy==1U?&cache:nullptr;
                 writeOrder.clear();
                 if(strategy==2U) {
+                    fusedSourceActive=true;
                     IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,source,segment.first,local.size(),
                         {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr);
                 } else {
@@ -333,6 +336,8 @@ int main() {
                 IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
                     {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
                 }
+                fusedSourceActive=false;
+                for(bool pending:loadEvent)assert(!pending);
                 unsigned sourceLoads=loads;
                 if(strategy==2U) {
                     unsigned expected=0;
@@ -389,7 +394,7 @@ int main() {
             }
         }
     }
-    assert(savedCopies>0);
+    assert(savedCopies>0 && overlapSubmissions>0);
 }
 ''')
 
