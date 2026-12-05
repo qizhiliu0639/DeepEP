@@ -248,11 +248,12 @@ unsigned loads=0,loadSets=0,loadWaits=0,firstInits=0,acquires=0,records=0;
 unsigned sourceCopies=0;
 constexpr uint32_t epochValue=0xfffffff1U;
 std::map<uint64_t,unsigned> writes;
+std::vector<uint64_t> writeOrder;
 void CopyOutGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
     assert(bytes==4096);unsigned slot=unsigned(packet.p-packetBase)/4096;
     assert(!loadEvent[slot] && !busy[slot]);
     Packet value;std::memcpy(value.data(),packet.p,4096);
-    memory[address]=value;++writes[address];
+    memory[address]=value;++writes[address];writeOrder.push_back(address);
 }
 void CopyInGm(uint64_t address,AscendC::LocalTensor<uint8_t> packet,unsigned bytes) {
     assert(bytes==4096 && memory.count(address));unsigned slot=unsigned(packet.p-packetBase)/4096;assert((!busy[slot] || acquireQueued[slot]) && !loadEvent[slot]);
@@ -322,9 +323,15 @@ int main() {
                 }
                 unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
                 auto* selected=strategy==1U?&cache:nullptr;
+                writeOrder.clear();
                 if(strategy==2U) {
-                    IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,source,segment.first,local.size(),
-                        {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr);
+                    if(source&1U) {
+                        IssueEp16MemTasks<Ep16MemPhase::SourceFusedDirectFirst>(args,routes,source,segment.first,local.size(),
+                            {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr);
+                    } else {
+                        IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,source,segment.first,local.size(),
+                            {experts.data()},{local.data()},w,epoch,io,slot,trace,nullptr);
+                    }
                 } else {
                 IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
                     {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
@@ -336,6 +343,23 @@ int main() {
                     unsigned expected=0;
                     for(unsigned t=0;t<segment.count;++t)expected+=(segment.first+t)%4!=3;
                     assert(sourceLoads==expected && records==expected);
+                    std::vector<uint64_t> expectedOrder;
+                    for(unsigned t=0;t<segment.count;++t) {
+                        bool firstHop=false;
+                        for(unsigned task:local)if((task&~u::kRelayFirstHopPosition)/8==t && (task&u::kRelayFirstHopPosition))firstHop=true;
+                        if(firstHop && !(source&1U))expectedOrder.push_back(routes.mirrorTarget+uint64_t(segment.first+t)*4096);
+                        for(unsigned task:local) {
+                            if((task&~u::kRelayFirstHopPosition)/8!=t)continue;
+                            if(task&u::kRelayFirstHopPosition)firstHop=true;
+                            else {
+                                const unsigned expert=experts[task];
+                                expectedOrder.push_back(peers[expert/24]+mem.recv+
+                                    u::LocalSlotOffset(expert%24,source,segment.first+t,bs));
+                            }
+                        }
+                        if(firstHop && (source&1U))expectedOrder.push_back(routes.mirrorTarget+uint64_t(segment.first+t)*4096);
+                    }
+                    assert(writeOrder==expectedOrder);
                 }
                 assert(firstInits==std::min(sourceLoads,8U));
                 IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,source,segment.first,relay.size(),
@@ -690,6 +714,7 @@ template<class T> struct LocalTensor {
 namespace u=ep16;
 std::vector<unsigned> events;
 bool sourceEmpty=false,relayEmpty=false;
+unsigned currentRank=0;
 unsigned sourceCount=0,relayCount=0;
 uint8_t* base=nullptr;
 std::vector<uint8_t> live;
@@ -703,7 +728,7 @@ template<bool Relay>
 unsigned BuildEp16SegmentTasks(AscendC::LocalTensor<uint8_t> workspace,
     AscendC::LocalTensor<uint32_t> routes,AscendC::LocalTensor<uint32_t> tasks,
     Ep16Segment segment,unsigned rank) {
-    assert(workspace.p==base && rank==(Relay?5U^kRelayPairedRankBit:5U));
+    assert(workspace.p==base && rank==(Relay?currentRank^kRelayPairedRankBit:currentRank));
     assert(reinterpret_cast<uint8_t*>(routes.p)==base+(Relay?kEp16RelayRoutes:kEp16SourceRoutes));
     assert(reinterpret_cast<uint8_t*>(tasks.p)==base+(Relay?kEp16RelayTasks:kEp16SourceTasks));
     unsigned count=(Relay?relayEmpty:sourceEmpty)?0:segment.count*kTopK;
@@ -734,7 +759,7 @@ struct LocalSenderIo {
     void FinishTokenLoads() {events.push_back(8);}
     void FinishTokenWrites() {events.push_back(9);CheckPackets();}
 };
-enum class Ep16MemPhase { FirstHop,Direct,Relay,SourceFused };
+enum class Ep16MemPhase { FirstHop,Direct,Relay,SourceFused,SourceFusedDirectFirst };
 ''' + cache + r'''
 unsigned* sharedSlot=nullptr;Ep16SourcePacketCache* sharedCache=nullptr;LocalSenderIo* sharedIo=nullptr;
 template<Ep16MemPhase Phase,class T>
@@ -743,16 +768,17 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsi
     AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,LocalSenderIo& io,unsigned& slot,T&,
     Ep16SourcePacketCache* cache) {
     assert(cache==nullptr);
-    if constexpr(Phase==Ep16MemPhase::SourceFused) {
+    if constexpr(Phase==Ep16MemPhase::SourceFused || Phase==Ep16MemPhase::SourceFusedDirectFirst) {
+        assert((Phase==Ep16MemPhase::SourceFusedDirectFirst)==bool(currentRank&1U));
         assert(events==std::vector<unsigned>({0,1,2}));events.push_back(3);
-        assert(slot==0 && count==sourceCount && source==5);
+        assert(slot==0 && count==sourceCount && source==currentRank);
         sharedSlot=&slot;sharedCache=cache;sharedIo=&io;
         if(count) slot=2;
     } else {
         static_assert(Phase==Ep16MemPhase::Relay);
         assert(&slot==sharedSlot && cache==sharedCache && &io==sharedIo);
         assert(events==std::vector<unsigned>({0,1,2,3,6,5}));events.push_back(7);
-        assert(slot==(sourceCount?2U:0U) && count==relayCount && source==(5U^u::kRelayPairedRankBit));
+        assert(slot==(sourceCount?2U:0U) && count==relayCount && source==(currentRank^u::kRelayPairedRankBit));
         CheckPackets();
     }
     if constexpr(Phase!=Ep16MemPhase::Relay) {
@@ -764,12 +790,12 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsi
 }
 ''' + plan + r'''
 int main() {
-    for(unsigned bs:{32U,64U,128U,256U})for(bool emptySource:{false,true})for(bool emptyRelay:{false,true}) {
-        sourceEmpty=emptySource;relayEmpty=emptyRelay;events.clear();
+    for(unsigned rank=0;rank<16;++rank)for(unsigned bs:{32U,64U,128U,256U})for(bool emptySource:{false,true})for(bool emptyRelay:{false,true}) {
+        currentRank=rank;sourceEmpty=emptySource;relayEmpty=emptyRelay;events.clear();
         std::vector<uint8_t> workspace(u::kLocalWorkspaceBytes,0xa5),routes(bs*32,0x13);
         base=workspace.data();live.assign(base+u::kLocalTokenOffset,base+u::kLocalTokenOffset+8*u::kLocalSlotBytes);
         AscendC::LocalTensor<uint8_t> w{base};u::LocalSenderLaunchArgs args{};
-        args.bs=bs;args.rank=5;args.expertIds=uint64_t(routes.data());
+        args.bs=bs;args.rank=currentRank;args.expertIds=uint64_t(routes.data());
         u::BankLayout mem(bs,1);u::VectorEpoch epoch;Trace trace;
         auto prepared=PrepareEp16Source(args,0,w,trace);
         assert(prepared.sourceCount==sourceCount && events==std::vector<unsigned>({0,1}));

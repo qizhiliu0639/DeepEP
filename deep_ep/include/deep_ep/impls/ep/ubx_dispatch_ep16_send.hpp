@@ -22,7 +22,7 @@ __aicore__ inline uint64_t Ep16RecvAddress(const __gm__ uint64_t* bases,uint32_t
         u::LocalSlotOffset(expert%u::kExpertsPerRank,source,token,bs);
 }
 
-enum class Ep16MemPhase { FirstHop, Direct, Relay, SourceFused };
+enum class Ep16MemPhase { FirstHop, Direct, Relay, SourceFused, SourceFusedDirectFirst };
 
 struct Ep16SourcePacketCache {
     uint32_t tokens[u::kLocalBatchTokens];
@@ -45,7 +45,8 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
     const auto* bases=reinterpret_cast<const __gm__ uint64_t*>(args.recvBases);
     constexpr bool firstHop=Phase==Ep16MemPhase::FirstHop;
     constexpr bool relay=Phase==Ep16MemPhase::Relay;
-    constexpr bool fused=Phase==Ep16MemPhase::SourceFused;
+    constexpr bool directFirst=Phase==Ep16MemPhase::SourceFusedDirectFirst;
+    constexpr bool fused=Phase==Ep16MemPhase::SourceFused || directFirst;
     for(uint32_t begin=0U;begin<count;) {
         const uint32_t first=tasks.GetValue(begin);
         const bool mirror=(first&u::kRelayFirstHopPosition)!=0U;
@@ -83,7 +84,8 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
             CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
             ++begin;
         } else {
-            if constexpr(fused) {
+            const uint32_t tokenBegin=begin;
+            if constexpr(fused && !directFirst) {
                 // Submit this token's first hop before its direct destinations.
                 // One immutable packet stays live until all its MTE3 submissions precede Record.
                 for(uint32_t probe=begin;probe<count;++probe) {
@@ -102,6 +104,18 @@ __aicore__ inline void IssueEp16MemTasks(const u::LocalSenderLaunchArgs& args,
                     CopyOutGm(target,packet,u::kLocalSlotBytes);
                 }
             } while(begin<count && (tasks.GetValue(begin)&~u::kRelayFirstHopPosition)/u::kTopK==segmentToken);
+            if constexpr(directFirst) {
+                // Odd ranks submit this token's first hop after its direct destinations.
+                // One immutable packet stays live until all its MTE3 submissions precede Record.
+                for(uint32_t probe=tokenBegin;probe<count;++probe) {
+                    const uint32_t task=tasks.GetValue(probe);
+                    if((task&~u::kRelayFirstHopPosition)/u::kTopK!=segmentToken) break;
+                    if((task&u::kRelayFirstHopPosition)!=0U) {
+                        CopyOutGm(routes.mirrorTarget+mirrorOffset,packet,u::kLocalSlotBytes);
+                        break;
+                    }
+                }
+            }
         }
         io.Record(slot);
         if(relay) trace.Mark(u::profile::LocalIssueEnd,token);
@@ -179,8 +193,14 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
     io.BeginTokens();
     uint32_t nextSlot=0U;
     trace.Mark(u::profile::LocalIssueBegin);
-    IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,nullptr);
+    // Rank^2 partners keep one policy; each physical 4P has two ranks per policy.
+    if(args.rank&1U) {
+        IssueEp16MemTasks<Ep16MemPhase::SourceFusedDirectFirst>(args,routes,args.rank,plan.segment.first,
+            plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,nullptr);
+    } else {
+        IssueEp16MemTasks<Ep16MemPhase::SourceFused>(args,routes,args.rank,plan.segment.first,
+            plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,nullptr);
+    }
     trace.Mark(u::profile::LocalIssueEnd);
     const uint32_t relayCount=PrepareEp16Relay(args,routes,plan.segment,w,epoch,trace);
     IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,paired,plan.segment.first,
