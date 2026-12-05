@@ -417,6 +417,7 @@ template<int> void PipeBarrier() {}
 }
 struct Pending { uint64_t address;const uint8_t* source;unsigned bytes; };
 std::vector<Pending> pending;
+std::vector<uint64_t> publishedOrder;
 unsigned reads=0,readBytes=0,drains=0;
 bool vectorReady=false;
 namespace deep_ep::ubx_ep16 {
@@ -446,20 +447,21 @@ void CopyRouteIn(uint64_t address,AscendC::LocalTensor<uint8_t> dest,unsigned by
     ++reads;readBytes+=bytes;std::memcpy(dest.p,reinterpret_cast<const void*>(address),bytes);
 }
 void CopyRouteOut(uint64_t address,AscendC::LocalTensor<uint8_t> source,unsigned bytes) {
-    assert(vectorReady);pending.push_back({address,source.p,bytes});
+    assert(vectorReady);pending.push_back({address,source.p,bytes});publishedOrder.push_back(address);
 }
 ''' + method + r'''
 int main() {
-    for(unsigned bs:{32U,64U,128U}) for(unsigned epochValue:{1U,17U,UINT32_MAX}) {
+    for(unsigned bs:{32U,64U,128U,256U}) for(unsigned epochValue:{1U,17U,UINT32_MAX}) {
         std::vector<uint32_t> input(bs*8);
         for(unsigned i=0;i<input.size();++i) input[i]=(i*31+bs)%384;
         unsigned bytes=u::LocalRouteCopySlotBytes(bs),fragments=u::LocalRouteFragmentCount(bs);
         std::vector<uint32_t> scratch(bytes/4,0xdeadbeef),local(bytes/4,0xabcdef),peer(bytes/4,0x123456);
         u::VectorEpoch epoch{epochValue};u::NoSenderProfile trace;
-        reads=readBytes=drains=0;vectorReady=false;
+        reads=readBytes=drains=0;vectorReady=false;publishedOrder.clear();
         PublishLocalRoute(uint64_t(input.data()),uint64_t(local.data()),uint64_t(peer.data()),bs,
             {reinterpret_cast<uint8_t*>(scratch.data())},epoch,trace);
         assert(pending.empty() && drains==1 && reads==2);
+        assert(publishedOrder==std::vector<uint64_t>({uint64_t(peer.data()),uint64_t(local.data())}));
         assert(readBytes==bs*32 && epoch.copies==fragments && local==peer);
         for(unsigned f=0;f<fragments;++f) {
             for(unsigned i=0;i<120;++i) {

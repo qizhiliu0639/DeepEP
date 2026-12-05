@@ -189,9 +189,9 @@ __aicore__ inline void PublishLocalRoute(uint64_t input,uint64_t localTarget,uin
         epoch.Copy(w[fragment*u::kLocalRouteFragmentBytes+u::kLocalRouteFragmentDataBytes]
             .ReinterpretCast<uint32_t>(),8U);
     u::Sync<AscendC::HardEvent::V_MTE3>();
-    // Both MTE3 writes consume this same immutable fragmented route.
-    CopyRouteOut(localTarget,w,u::LocalRouteCopySlotBytes(bs));
+    // Publish the paired AB copy first; both writes consume the same immutable route.
     CopyRouteOut(pairedTarget,w,u::LocalRouteCopySlotBytes(bs));
+    CopyRouteOut(localTarget,w,u::LocalRouteCopySlotBytes(bs));
     // Drain both destinations before the receiver reuses its route workspace.
     u::Sync<AscendC::HardEvent::MTE3_S>();
     trace.Mark(u::profile::LocalRoutePublishEnd);
