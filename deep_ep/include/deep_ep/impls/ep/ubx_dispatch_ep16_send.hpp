@@ -186,7 +186,7 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
     IssueEp16MemTasks<Ep16MemPhase::Relay>(args,routes,paired,plan.segment.first,
         relayCount,relayExperts,relayTasks,w,epoch,io,nextSlot,trace,nullptr);
     trace.Mark(u::profile::LocalSenderDrainBegin);
-    io.FinishTokenLoads();
+    // Every packet load precedes its output; FinishTokenWrites joins those outputs.
     io.FinishTokenWrites();
     trace.Mark(u::profile::LocalSenderDrainEnd);
 }

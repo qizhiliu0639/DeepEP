@@ -731,7 +731,7 @@ struct LocalSenderIo {
     AscendC::LocalTensor<uint8_t> workspace,packet;
     const u::BankLayout* mem;u::VectorEpoch* epoch;
     void BeginTokens() {events.push_back(2);}
-    void FinishTokenLoads() {events.push_back(8);}
+    void FinishTokenLoads() {assert(false && "No standalone MTE2 drain in this candidate");}
     void FinishTokenWrites() {events.push_back(9);CheckPackets();}
 };
 enum class Ep16MemPhase { FirstHop,Direct,Relay,SourceFused };
@@ -774,7 +774,106 @@ int main() {
         auto prepared=PrepareEp16Source(args,0,w,trace);
         assert(prepared.sourceCount==sourceCount && events==std::vector<unsigned>({0,1}));
         SendEp16Mem(args,Ep16RouteArgs{},mem,prepared,w,epoch,trace);
-        assert(events==std::vector<unsigned>({0,1,2,3,6,5,7,8,9}));
+        assert(events==std::vector<unsigned>({0,1,2,3,6,5,7,9}));
+    }
+}
+''')
+
+
+def test_sender_output_join_covers_packet_reads_without_scalar_load_drain(tmp_path):
+    """Execute real sender event methods against deferred MTE2/MTE3 queues."""
+    text = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp').read_text()
+    methods = []
+    for name in ('BeginTokens', 'Acquire', 'Record', 'TokenLoaded', 'WaitLoad', 'FinishTokenWrites'):
+        start = text.index('__aicore__ inline void ' + name + '(')
+        begin = text.index('{', start)
+        depth = 1
+        end = begin + 1
+        while depth:
+            depth += (text[end] == '{') - (text[end] == '}')
+            end += 1
+        methods.append(text[start:end])
+    run_cpp(tmp_path, r'''
+#include <deque>
+#include <functional>
+namespace AscendC {enum class HardEvent {MTE3_MTE2,MTE2_MTE3,MTE3_S};}
+using E=AscendC::HardEvent;
+bool owned[2][8]{},signaled[2][8]{};
+std::deque<std::function<bool()>> queues[2];
+unsigned sets[2]{},waits[2]{},scalarJoins=0;
+struct Pipe {
+    template<E Event> int AllocEventID() {
+        for(unsigned i=0;i<8;++i)if(!owned[unsigned(Event)][i]) {
+            owned[unsigned(Event)][i]=true;return int(i);
+        }
+        assert(false && "event capacity");return -1;
+    }
+    template<E Event> void ReleaseEventID(int id) {
+        assert(owned[unsigned(Event)][id] && !signaled[unsigned(Event)][id]);
+        owned[unsigned(Event)][id]=false;
+    }
+} pipe;
+Pipe* GetTPipePtr() {return &pipe;}
+namespace AscendC {
+template<E Event> void SetFlag(int id) {
+    static_assert(Event!=E::MTE3_S);
+    assert(owned[unsigned(Event)][id]);++sets[unsigned(Event)];
+    const unsigned producer=Event==E::MTE3_MTE2?1:0;
+    queues[producer].push_back([id] {
+        assert(!signaled[unsigned(Event)][id]);signaled[unsigned(Event)][id]=true;return true;
+    });
+}
+template<E Event> void WaitFlag(int id) {
+    static_assert(Event!=E::MTE3_S);
+    assert(owned[unsigned(Event)][id]);++waits[unsigned(Event)];
+    const unsigned consumer=Event==E::MTE3_MTE2?0:1;
+    queues[consumer].push_back([id] {
+        if(!signaled[unsigned(Event)][id])return false;
+        signaled[unsigned(Event)][id]=false;return true;
+    });
+}
+}
+namespace deep_ep::ubx_ep16 {
+template<E Event> void Sync() {
+    static_assert(Event==E::MTE3_S,"standalone MTE2 drain must not be needed");
+    ++scalarJoins;
+    while(!queues[0].empty() || !queues[1].empty()) {
+        bool progress=false;
+        for(auto& queue:queues)if(!queue.empty() && queue.front()()) {queue.pop_front();progress=true;}
+        assert(progress && "event dependency cycle");
+    }
+}
+}
+namespace u=ep16;
+struct IO {
+    int32_t reuse[8]{},loadReady[8]{};uint32_t pending=0;
+''' + '\n'.join(methods) + r'''
+};
+int main() {
+    for(unsigned tasks:{0U,1U,7U,8U,9U,17U,256U}) {
+        for(auto& n:sets)n=0;
+        for(auto& n:waits)n=0;
+        scalarJoins=0;
+        std::array<uint32_t,8> packet{};
+        std::vector<uint32_t> hidden(tasks,0xffffffffU),scales(tasks,0xffffffffU);
+        IO io;io.BeginTokens();
+        for(unsigned t=0;t<tasks;++t) {
+            unsigned slot=t%8;
+            io.Acquire(slot);
+            queues[0].push_back([&,slot,t] {packet[slot]=t+1;return true;});
+            io.TokenLoaded(slot);io.WaitLoad(slot);
+            queues[1].push_back([&,slot,t] {hidden[t]=packet[slot];return true;});
+            queues[1].push_back([&,slot,t] {scales[t]=packet[slot]^0x5aU;return true;});
+            io.Record(slot);
+        }
+        if(tasks)assert(hidden.back()==0xffffffffU); // No eager DMA in this model.
+        io.FinishTokenWrites();
+        assert(queues[0].empty() && queues[1].empty() && scalarJoins==1);
+        for(unsigned t=0;t<tasks;++t) {assert(hidden[t]==t+1);assert(scales[t]==((t+1)^0x5aU));}
+        for(unsigned event=0;event<2;++event) {
+            assert(sets[event]==waits[event]);
+            for(unsigned i=0;i<8;++i)assert(!owned[event][i] && !signaled[event][i]);
+        }
     }
 }
 ''')
