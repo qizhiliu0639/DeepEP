@@ -321,9 +321,9 @@ int main() {
                 }
                 unsigned slot=0;Ep16SourcePacketCache cache;cache.Init();
                 auto* selected=enabled?&cache:nullptr;
-                IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
-                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
                 IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,source,segment.first,local.size(),
+                    {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
+                IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,source,segment.first,local.size(),
                     {experts.data()},{local.data()},w,epoch,io,slot,trace,selected);
                 unsigned sourceLoads=loads;
                 assert(firstInits==std::min(sourceLoads,8U));
@@ -731,7 +731,7 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsi
     unsigned,unsigned count,AscendC::LocalTensor<uint32_t>,AscendC::LocalTensor<uint32_t>,
     AscendC::LocalTensor<uint8_t>,u::VectorEpoch&,LocalSenderIo& io,unsigned& slot,T&,
     Ep16SourcePacketCache* cache) {
-    if constexpr(Phase==Ep16MemPhase::FirstHop) {
+    if constexpr(Phase==Ep16MemPhase::Direct) {
         assert(events==std::vector<unsigned>({0,1,2}));events.push_back(3);
         assert(slot==0 && count==sourceCount && source==5);
         sharedSlot=&slot;sharedCache=cache;sharedIo=&io;
@@ -739,7 +739,7 @@ void IssueEp16MemTasks(const u::LocalSenderLaunchArgs&,const Ep16RouteArgs&,unsi
         if(count) {slot=2;cache->tokens[0]=123;}
     } else {
         assert(&slot==sharedSlot && cache==sharedCache && &io==sharedIo);
-        if constexpr(Phase==Ep16MemPhase::Direct) {
+        if constexpr(Phase==Ep16MemPhase::FirstHop) {
             assert(events==std::vector<unsigned>({0,1,2,3}));events.push_back(4);
             assert(slot==(sourceCount?2U:0U) && count==sourceCount && source==5);
             if(count) {assert(cache->tokens[0]==123);slot=5;cache->tokens[1]=456;}

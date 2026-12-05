@@ -167,9 +167,9 @@ __aicore__ inline void SendEp16Mem(const u::LocalSenderLaunchArgs& args,const Ep
     uint32_t nextSlot=0U;
     Ep16SourcePacketCache cache;cache.Init();
     trace.Mark(u::profile::LocalIssueBegin);
-    IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,args.rank,plan.segment.first,
-        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
     IssueEp16MemTasks<Ep16MemPhase::Direct>(args,routes,args.rank,plan.segment.first,
+        plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
+    IssueEp16MemTasks<Ep16MemPhase::FirstHop>(args,routes,args.rank,plan.segment.first,
         plan.sourceCount,sourceExperts,sourceTasks,w,epoch,io,nextSlot,trace,&cache);
     trace.Mark(u::profile::LocalIssueEnd);
     const uint32_t relayCount=PrepareEp16Relay(args,routes,plan.segment,w,epoch,trace);
