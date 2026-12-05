@@ -532,7 +532,8 @@ int main() {
 ''')
 
 
-def test_receiver_direct_payload_events_and_release(tmp_path):
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_receiver_direct_payload_events_and_release(tmp_path, pipelined):
     header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp').read_text()
     header = header[header.index('struct ReceiverDeviceIo {'):]
 
@@ -546,11 +547,14 @@ def test_receiver_direct_payload_events_and_release(tmp_path):
             end += 1
         return header[start:end]
 
+    receiver = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_ep16/receiver_engine.h').read_text()
+    begin = receiver.index('template<bool PrepareIdentity=true,class IO,class Trace,class Output>')
+    loop = receiver[begin:receiver.index('template<class IO,class Trace>\n', begin)]
     fields = header[header.index('{') + 1:header.index('    __aicore__ inline void Init(')]
     methods = '\n'.join(method(name) for name in (
         'Init', 'BeginTokens', 'Sample', 'SampleToVector', 'Acquire', 'Load',
         'WaitLoad', 'OutputDense', 'Record', 'Flush', 'Finish'))
-    run_cpp(tmp_path, r'''
+    run_cpp(tmp_path, '#define PIPELINED ' + ('true' if pipelined else 'false') + r'''
 #define __aicore__
 #define __gm__
 namespace AscendC {
@@ -558,7 +562,7 @@ enum class HardEvent { MTE3_MTE2,MTE2_MTE3,MTE2_V,V_MTE3,MTE3_V,MTE3_S,Count };
 constexpr unsigned events=unsigned(HardEvent::Count);
 struct Dma {uint8_t* dst;const uint8_t* src;unsigned bytes;};
 std::vector<Dma> input,output;
-unsigned inputDone=0,outputDone=0,sets[events]{},waits[events]{},peak[events]{};
+unsigned inputDone=0,outputDone=0,sets[events]{},waits[events]{},peak[events]{},outstandingPeak=0;
 bool owned[events][8]{},signaled[events][8]{};
 unsigned tickets[events][8]{};
 void Complete(std::vector<Dma>& queue,unsigned& done,unsigned until) {
@@ -579,6 +583,7 @@ struct TPipe {
 template<HardEvent E> void SetFlag(int id) {
     unsigned e=unsigned(E);assert(id>=0 && id<8 && owned[e][id] && !signaled[e][id]);
     signaled[e][id]=true;++sets[e];
+    if constexpr(E==HardEvent::MTE2_MTE3) outstandingPeak=std::max(outstandingPeak,unsigned(std::count(signaled[e],signaled[e]+8,true)));
     tickets[e][id]=E==HardEvent::MTE3_MTE2?output.size():input.size();
 }
 template<HardEvent E> void WaitFlag(int id) {
@@ -590,6 +595,9 @@ template<HardEvent E> void WaitFlag(int id) {
 }
 template<class T> struct LocalTensor {
     T* p;LocalTensor operator[](unsigned n) const {return {p+n};}
+    template<class U> LocalTensor<U> ReinterpretCast()const{return {reinterpret_cast<U*>(p)};}
+    T GetValue(unsigned i)const{return p[i];}
+    void SetValue(unsigned i,T v)const{p[i]=v;}
 };
 template<class T> struct GlobalTensor {
     T* p;void SetGlobalBuffer(T* ptr,unsigned) {p=ptr;}
@@ -618,18 +626,43 @@ template<AscendC::HardEvent E> void Sync() {
 namespace u=ep16;
 struct DispatchContext {uint8_t* expand_x;uint8_t* dynamic_scales;};
 void CopyOutGm(uint64_t dst,AscendC::LocalTensor<uint8_t> src,unsigned bytes) {
-    assert(AscendC::inputDone==AscendC::input.size());
+    for(unsigned i=AscendC::inputDone;i<AscendC::input.size();++i) {
+        const auto& pending=AscendC::input[i];
+        assert(src.p+bytes<=pending.dst || src.p>=pending.dst+pending.bytes);
+    }
     AscendC::output.push_back({reinterpret_cast<uint8_t*>(dst),src.p,bytes});
 }
 struct Device {
 ''' + fields + methods + r'''
+    void BeforeTail() {}
 };
+namespace deep_ep::ubx_ep16 {
+struct VectorEpoch;
+unsigned polls=0,readinessMode=0;
+template<class T>void PrepareReceiverTail(T,unsigned,unsigned,unsigned,unsigned){assert(false);}
+template<class IO>uint64_t CheckReceiverTasks(IO&,const ReceiverLaunchArgs&,
+    const AscendC::LocalTensor<uint8_t>&,const AscendC::LocalTensor<uint32_t>& pending,
+    unsigned count,unsigned,VectorEpoch*,const ReceiverUbLayout&) {
+    ++polls;uint64_t result=0;
+    for(unsigned i=0;i<count;++i)
+        if(!readinessMode || pending.GetValue(i)%3==0 || polls>3)result|=uint64_t(255)<<(8*i);
+    return result;
+}
+struct Output {
+    Device& io;unsigned Row(unsigned,unsigned row)const{return row;}
+    void operator()(unsigned,unsigned offset,unsigned count,const unsigned* rows)const {
+        assert(count==1);io.OutputDense(0,offset,count,rows);
+    }
+};
+''' + loop + r'''
+}
 int main() {
     using namespace AscendC;
-    for(unsigned tasks:{0U,1U,7U,8U,9U,17U}) {
-        input.clear();output.clear();inputDone=outputDone=0;
+    for(unsigned mode:{0U,1U})for(unsigned tasks:{0U,1U,3U,4U,7U,8U,9U,17U,127U,256U}) {
+        input.clear();output.clear();inputDone=outputDone=outstandingPeak=0;u::polls=0;u::readinessMode=mode;
         std::fill(sets,sets+events,0);std::fill(waits,waits+events,0);
-        std::vector<uint8_t> source(tasks*u::kSlotBytes),workspace(9*u::kSlotBytes,0xa5);
+        const u::ReceiverUbLayout layout(32,1);
+        std::vector<uint8_t> source(tasks*u::kSlotBytes),workspace(layout.bytes,0xa5);
         std::vector<uint8_t> hidden(tasks*u::kHiddenBytes+32,0xd3),scales(tasks*u::kScaleBytes+32,0xd3);
         auto expectedHidden=hidden,expectedScales=scales;
         for(unsigned t=0;t<tasks;++t) {
@@ -637,8 +670,8 @@ int main() {
             for(unsigned b=0;b<packed.size();++b)packed[b]=(t*37+b*13+17)%251;
             for(unsigned block=0;block<8;++block)
                 std::memcpy(source.data()+t*u::kSlotBytes+block*512,packed.data()+block*480,480);
-            std::memcpy(expectedHidden.data()+t*u::kHiddenBytes,packed.data(),u::kHiddenBytes);
-            std::memcpy(expectedScales.data()+t*u::kScaleBytes,packed.data()+u::kHiddenBytes,u::kScaleBytes);
+            std::memcpy(expectedHidden.data()+(tasks-1-t)*u::kHiddenBytes,packed.data(),u::kHiddenBytes);
+            std::memcpy(expectedScales.data()+(tasks-1-t)*u::kScaleBytes,packed.data()+u::kHiddenBytes,u::kScaleBytes);
         }
         TPipe pipe;DispatchContext ctx{hidden.data(),scales.data()};Device io{};
         io.workspace={workspace.data()};io.pipe=&pipe;io.ctx=&ctx;io.Init();io.BeginTokens();
@@ -650,13 +683,24 @@ int main() {
         assert(waits[unsigned(HardEvent::MTE2_V)]==1);
         assert(waits[unsigned(HardEvent::MTE2_MTE3)]==0);
         for(unsigned i=0;i<256;++i)assert(workspace[8*u::kSlotBytes+i]==0x7b);
-        for(unsigned t=0;t<tasks;++t) {
-            unsigned slot=t%8;io.Acquire(slot);
-            io.Load(uint64_t(source.data()+t*u::kSlotBytes),slot*u::kSlotBytes,slot);
-            assert(inputDone<input.size()); // No eager DMA in this model.
-            io.WaitLoad(slot);
-            assert(waits[unsigned(HardEvent::MTE2_MTE3)]==t+1);
-            io.OutputDense(0,slot*u::kSlotBytes,1,&t);io.Record(slot);
+        if constexpr(PIPELINED) {
+            auto pending=io.workspace[layout.pending].ReinterpretCast<uint32_t>();
+            auto directory=io.workspace[layout.directory].ReinterpretCast<uint32_t>();
+            for(unsigned t=0;t<tasks;++t) {
+                pending.SetValue(t,t);directory.SetValue(t*4,t);directory.SetValue(t*4+1,tasks-1-t);
+            }
+            u::ReceiverLaunchArgs args{};args.recvBuffer=uint64_t(source.data());args.bs=32;
+            u::CopyReceiverPayloads<false>(io,args,io.workspace,layout,tasks,u::NoSenderProfile{},0,nullptr,u::Output{io});
+            if(tasks>=4 && !mode)assert(outstandingPeak==4);
+        } else {
+            for(unsigned t=0;t<tasks;++t) {
+                unsigned slot=t%8;io.Acquire(slot);
+                io.Load(uint64_t(source.data()+t*u::kSlotBytes),slot*u::kSlotBytes,slot);
+                assert(inputDone<input.size());
+                io.WaitLoad(slot);
+                unsigned row=tasks-1-t;io.OutputDense(0,slot*u::kSlotBytes,1,&row);io.Record(slot);
+            }
+            if(tasks)assert(outstandingPeak==1);
         }
         if(tasks)assert(outputDone<output.size());
         io.Finish();

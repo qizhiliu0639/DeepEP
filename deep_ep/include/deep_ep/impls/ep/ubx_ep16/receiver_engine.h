@@ -126,16 +126,27 @@ __aicore__ inline void CopyReceiverPayloads(IO& io,const ReceiverLaunchArgs& a,
                     if(kReceiverSlotsPerGroup==1U) io.Acquire(slot);
                     io.Load(a.recvBuffer+uint64_t(input)*kSlotBytes,slot*kSlotBytes,channel);
                     trace.Mark(profile::ReceiverLoadIssued,input,slot,channel);
-                    io.WaitLoad(channel);
+                    if constexpr(PrepareIdentity || kReceiverSlotsPerGroup>1U) io.WaitLoad(channel);
                     if constexpr (PrepareIdentity) {
                         const uint32_t source=directory.GetValue(record+2U);
                         const uint32_t topk=directory.GetValue(record+3U);
                         PrepareReceiverTail(w[slot*kSlotBytes],source/a.bs,source%a.bs,topk,
                             a.rank*kExpertsPerRank+expert);
                     }
-                    if(kReceiverSlotsPerGroup==1U) {
+                    if constexpr(kReceiverSlotsPerGroup==1U && PrepareIdentity) {
                         output(issued+index,slot*kSlotBytes,1U,rows+index);
                         io.Record(slot);
+                    }
+                }
+                if constexpr(!PrepareIdentity && kReceiverSlotsPerGroup==1U) {
+                    static_assert(kReceiverBatchRows<=kReceiverLoadChannels &&
+                        kReceiverLoadChannels<=kReceiverSlots,"ready batch needs distinct payload slots");
+                    // All ready loads in this batch are queued; keep per-token output and reuse events.
+                    for(uint32_t index=0U;index<n;++index) {
+                        const uint32_t channel=(issued+index)%kReceiverLoadChannels;
+                        io.WaitLoad(channel);
+                        output(issued+index,channel*kSlotBytes,1U,rows+index);
+                        io.Record(channel);
                     }
                 }
                 if(kReceiverSlotsPerGroup>1U) {
