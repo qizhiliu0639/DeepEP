@@ -44,6 +44,16 @@ int main() {
             ++coverage[ep16::ReceiverSource(core)][e];
     }
     assert(senders==24 && idle==0);
+    for(unsigned rank=0;rank<16;++rank) {
+        unsigned local=0,paired=0;
+        for(unsigned core=0;core<56;++core) {
+            auto role=ep16::RoutePublisherRole(rank,core);
+            if(role==ep16::RoutePublishRole::Local){++local;assert(core==24+rank);}
+            if(role==ep16::RoutePublishRole::Paired){++paired;assert(core==24+(rank^2));}
+            if(core<24 || core>=40)assert(role==ep16::RoutePublishRole::None);
+        }
+        assert(local==1 && paired==1);
+    }
     for(auto& source:coverage) for(auto n:source) assert(n==1);
     for(unsigned rank=0;rank<16;++rank) for(unsigned source=0;source<16;++source) {
         auto owner=ep16::RouteOwner(rank,source);
@@ -423,7 +433,7 @@ namespace deep_ep::ubx_ep16 {
 template<AscendC::HardEvent E> void Sync() {
     if constexpr(E==AscendC::HardEvent::V_MTE3) vectorReady=true;
     if constexpr(E==AscendC::HardEvent::MTE3_S) {
-        assert(pending.size()==2);
+        assert(pending.size()==1);
         for(auto copy:pending)std::memcpy(reinterpret_cast<void*>(copy.address),copy.source,copy.bytes);
         pending.clear();++drains;
     }
@@ -457,10 +467,16 @@ int main() {
         std::vector<uint32_t> scratch(bytes/4,0xdeadbeef),local(bytes/4,0xabcdef),peer(bytes/4,0x123456);
         u::VectorEpoch epoch{epochValue};u::NoSenderProfile trace;
         reads=readBytes=drains=0;vectorReady=false;
-        PublishLocalRoute(uint64_t(input.data()),uint64_t(local.data()),uint64_t(peer.data()),bs,
+        PublishLocalRoute(uint64_t(input.data()),uint64_t(local.data()),bs,
             {reinterpret_cast<uint8_t*>(scratch.data())},epoch,trace);
         assert(pending.empty() && drains==1 && reads==2);
-        assert(readBytes==bs*32 && epoch.copies==fragments && local==peer);
+        // Independent lower core, private workspace, same epoch and immutable input.
+        auto pairScratch=scratch;
+        u::VectorEpoch pairEpoch{epochValue};
+        PublishLocalRoute(uint64_t(input.data()),uint64_t(peer.data()),bs,
+            {reinterpret_cast<uint8_t*>(pairScratch.data())},pairEpoch,trace);
+        assert(pending.empty() && drains==2 && reads==4);
+        assert(readBytes==bs*64 && epoch.copies==fragments && pairEpoch.copies==fragments && local==peer);
         for(unsigned f=0;f<fragments;++f) {
             for(unsigned i=0;i<120;++i) {
                 unsigned original=f*120+i;

@@ -51,11 +51,20 @@ __aicore__ inline void PrepareDenseCount(IO& io,const ReceiverLaunchArgs& a,
     const AscendC::LocalTensor<uint8_t>& w,const ReceiverUbLayout& layout,
     uint32_t source,VectorEpoch& epoch,Trace trace) {
     trace.Mark(profile::ReceiverEncodeBegin,source);
-    CountSource<true>(w,a.bs,a.rank,0U,0U,layout,kDenseUbMatches);
-    trace.Mark(profile::ReceiverEncodeEnd,source);
-    if(!PublishCount) return;
     const uint32_t lane=source%kRanksPerServer;
     const uint64_t plan=DenseGroupPlan(a,source/kRanksPerServer);
+    if constexpr(PublishCount) {
+        CountSource<true>(w,a.bs,a.rank,0U,0U,layout,kDenseUbMatches);
+    } else {
+        CollectSourceMatches(w,a.bs,a.rank,kDenseUbMatches);
+    }
+    trace.Mark(profile::ReceiverEncodeEnd,source);
+    if constexpr(!PublishCount) {
+        // The lower directory consumes counts too: read its upper sibling's complete table.
+        WaitDenseReady(io,plan+kDenseCountReady+lane*32U,32U,w,epoch);
+        io.ReadVector(plan+lane*kDenseStatsStride*4U,layout.work,kDenseStatsStride*4U);
+        return;
+    }
     trace.Mark(profile::ReceiverCountPublishBegin);
     io.VectorToMte3();
     io.Write(plan+lane*kDenseStatsStride*4U,layout.work,kDenseStatsStride*4U);
@@ -124,7 +133,7 @@ __aicore__ inline void PublishDenseGroup(IO& io,const ReceiverLaunchArgs& a,
     trace.Mark(profile::ReceiverStatsPrefixEnd);
     trace.Mark(profile::ReceiverPrefixPublishBegin);
     io.VectorToMte3();
-    io.Write(plan+kDensePrefixes,kDenseUbPrefixes,kDensePrefixBytes);
+    io.WritePlanPart(plan+kDensePrefixes,kDenseUbPrefixes,kDensePrefixBytes);
     trace.Mark(profile::ReceiverPrefixPublishEnd);
 }
 
@@ -152,7 +161,8 @@ __aicore__ inline void PublishDenseOutput(IO& io,const ReceiverLaunchArgs& a,
     for(uint32_t word=kExpertsPerRank+1U;word<(sizeof(DispatchOutputSegment)-16U)/4U;++word)
         prefix.SetValue(word,0U);
     const uint64_t plan=ReceiverEpochAddress(a);
-    io.Write(plan+kDenseGroupBases,kDenseUbBases,kServers*kDenseGroupBasesBytes);
+    io.WritePlanPart(plan+kDenseGroupBases,kDenseUbBases,kServers*kDenseGroupBasesBytes);
+    io.FinishPlanWrites();
     if(rows<=a.capacityRows) {
         trace.Mark(profile::ReceiverSegmentPublishBegin);
         io.Write(a.outputSegments,kDenseUbControl,sizeof(DispatchOutputSegment));
@@ -166,10 +176,12 @@ __aicore__ inline bool ReadDensePlan(IO& io,const AscendC::LocalTensor<uint8_t>&
     uint32_t source,uint32_t* rows,VectorEpoch& epoch,const ReceiverLaunchArgs& a) {
     const uint32_t group=source/kRanksPerServer,lane=source%kRanksPerServer;
     WaitDenseReady(io,ReceiverEpochAddress(a)+kDenseGlobalReady,32U,w,epoch);
-    io.Read(ReceiverEpochAddress(a)+kDenseGroupBases+group*kDenseGroupBasesBytes,kDenseUbBases,kDenseGroupBasesBytes);
+    io.ReadPlanPair(ReceiverEpochAddress(a)+kDenseGroupBases+group*kDenseGroupBasesBytes,
+        kDenseUbBases,kDenseGroupBasesBytes,
+        DenseGroupPlan(a,group)+kDensePrefixes+lane*kDenseStatsStride*4U,
+        kDenseUbPrefixes,kDenseStatsStride*4U);
     const auto groupBases=w[kDenseUbBases].ReinterpretCast<uint32_t>();
     if(groupBases.GetValue(kExpertsPerRank)>a.capacityRows) return false;
-    io.Read(DenseGroupPlan(a,group)+kDensePrefixes+lane*kDenseStatsStride*4U,kDenseUbPrefixes,kDenseStatsStride*4U);
     const auto sourcePrefix=w[kDenseUbPrefixes].ReinterpretCast<uint32_t>();
     for(uint32_t expert=0U;expert<kExpertsPerRank;++expert)
         rows[expert]=groupBases.GetValue(expert)+sourcePrefix.GetValue(expert);

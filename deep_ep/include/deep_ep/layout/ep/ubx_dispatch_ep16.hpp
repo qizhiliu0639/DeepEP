@@ -22,6 +22,12 @@ __aicore__ constexpr Ep16Segment Ep16TokenSegment(uint32_t bs,uint32_t worker) {
 __aicore__ constexpr uint32_t RouteOwner(uint32_t rank,uint32_t source) {
     return ((rank^source)&kRelayPairedRankBit)?source^kRelayPairedRankBit:source;
 }
+// Two distinct lower receivers publish one destination each; never use sender/upper cores.
+enum class RoutePublishRole { None,Local,Paired };
+__aicore__ constexpr RoutePublishRole RoutePublisherRole(uint32_t rank,uint32_t core) {
+    return core==24U+rank?RoutePublishRole::Local:
+        core==24U+(rank^kRelayPairedRankBit)?RoutePublishRole::Paired:RoutePublishRole::None;
+}
 struct BankLayout {
     uint32_t bs;
     uint64_t recv,localRoutes,mirror,plan,descriptor,end;

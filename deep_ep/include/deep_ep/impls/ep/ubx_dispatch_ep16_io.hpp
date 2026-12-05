@@ -174,7 +174,7 @@ __aicore__ inline void CopyLocalRouteBlocks(uint64_t address,const AscendC::Loca
         AscendC::DataCopyPadExtParams<uint8_t>{false,0U,0U,0U});
 }
 template<class Trace>
-__aicore__ inline void PublishLocalRoute(uint64_t input,uint64_t localTarget,uint64_t pairedTarget,uint32_t bs,
+__aicore__ inline void PublishLocalRoute(uint64_t input,uint64_t target,uint32_t bs,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace trace) {
     trace.Mark(u::profile::LocalRoutePublishBegin);
     const uint32_t count=u::LocalRouteFragmentCount(bs),tail=u::LocalRouteTailBytes(bs);
@@ -189,10 +189,8 @@ __aicore__ inline void PublishLocalRoute(uint64_t input,uint64_t localTarget,uin
         epoch.Copy(w[fragment*u::kLocalRouteFragmentBytes+u::kLocalRouteFragmentDataBytes]
             .ReinterpretCast<uint32_t>(),8U);
     u::Sync<AscendC::HardEvent::V_MTE3>();
-    // Both MTE3 writes consume this same immutable fragmented route.
-    CopyRouteOut(localTarget,w,u::LocalRouteCopySlotBytes(bs));
-    CopyRouteOut(pairedTarget,w,u::LocalRouteCopySlotBytes(bs));
-    // Drain both destinations before the receiver reuses its route workspace.
+    CopyRouteOut(target,w,u::LocalRouteCopySlotBytes(bs));
+    // The other lower core publishes its own destination from a separate UB image.
     u::Sync<AscendC::HardEvent::MTE3_S>();
     trace.Mark(u::profile::LocalRoutePublishEnd);
 }
@@ -301,6 +299,19 @@ struct ReceiverDeviceIo {
     __aicore__ inline void Mte2ToVector() { u::Sync<AscendC::HardEvent::MTE2_V>(); }
     __aicore__ inline void Read(uint64_t address,uint32_t offset,uint32_t bytes) { ReadGm(address,workspace[offset],bytes); }
     __aicore__ inline void ReadVector(uint64_t address,uint32_t offset,uint32_t bytes) { ReadGmVector(address,workspace[offset],bytes); }
+    __aicore__ inline void ReadPlanPair(uint64_t bases,uint32_t basesOffset,uint32_t basesBytes,
+        uint64_t prefix,uint32_t prefixOffset,uint32_t prefixBytes) {
+        u::Sync<AscendC::HardEvent::S_MTE2>();
+        CopyInGm(bases,workspace[basesOffset],basesBytes);
+        CopyInGm(prefix,workspace[prefixOffset],prefixBytes);
+        u::Sync<AscendC::HardEvent::MTE2_S>();
+    }
+    __aicore__ inline void WritePlanPart(uint64_t address,uint32_t offset,uint32_t bytes) {
+        u::Sync<AscendC::HardEvent::S_MTE3>();
+        CopyOutGm(address,workspace[offset],bytes);
+    }
+    __aicore__ inline void FinishPlanWrites() { u::Sync<AscendC::HardEvent::MTE3_S>(); }
+
     __aicore__ inline void Write(uint64_t address,uint32_t offset,uint32_t bytes) {
         if (address == uint64_t(ctx->view.local_ptr()) + mem->descriptor) {
             // Product statistics are not consumed by the receiver pipeline.

@@ -35,12 +35,12 @@ __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     } else {
         const uint32_t source=u::ReceiverSource(core);
         const bool upper=core>=u::kUpperReceiverBegin;
-        // DeepEP routes are ordinary input tensors, not IPC allocations. Publish
-        // epoch-protected copies locally and to the pair before either side waits.
-        if(!upper && source==(rank^u::kRelayPairedRankBit)) {
-            PublishLocalRoute(uint64_t(ctx.expert_ids),local+mem.LocalRoute(rank),
-                uint64_t(ctx.view.peer_ptr(rank^u::kRelayPairedRankBit))+mem.LocalRoute(rank),
-                mem.bs,w,epoch,trace);
+        // Each lower publisher owns one destination and one private UB route image.
+        const auto publish=u::RoutePublisherRole(rank,core);
+        if(publish!=u::RoutePublishRole::None) {
+            const uint64_t target=publish==u::RoutePublishRole::Local?local+mem.LocalRoute(rank):
+                uint64_t(ctx.view.peer_ptr(rank^u::kRelayPairedRankBit))+mem.LocalRoute(rank);
+            PublishLocalRoute(uint64_t(ctx.expert_ids),target,mem.bs,w,epoch,trace);
         }
         const uint64_t owner=uint64_t(ctx.view.peer_ptr(u::RouteOwner(rank,source)));
         // Own-rank routes remain live in the input tensor for this launch.

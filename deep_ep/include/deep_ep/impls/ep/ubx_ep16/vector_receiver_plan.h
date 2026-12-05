@@ -70,6 +70,37 @@ __aicore__ inline void CountSource(const AscendC::LocalTensor<uint8_t>& w,uint32
     }
     Barrier();
 }
+// Lower receivers still need the complete stable match list, but reuse upper counts.
+__aicore__ inline void CollectSourceMatches(const AscendC::LocalTensor<uint8_t>& w,
+    uint32_t bs,uint32_t rank,uint32_t matchesOffset) {
+    auto* input=reinterpret_cast<__ubuf__ uint32_t*>(w[kRoutes].GetPhyAddr());
+    auto* output=reinterpret_cast<__ubuf__ uint32_t*>(w[matchesOffset].GetPhyAddr());
+    const uint32_t lo=rank*kChannels;
+    __VEC_SCOPE__ {
+        namespace R=AscendC::MicroAPI;
+        auto all=R::CreateMask<uint32_t>();
+        R::RegTensor<int32_t> lane;
+        R::RegTensor<uint32_t> expert,local,position,encoded,compact;
+        R::MaskReg lower,upper,match;
+        R::UnalignRegForStore append;
+        R::Arange(lane,0);
+        R::ClearSpr<AscendC::SpecialPurposeReg::AR>();
+        for(uint16_t batch=0U;batch<bs/8U;++batch) {
+            R::DataCopy(expert,input+batch*64U);
+            R::Compares<uint32_t,AscendC::CMPMODE::GE>(lower,expert,lo,all);
+            R::Compares<uint32_t,AscendC::CMPMODE::LT>(upper,expert,lo+kChannels,all);
+            R::And(match,lower,upper,all);
+            R::Adds(local,expert,0U-lo,all);
+            R::Adds(position,reinterpret_cast<R::RegTensor<uint32_t>&>(lane),batch*64U,all);
+            R::ShiftLefts(encoded,local,int16_t(kEncodedRouteShift),all);
+            R::Add(encoded,encoded,position,all);
+            R::Squeeze<uint32_t,R::GatherMaskMode::STORE_REG>(compact,encoded,match);
+            R::StoreUnAlign(output,compact,append);
+        }
+        R::StoreUnAlignPost(output,append);
+    }
+    Barrier();
+}
 // Squeeze稳定压紧top-k位置；追加缓冲独占layout.slots，目录生成前完成全部Vector存取。
 __aicore__ inline void CompactSource(const AscendC::LocalTensor<uint8_t>& w,uint32_t bs,uint32_t expert,
     uint32_t sourceOffset,const ReceiverUbLayout& layout) {
