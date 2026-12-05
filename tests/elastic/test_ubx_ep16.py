@@ -591,13 +591,18 @@ template<HardEvent E> void WaitFlag(int id) {
 template<class T> struct LocalTensor {
     T* p;LocalTensor operator[](unsigned n) const {return {p+n};}
 };
+enum class CacheMode {CACHE_MODE_DISABLE=0,CACHE_MODE_NORMAL=1};
 template<class T> struct GlobalTensor {
-    T* p;void SetGlobalBuffer(T* ptr,unsigned) {p=ptr;}
+    T* p;CacheMode cache=CacheMode::CACHE_MODE_NORMAL;
+    void SetGlobalBuffer(T* ptr,unsigned) {p=ptr;}
+    void SetL2CacheHint(CacheMode value) {cache=value;}
 };
 struct DataCopyExtParams {uint16_t count;unsigned bytes,srcStride,dstStride,reserved;};
 template<class T> struct DataCopyPadExtParams {bool pad;unsigned left,right;T value;};
 void DataCopyPad(LocalTensor<uint8_t> dst,GlobalTensor<uint8_t> src,DataCopyExtParams p,
                  DataCopyPadExtParams<uint8_t>) {
+    const bool flagSample=p.count==8 && p.bytes==32 && p.srcStride==480;
+    assert(src.cache==(flagSample?CacheMode::CACHE_MODE_DISABLE:CacheMode::CACHE_MODE_NORMAL));
     // Overwriting a UB slot before its output completes is an error, even if values happen to match.
     for(unsigned i=0;i<p.count;++i) {
         auto* target=dst.p+i*((p.bytes+31)/32*32+p.dstStride*32);
