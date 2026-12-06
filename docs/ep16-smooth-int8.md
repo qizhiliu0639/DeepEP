@@ -17,7 +17,7 @@ event.current_stream_wait()
 
 逐专家模式在 Sender/Relay 传 BF16，直接写入 `(expert, source, q)` 紧凑槽，不做 Rank 去重；每 token 最多一份 BF16 FirstHop。Receiver 从 count 直接生成本核任务，按专家连续段驻留 Smooth 表，8-task 批量检查完整 16 片 Epoch Flag，不再扫描全部源 Token 头。共享模式仍每 token 量化一次、发送 INT8。
 
-本卡 24 个专家在 32 核分段下可能被切开，Smooth 读取不是固定 24 次，单次完整遍历的非空连续分段最多 55 个。跨专家合批候选遇到 partial-ready 时可能重新切换专家，不承诺总读取次数仍低于该上界。量化结果与 scale 使用两个独立输出槽及各槽事件保护，轮换提交输出；abs-max scratch 与输出 scale 隔离。源数据读取与量化仍是单 scratch，不声称全部接收流水均已重叠。
+本卡 24 个专家在 32 核分段下可能被切开，Smooth 读取不是固定 24 次，单次完整遍历的非空连续分段最多 55 个。跨专家合批候选遇到 partial-ready 时可能重新切换专家，不承诺总读取次数仍低于该上界。量化结果与 scale 使用两个独立输出槽及各槽事件保护，轮换提交输出；abs-max scratch 与输出 scale 隔离。原始 BF16 数据使用双槽，在同专家就绪段内预取；乘积 work 与 coeff 仍各一份。q/scale 均由 Vector 写出并由 MTE3_V 回执保护，不声称全部接收流水均已重叠。
 
 数值规则与 PR74 固定版本一致：`y=float32(x)*smooth`，`m=max(abs(y))`，`alpha=float32(127/m)`，`scale=float32(1/alpha)`，`q=RINT(y*alpha)` 后经 INT32→FP16→INT8。`m<=0` 时 q/scale 为零。有限输入也可能使中间乘积或 alpha 溢出；本适配未新增与 PR 不同的非有限转换规则，该范围不属于已验证数值域。
 
@@ -40,12 +40,10 @@ event.current_stream_wait()
 
 CPU 测试执行实际量化 helper、stable q/header/mirror 规划、完整 Source/Relay 循环、事件与槽复用模型、prefix/task 映射和 4 B scale 写回，并覆盖 Python/native 接线与 ST 参数。这些不代替 CANN 编译或硬件正确性，也不能据此宣称目标 API、DMA 可见性、4 B tail 或性能已在实机通过。
 
-实现与维护规格见 [设计文档](specs/2026-12-06-ep16-smooth-int8.md)。数值参考：[PR74](https://github.com/lueelu/DeepEP/pull/74)，固定 `55f7bf493ad85f19a3a8793b4dfc81d01ea40205`；本分支是 **收端专家驻留量化** 试验版，直接父版为旧收端试验 `8c1e35f`，沿用 `468f7ad` 的已保留优化。未移植 PR 的 4×4 transport 或 Combine 协议。
+实现与维护规格见 [设计文档](specs/2026-12-06-ep16-smooth-int8.md)。数值参考：[PR74](https://github.com/lueelu/DeepEP/pull/74)，固定 `55f7bf493ad85f19a3a8793b4dfc81d01ea40205`；本分支是 **收端专家驻留量化** 试验版，直接父版为 Probe `2b54994`，融合已独立测试的 Quant `a7289bac`，沿用 `468f7ad` 的已保留优化。未移植 PR 的 4×4 transport 或 Combine 协议。
 
 两路线对照与实现边界见 [比较说明](ep16-smooth-route-comparison.md)。
 
 新版本的布局、完整 16 片探测及双输出槽依赖见 [紧凑槽规格](specs/2026-12-06-ep16-smooth-compact-receiver.md)。旧 R1/R2/分桶版的硬件结果不作为本版结果；本版必须独立构建、JIT 与实机验收。
 
-当前候选在紧凑槽基础上增加 Sender 两级预取，并仅初始化本核 Source 会使用的包槽。初始化后 BF16 包由 Scalar/MTE2 产生，保留 MTE2→MTE3 与 MTE3→Scalar 复用保护；不再逐 Token 建立 Vector→MTE3 就绪事件。具体依赖与测试顺序见 [Sender 融合规格](specs/2026-12-06-ep16-compact-sender-fusion.md)。这不代表已获得硬件流水收益。
-
-本候选将本核 pending 表按 8-task 扫描一轮，再按原行序消费 Ready 队列，使 Probe 可跨专家合批；保留完整 16 片 Epoch 校验及量化/输出槽事件。Resident 使用异步 CopyIn 后的 MTE2_V 依赖。代价是首个 Ready 处理可能后移、部分就绪可能增加专家重载，收益需实测。
+当前候选保留 Sender 两级预取，并将整核 pending 的 8-task Probe 与同专家 Ready 段内的双 raw 量化流水融合。专家切换时没有未消费 raw load；异步 metadata 与原 entry 尾部完成依赖保持。量化数值指令和 barrier 与独立 Quant 包相同，本包不含16/40核配比或额外微优化。字段、依赖和验证顺序见 [融合规格](specs/2026-12-06-smooth-probe-quant-fused.md)。
