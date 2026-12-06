@@ -39,8 +39,10 @@ int main(){
  }
  Session p;p.pin_combine_ep16_path(0,0);bool bad=false;
  try{p.pin_combine_ep16_path(1,24);}catch(const std::runtime_error&){bad=true;}assert(bad);
- for(auto path:{0U,1U,2U})for(auto cores:{0U,24U,28U,56U}){
-  if((path==0&&cores==0)||(path==1&&(cores==24||cores==28)))continue;
+ Session g;g.pin_combine_ep16_path(2,24);g.pin_combine_ep16_path(2,24);bad=false;
+ try{g.pin_combine_ep16_path(1,24);}catch(const std::runtime_error&){bad=true;}assert(bad);
+ for(auto path:{0U,1U,2U,3U})for(auto cores:{0U,24U,28U,56U}){
+  if((path==0&&cores==0)||(path==1&&(cores==24||cores==28))||(path==2&&cores==24))continue;
   Session s;bool invalid=false;try{s.pin_combine_ep16_path(path,cores);}catch(const std::invalid_argument&){invalid=true;}assert(invalid);
  }
 }
@@ -57,7 +59,7 @@ def test_direct_python_selector(monkeypatch):
     ns={'os':os};exec(compile(ast.Module(body=funcs,type_ignores=[]),'<production-selector>','exec'),ns)
     monkeypatch.delenv('DEEPEP_UBX_EP16_COMBINE_PATH',raising=False)
     assert ns['_parse_ep16_combine_path']()=='pair'
-    for value,expected in [('direct','direct'),(' pair ','pair'),('DIRECT','direct')]:
+    for value,expected in [('direct','direct'),(' pair ','pair'),('DIRECT','direct'),('group4','group4')]:
         monkeypatch.setenv('DEEPEP_UBX_EP16_COMBINE_PATH',value)
         assert ns['_parse_ep16_combine_path']()==expected
     for value in ('','v1','unknown'):

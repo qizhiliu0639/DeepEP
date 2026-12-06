@@ -25,6 +25,7 @@
 #include "kernels/ep/dispatch.hpp"
 #include "kernels/ep/combine_ep16.hpp"
 #include "kernels/ep/combine_ep16_direct.hpp"
+#include "kernels/ep/combine_ep16_group4.hpp"
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -408,6 +409,9 @@ void bind_low_latency(py::module_& module)
         const bool has_source_plan = has_tensor("ubx_source_plan");
         const bool has_pair_plan = has_tensor("ubx_pair_plan");
         const bool emit_combine_meta = has_row_meta || has_source_plan || has_pair_plan;
+        const bool emit_group4_meta = has_tensor("ubx_group4_routes");
+        if(emit_group4_meta && !emit_combine_meta)
+            throw std::invalid_argument("Group4 metadata requires the complete EP16 metadata ABI");
         void* ubx_row_meta_out = nullptr;
         void* ubx_source_plan_out = nullptr;
         void* ubx_pair_plan_out = nullptr;
@@ -441,7 +445,7 @@ void bind_low_latency(py::module_& module)
             int64_t(session.capacity()), shmemx_get_ffts_config(),
             session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
             int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
-            int(group), fp8, dedup, session.ll_rdma(), emit_combine_meta,
+            int(group), fp8, dedup, session.ll_rdma(), emit_combine_meta, emit_group4_meta,
             reinterpret_cast<void*>(stream_address));
     });
     module.def("combine_ep16_ubx", [](Session& session, py::dict tensors, int b, int h, int k, int e,
@@ -501,7 +505,8 @@ void bind_low_latency(py::module_& module)
             int(cores), int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), combine_mode, optimization_mask,
             reinterpret_cast<void*>(stream_address));
     });
-    module.def("combine_ep16_direct_ubx", [](Session& session, py::dict tensors, int b, int h, int k, int e,
+    auto bind_direct = [&](const char* name, bool group4) {
+    module.def(name, [group4](Session& session, py::dict tensors, int b, int h, int k, int e,
                                       int capacity, int capacity_rows, const std::string& dtype,
                                       int combine_mode, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
@@ -517,7 +522,7 @@ void bind_low_latency(py::module_& module)
         if (dtype != "bfloat16") {
             throw std::invalid_argument("UBX EP16 Combine supports bfloat16 expert output only");
         }
-        if(combine_mode!=1)throw std::invalid_argument("Direct Combine requires FP32 mode v1");
+        if(combine_mode!=(group4?2:1))throw std::invalid_argument("Group4 requires v2; Direct requires v1");
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
             b <= 0 || capacity < b || capacity_rows <= 0) {
             throw std::invalid_argument("Invalid UBX EP16 Combine capacity, workspace or stream");
@@ -546,15 +551,24 @@ void bind_low_latency(py::module_& module)
         void* source_weights = get("source_weights", {b, k}, "float32");
         void* y_out = get("output", {b, h}, dtype.c_str());
         const uint32_t send_cores=deep_ep::combine_ep16_direct_send_cores();
-        session.pin_combine_ep16_path(1U,send_cores);
+        if(group4 && send_cores!=24U)throw std::invalid_argument("Group4 uses 24 send,16 group,16 final cores");
+        void* source_routes=group4?get("source_routes",{b,k},"int32"):nullptr;
+        session.pin_combine_ep16_path(group4?2U:1U,send_cores);
         session.workspace();
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
-        deep_ep::launch_combine_ep16_direct(expert_out,send_counts,ubx_row_meta,ubx_source_plan,
+        if(group4){
+            deep_ep::launch_combine_ep16_group4(expert_out,send_counts,ubx_row_meta,source_routes,
+                source_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
+                int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),reinterpret_cast<void*>(stream_address));
+        }else deep_ep::launch_combine_ep16_direct(expert_out,send_counts,ubx_row_meta,ubx_source_plan,
             source_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
             int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),send_cores,
             reinterpret_cast<void*>(stream_address));
     });
+    };
+    bind_direct("combine_ep16_direct_ubx",false);
+    bind_direct("combine_ep16_group4_ubx",true);
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.ll_rdma()) throw std::invalid_argument("Native UBX RDMA Session is Dispatch-only; Combine cannot share its QP state");

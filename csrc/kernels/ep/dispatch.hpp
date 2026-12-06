@@ -101,7 +101,7 @@ static void launch_dispatch(
     const int& num_hidden_bytes, const int& num_topk,
     const int& num_experts, const int& num_vec_cores, const int& num_ub_bytes,
     const int& num_ranks_per_group, const bool& prequantized,
-    const bool& dedup, const bool& rdma, const bool& emit_combine_meta,
+    const bool& dedup, const bool& rdma, const bool& emit_combine_meta, const bool& emit_group4_meta,
     void* stream) {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
@@ -154,6 +154,10 @@ static void __instantiate_kernel() {{
     source += "SK_BIND(dispatch_jit, 0, dispatch_jit_sk0, dispatch_jit_sk1, dispatch_jit_sk2, dispatch_jit_sk3);\n";
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
+    if(emit_group4_meta){
+        EP_HOST_ASSERT(num_ranks==16 && emit_combine_meta);
+        options.extra_bisheng_flags.emplace_back("-DDEEPEP_UBX_EP16_GROUP4_META=1");
+    }
     const auto kernel = jit->compile("dispatch", source, options);
 
     // Launch. One explicit parameter per kernel argument.

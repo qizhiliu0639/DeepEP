@@ -2,6 +2,9 @@
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_io.hpp>
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/zero_receiver_plan.h>
+#ifdef DEEPEP_UBX_EP16_GROUP4_META
+#include <deep_ep/impls/ep/ubx_ep16/group4_plan.h>
+#endif
 namespace deep_ep::ubx_dispatch_ep16 {
 constexpr uint32_t kZeroReceiverUbBytes=u::ZeroReceiverUbLayout::bytes;
 template<bool kEmitCombineMeta=false>
@@ -65,8 +68,14 @@ struct ZeroReceiverPayloadIo {
             EP_DEVICE_ASSERT(version==u::zero::kCombineMetaVersion && srcRank==source &&
                              tokenId<bs && reserved==0U && localExpert<u::zero::kExpertsPerRankEp16);
             uint32_t matchedK=u::zero::kTopKEp16,matchCount=0U;
+#ifdef DEEPEP_UBX_EP16_GROUP4_META
+            uint32_t experts[8];
+#endif
             for(uint32_t p=0U;p<4U;++p) {
                 const uint32_t pair=trailerSrc.GetValue(1U+p);
+#ifdef DEEPEP_UBX_EP16_GROUP4_META
+                experts[2U*p]=pair&0xFFFFU;experts[2U*p+1U]=pair>>16U;
+#endif
                 if((pair&0xFFFFU)==expert) {matchedK=2U*p;++matchCount;}
                 if((pair>>16U)==expert) {matchedK=2U*p+1U;++matchCount;}
             }
@@ -80,9 +89,16 @@ struct ZeroReceiverPayloadIo {
             metaDst.SetValue(2U,matchedK);
             metaDst.SetValue(3U,weightBits);
             metaDst.SetValue(4U,expert);
+#ifdef DEEPEP_UBX_EP16_GROUP4_META
+            const auto groupPlan=u::group4::Build(experts);
+            metaDst.SetValue(5U,groupPlan.masks);
+            metaDst.SetValue(6U,groupPlan.lanes);
+            metaDst.SetValue(7U,u::group4::kSignature);
+#else
             metaDst.SetValue(5U,0U);
             metaDst.SetValue(6U,0U);
             metaDst.SetValue(7U,0U);
+#endif
         }
         // Release UB read ownership before the next batch's MTE2 loads can reuse any of these slots.
         u::Sync<AscendC::HardEvent::S_MTE2>();

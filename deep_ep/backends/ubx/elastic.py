@@ -10,8 +10,8 @@ from ...utils.event import EventHandle, EventOverlap
 
 def _parse_ep16_combine_path():
     value = os.environ.get("DEEPEP_UBX_EP16_COMBINE_PATH", "pair").strip().lower()
-    if value not in ("pair", "direct"):
-        raise ValueError("DEEPEP_UBX_EP16_COMBINE_PATH must be pair or direct")
+    if value not in ("pair", "direct", "group4"):
+        raise ValueError("DEEPEP_UBX_EP16_COMBINE_PATH must be pair, direct or group4")
     return value
 
 
@@ -99,14 +99,20 @@ def combine(
     dtype = str(x.dtype).removeprefix("torch.")
     use_ep16_mte = (
         runtime.world_size == 16
-        and getattr(handle, "ubx_combine_meta_version", 0) == 1
+        and getattr(handle, "ubx_combine_meta_version", 0) in (1, 2)
     )
     if use_ep16_mte:
         if x.dtype != torch.bfloat16:
             raise ValueError("UBX EP16 Combine supports bfloat16 expert output only")
         combine_mode = _parse_ep16_combine_mode()
-        direct = _parse_ep16_combine_path() == "direct"
-        if direct and combine_mode != 1:
+        path = _parse_ep16_combine_path()
+        group4 = path == "group4"
+        direct = path in ("direct", "group4")
+        if getattr(handle, "ubx_combine_meta_version", 0) != (2 if group4 else 1):
+            raise ValueError("Combine path does not match the Dispatch metadata ABI")
+        if group4 and (combine_mode != 2 or getattr(handle, "ubx_group4_routes", None) is None):
+            raise ValueError("Group4 requires experimental BF16 mode v2 and owned Dispatch routes")
+        if direct and not group4 and combine_mode != 1:
             raise ValueError("Direct Combine requires FP32 mode v1")
         if direct and getattr(handle, "ubx_direct_weights", None) is None:
             raise ValueError("Direct Combine requires a Dispatch handle with an owned weight snapshot")
@@ -137,13 +143,17 @@ def combine(
                     if direct:
                         tensors.pop("ubx_pair_plan")
                         tensors["source_weights"] = handle.ubx_direct_weights
+                        if group4:
+                            tensors["source_routes"] = handle.ubx_group4_routes
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):
                         if not isinstance(value, torch.Tensor):
                             raise ValueError("UBX EP16 Combine handle is missing a required metadata tensor")
                         value.record_stream(runtime.stream)
-                    launch = native.combine_ep16_direct_ubx if direct else native.combine_ep16_ubx
+                    launch = native.combine_ep16_group4_ubx if group4 else (
+                        native.combine_ep16_direct_ubx if direct else native.combine_ep16_ubx
+                    )
                     launch(
                         runtime.native, tensors, b, h, k, e,
                         handle.num_max_tokens_per_rank, capacity_rows, dtype, combine_mode,

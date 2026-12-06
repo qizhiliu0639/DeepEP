@@ -545,8 +545,12 @@ class ElasticBuffer:
                         tensors["ubx_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
                         tensors["ubx_pair_plan"] = torch.empty((b,), dtype=torch.uint8, device=hidden.device)
                         from ..ubx.elastic import _parse_ep16_combine_path
-                        if _parse_ep16_combine_path() == "direct":
+                        if _parse_ep16_combine_path() in ("direct", "group4"):
                             tensors["ubx_direct_weights"] = topk_weights.clone()
+                            if _parse_ep16_combine_path() == "group4":
+                                # Public indices are int64; this required int32
+                                # conversion already owns storage independently.
+                                tensors["ubx_group4_routes"] = tensors["indices"]
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -581,13 +585,15 @@ class ElasticBuffer:
                     result.source_weights = tensors["source_weights"]
                     result.send_counts = tensors["send_counts"]
                     if emit_ubx_ep16_meta:
-                        result.ubx_combine_meta_version = 1
+                        result.ubx_combine_meta_version = 2 if "ubx_group4_routes" in tensors else 1
                         result.ubx_capacity_rows = c
                         result.ubx_row_meta = tensors["ubx_row_meta"]
                         result.ubx_source_plan = tensors["ubx_source_plan"]
                         result.ubx_pair_plan = tensors["ubx_pair_plan"]
                         if "ubx_direct_weights" in tensors:
                             result.ubx_direct_weights = tensors["ubx_direct_weights"]
+                        if "ubx_group4_routes" in tensors:
+                            result.ubx_group4_routes = tensors["ubx_group4_routes"]
                     # Expert counts remain kernel scratch; handle count tensors stay None.
                     result.metadata_only = False
                     result._buffer_token = self._handle_token
