@@ -91,13 +91,14 @@ def test_actual_verify_dispatch_delegates_before_hidden_identity_sort(monkeypatc
     assert len(calls) == 1 and calls[0][0] is recv and calls[0][-1] is st.payload
 
 
-def test_smooth_profiler_entry_keeps_identity_and_rejects_mixed_entries(tmp_path):
+@pytest.mark.parametrize("entry", ["dispatch_smooth_jit", "dispatch_smooth_expert_major_jit"])
+def test_smooth_profiler_entry_keeps_identity_and_rejects_mixed_entries(tmp_path, entry):
     path = tmp_path / 'kernel_details.csv'
-    path.write_text('Name,Duration(us),Start Time(us)\ndispatch_smooth_jit,8.5,100\n'
+    path.write_text(f'Name,Duration(us),Start Time(us)\n{entry},8.5,100\n'
                     'dispatch_smooth_jit_sk0,999,110\ndispatch_jit_extra,999,120\n')
     assert st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 1) == [8.5]
     records = st.profiler_kernel_records(tmp_path, st.DISPATCH_PROFILER_ENTRIES)
-    assert records[0]['entry'] == records[0]['name'] == 'dispatch_smooth_jit'
+    assert records[0]['entry'] == records[0]['name'] == entry
     with path.open('a') as stream:
         stream.write('dispatch_jit,9,130\n')
     with pytest.raises(ValueError, match='Mixed dispatch profiler entries'):

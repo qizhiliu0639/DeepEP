@@ -14,7 +14,7 @@ def test_actual_smooth_output_and_stable_dense_mapping(tmp_path):
  LocalTensor<T> operator[](unsigned i)const{return {p+i*sizeof(T)};}''')
     (tmp_path / 'cpu.hpp').write_text(fixture)
     header = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_smooth_recv.hpp').read_text()
-    output = header[header.index('struct SmoothReceiverIo'):header.index('template<class Trace>')]
+    output = header[header.index('struct SmoothReceiverIo'):header.index('\ntemplate<', header.index('struct SmoothReceiverIo'))]
     source = tmp_path / 'receiver.cpp'
     source.write_text(r'''
 #include "cpu.hpp"

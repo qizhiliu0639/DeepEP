@@ -21,14 +21,21 @@ def extract(text, name):
     return text[start:end]
 
 
-@pytest.mark.parametrize("export_assignments", [False, True])
+@pytest.mark.parametrize("export_assignments", [False, True, "destination"])
 def test_zero_control_topology_layout_and_actual_workers(tmp_path, export_assignments):
     control = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp').read_text()
-    workers = extract(control, 'ProduceZeroCounts') + extract(control, 'RelayZeroCounts')
+    destination = export_assignments == "destination"
+    if destination:
+        wire = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_smooth_bf16_io.hpp').read_text()
+        producer = extract(wire, 'ProduceBf16Counts').replace('ProduceBf16Counts', 'ProduceZeroCounts')
+    else:
+        producer = extract(control, 'ProduceZeroCounts')
+    workers = producer + extract(control, 'RelayZeroCounts')
+    export_assignments = export_assignments is True
     workers = workers.replace('template<bool ExportAssignments=false>',
                               'template<bool ExportAssignments=' + str(export_assignments).lower() + '>')
     source = tmp_path / 'zero_control.cpp'
-    source.write_text('#define TEST_ASSIGNMENTS ' + str(int(export_assignments)) + '\n' + bitmap_model() + r'''
+    source.write_text('#define TEST_ASSIGNMENTS ' + str(int(export_assignments)) + '\n#define TEST_DESTINATION ' + str(int(destination)) + '\n' + bitmap_model() + r'''
 #define __aicore__
 #define PIPE_V 0
 #include <deep_ep/layout/ep/ubx_dispatch_ep16.hpp>
@@ -113,6 +120,12 @@ int main(){
     for(unsigned token=0;token<bs;++token)for(unsigned k=0;k<8;++k) {
      unsigned e=routes[s][token*8+k];
      if(e<384 && u::zero::TwoHop(s,e/24)) mask[token]|=uint8_t(1U<<k);
+    }
+   }
+   if(TEST_DESTINATION) {
+    for(unsigned token=0;token<bs;++token)for(unsigned k=0;k<8;++k) {
+     unsigned e=routes[s][token*8+k];
+     if(e<384 && e/24==d) expected[32+token/32]|=1U<<(token%32);
     }
    }
    for(unsigned i=120;i<128;++i)expected[i]=bank+3;

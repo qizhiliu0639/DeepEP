@@ -76,9 +76,22 @@ static void __instantiate_kernel() {{
             "    dispatch_smooth_body<{}>({});\n}}\n", slot, shape, sk_args);
     }
     source += "SK_BIND(dispatch_smooth_jit, 0, dispatch_smooth_jit_sk0, dispatch_smooth_jit_sk1, dispatch_smooth_jit_sk2, dispatch_smooth_jit_sk3);\n";
+    // Per-expert route has a distinct source, entry, and cache identity. The
+    // shared specialization retains the original generated source verbatim.
+    if (!sharedSmooth) {
+        const auto replace_all = [&](const std::string& from, const std::string& to) {
+            size_t pos = 0;
+            while ((pos = source.find(from, pos)) != std::string::npos) {
+                source.replace(pos, from.size(), to); pos += to.size();
+            }
+        };
+        replace_all("ubx_dispatch_ep16_smooth.hpp", "ubx_dispatch_ep16_smooth_expert_major.hpp");
+        replace_all("dispatch_smooth_body", "dispatch_smooth_expert_major_body");
+        replace_all("dispatch_smooth_jit", "dispatch_smooth_expert_major_jit");
+    }
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
-    const auto kernel = jit->compile("dispatch_smooth", source, options);
+    const auto kernel = jit->compile(sharedSmooth ? "dispatch_smooth" : "dispatch_smooth_expert_major", source, options);
 
     // Launch. One explicit parameter per kernel argument.
     deep_jit::ascend::LaunchOptions launch_options;

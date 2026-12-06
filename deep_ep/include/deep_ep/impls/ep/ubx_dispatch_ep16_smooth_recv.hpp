@@ -11,8 +11,8 @@ struct SmoothReceiverIo : ReceiverDeviceIo {
         }
     }
 };
-template<class Trace>
-__aicore__ inline void RunSmoothReceiver(DispatchContext& ctx,uint32_t core,const u::SmoothBankLayout& mem,
+template<class Trace,class Memory>
+__aicore__ inline void RunSmoothReceiver(DispatchContext& ctx,uint32_t core,const Memory& mem,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace trace) {
     using L=u::ZeroReceiverUbLayout;
     EP_DEVICE_ASSERT(core>=24U && core<56U);
