@@ -46,7 +46,7 @@ int main(){
  assert(d::kUbBytes<192*1024);
 }
 ''')
-    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-O2','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 
 
@@ -176,6 +176,7 @@ def test_helper_exhaustive_early_owner_late_helper_and_single_assignment():
 
 
 def test_production_bank_release_and_ge_acquire(tmp_path):
+    (tmp_path/'kernel_operator.h').write_text('#pragma once\n')
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp').read_text()
@@ -206,12 +207,13 @@ void Compares(LocalTensor<uint8_t> out,LocalTensor<uint32_t> in,uint32_t value,C
  for(unsigned i=0;i<count;++i)if(in.GetValue(i)>=value)out.p[i/8]|=1U<<(i%8);
 }
 }
+#include <deep_ep/impls/ep/ubx_combine_ep16_direct_profile.hpp>
 namespace deep_ep::ubx_combine_ep16::direct {
 inline std::vector<std::function<void()>> loads,stores;
 namespace sync {template<AscendC::HardEvent E>void Sync(){
  if constexpr(E==AscendC::HardEvent::MTE2_V){for(auto& f:loads)f();loads.clear();}
 }}
-struct Context{const uint64_t* peer_bases;unsigned bs,generation,rank,core;};
+struct Context{const uint64_t* peer_bases;unsigned bs,generation,rank,core;DirectProfile* profile=nullptr;};
 std::array<uint32_t,128> remote;
 unsigned reads=0,joins=0,badWord=0;
 bool staleFirst=false;
@@ -258,5 +260,5 @@ int main(){
  assert(d::loads.empty()&&d::stores.empty());
 }
 ''')
-    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-O2','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

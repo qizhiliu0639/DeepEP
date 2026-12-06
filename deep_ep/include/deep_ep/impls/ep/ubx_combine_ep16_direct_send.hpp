@@ -4,8 +4,9 @@
 namespace deep_ep::ubx_combine_ep16::direct {
 class SendPipeline {
 public:
-    __aicore__ inline explicit SendPipeline(AscendC::LocalTensor<uint8_t> w):w_(w){}
+    __aicore__ inline explicit SendPipeline(AscendC::LocalTensor<uint8_t> w,DirectProfile* profile=nullptr):w_(w),profile_(profile){}
     __aicore__ inline void Init(){
+        const uint64_t start=DirectProfile::Clock();
         uint64_t mask[2]={0xffU,0U};
         for(uint32_t s=0;s<kLanes;++s){
             freeInput_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
@@ -20,8 +21,10 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
         }
+        if(profile_)profile_->Add(SenderInitTicks,DirectProfile::Clock()-start);
     }
     __aicore__ inline void Queue(uint64_t input,uint64_t destination){
+        const uint64_t start=DirectProfile::Clock();
         const uint32_t lane=queued_++%kLanes;
         destinations_[lane]=destination;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
@@ -29,10 +32,12 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
         // Two prefetched inputs; six independent wire slots can remain in flight.
         if(queued_-sent_>=2U)SendOldest();
+        if(profile_)profile_->Add(QueueTicks,DirectProfile::Clock()-start);
     }
     __aicore__ inline void Flush(){while(sent_!=queued_)SendOldest();}
     __aicore__ inline void Finish(){
         Flush();
+        const uint64_t start=DirectProfile::Clock();
         for(uint32_t s=0;s<kLanes;++s){
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
@@ -42,12 +47,17 @@ public:
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE3>(packed_[s]);
         }
         sync::Sync<AscendC::HardEvent::MTE3_S>();
+        if(profile_)profile_->Add(SendDrainTicks,DirectProfile::Clock()-start);
     }
 private:
     __aicore__ inline void SendOldest(){
+        const uint64_t start=DirectProfile::Clock();
         const uint32_t lane=sent_++%kLanes;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
+        if(profile_)profile_->Add(InputWaitTicks,DirectProfile::Clock()-start);
+        const uint64_t wire_start=DirectProfile::Clock();
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[lane]);
+        if(profile_)profile_->Add(WireWaitTicks,DirectProfile::Clock()-wire_start);
         const auto src=w_[SendLayout::input+lane*kInputStride].ReinterpretCast<int32_t>();
         const auto dst=w_[SendLayout::wire+lane*kPacketBytes].ReinterpretCast<int32_t>();
         AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
@@ -55,15 +65,19 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[lane]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[lane]);
+        if(profile_)profile_->SendIssue();
         Store(destinations_[lane],w_[SendLayout::wire+lane*kPacketBytes],kPacketBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[lane]);
+        if(profile_){profile_->Add(FlushTicks,DirectProfile::Clock()-start);profile_->Add(FlushCalls,1);}
     }
     AscendC::LocalTensor<uint8_t>w_;
+    DirectProfile* profile_;
     int32_t freeInput_[kLanes],loaded_[kLanes],freeWire_[kLanes],packed_[kLanes];
     uint64_t destinations_[kLanes];uint32_t queued_=0U,sent_=0U;
 };
 
 __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t>w){
+    const uint64_t meta_start=DirectProfile::Clock();
     Read(uint64_t(ctx.send_counts)+383U*4U,w[SendLayout::scratch],4U);
     const uint32_t rows=w[SendLayout::scratch].ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(rows<=ctx.capacity_rows && rows<=kMaxLocalRows);
@@ -85,8 +99,9 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     }
     uint32_t targets=0U;
     for(uint32_t source=0U;source<16U;++source)if(head[source]!=kNoToken)targets|=1U<<source;
+    if(ctx.profile)ctx.profile->Add(MetadataTicks,DirectProfile::Clock()-meta_start);
     AcquireBankCredits(ctx,bank,targets,w);
-    SendPipeline pipe(w);pipe.Init();
+    SendPipeline pipe(w,ctx.profile);pipe.Init();
     for(uint32_t step=0U;step<16U;++step){
         const uint32_t source=Target(ctx.rank,ctx.core,step);
         for(uint32_t i=head[source];i!=kNoToken;i=meta.GetValue(i*8U+5U)){
