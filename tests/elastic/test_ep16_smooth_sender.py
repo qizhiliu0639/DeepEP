@@ -56,8 +56,8 @@ namespace MicroAPI {
 template<class T>struct RegTensor{T v[64]{};};struct MaskReg{bool v[64]{};};
 template<class T>MaskReg CreateMask(){MaskReg m;for(auto& x:m.v)x=true;return m;}
 template<class T>void Arange(RegTensor<T>& d,int n){for(unsigned i=0;i<64;++i)d.v[i]=i+n;}
-template<class T,CMPMODE>void Compares(MaskReg& d,RegTensor<T> a,T b,MaskReg m){for(unsigned i=0;i<64;++i)d.v[i]=m.v[i]&&a.v[i]<b;}
-template<class T>void Adds(RegTensor<T>& d,RegTensor<T> a,T b,MaskReg m){for(unsigned i=0;i<64;++i)if(m.v[i])d.v[i]=a.v[i]+b;}
+template<class T,CMPMODE>void Compares(MaskReg& d,RegTensor<T>& a,T b,MaskReg& m){for(unsigned i=0;i<64;++i)d.v[i]=m.v[i]&&a.v[i]<b;}
+template<class T>void Adds(RegTensor<T>& d,RegTensor<T>& a,T b,MaskReg& m){for(unsigned i=0;i<64;++i)if(m.v[i])d.v[i]=a.v[i]+b;}
 void DataCopyGather(RegTensor<uint32_t>& d,const uint32_t* p,RegTensor<uint32_t> ix,MaskReg m){for(unsigned i=0;i<64;++i)if(m.v[i]){assert(ix.v[i]<896);std::memcpy(&d.v[i],p+ix.v[i],4);}}
 void DataCopyScatter(uint32_t* p,RegTensor<uint32_t> d,RegTensor<uint32_t> ix,MaskReg m){for(unsigned i=0;i<64;++i)if(m.v[i]){assert(model::vectorReuse);assert(model::vectorWork.empty());assert(ix.v[i]<1024);model::Safe(reinterpret_cast<uint8_t*>(p+ix.v[i]),4);std::memcpy(p+ix.v[i],&d.v[i],4);}}
 }}
