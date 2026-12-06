@@ -1,7 +1,8 @@
 """Real EP16 Dispatch -> expert surrogate -> Combine, explicitly opt-in.
 
-Run with an installed wheel and its matching checkout:
-  torchrun --standalone --nproc-per-node=16 -m pytest -q \
+Run with an installed wheel and its matching checkout. Set
+DEEPEP_SHMEM_ENDPOINT=tcp://<IPv4>:<unused-port> before launching:
+  torchrun --standalone --nproc-per-node=16 -m pytest --import-mode=importlib -q \
     tests/elastic/test_ep16_ubx_combine_device.py --run-device \
     --device-capabilities=elastic-expanded,elastic-fp8,elastic-combine
 
@@ -10,6 +11,7 @@ job termination; do not try to destroy/reuse its Session after an exception.
 """
 import os
 import random
+from pathlib import Path
 
 import pytest
 
@@ -19,9 +21,12 @@ import pytest
 def test_ep16_dispatch_combine_real_device(spec):
     import torch
     import torch_npu  # noqa: F401
+    import deep_ep
     from deep_ep import ElasticBuffer
     from deep_ep._store import StoreGroup
 
+    if os.environ.get("DEEPEP_TEST_PACKAGE_ROOT"):
+        assert Path(deep_ep.__file__).resolve().parent == Path(os.environ["DEEPEP_TEST_PACKAGE_ROOT"]).resolve()
     assert int(os.environ["WORLD_SIZE"]) == spec["world_size"]
     rank = int(os.environ["RANK"])
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
@@ -71,12 +76,11 @@ def test_ep16_dispatch_combine_real_device(spec):
                     # Repeat the same handle with different expert output.
                     for factor in (1, -1):
                         output, _, done = buffer.combine(expert_out * factor, handle)
-                        done.current_stream_wait()
+                        # Default Combine already orders output on the caller stream.
                         assert torch.equal(output.cpu(), golden * factor)
                 if saved is not None:
                     old_handle, old_input, old_golden = saved
                     output, _, done = buffer.combine(old_input, old_handle)
-                    done.current_stream_wait()
                     assert torch.equal(output.cpu(), old_golden)
                 saved = handle, expert_out, golden
     torch.npu.synchronize()
