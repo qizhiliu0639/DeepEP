@@ -15,6 +15,7 @@ public:
     __aicore__ inline Receiver(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t> w)
         :ctx_(ctx),bank_(bank),w_(w){}
     __aicore__ inline void Init(){
+        const uint64_t start=DirectProfile::Clock();
         using L=RecvLayout;
         Read(uint64_t(ctx_.source_plan),w_[L::plans],ctx_.bs*4U);
         Read(uint64_t(ctx_.source_weights),w_[L::weights],ctx_.bs*32U);
@@ -32,6 +33,7 @@ public:
             outputFree_[lane]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[lane]);
         }
+        if(ctx_.profile)ctx_.profile->Add(ReceiverInitTicks,DirectProfile::Clock()-start);
     }
     // Inactive t>=BS must also advance credit, otherwise BS32 -> BS128 can
     // permanently wait for a generation that never acknowledged those tokens.
@@ -45,6 +47,7 @@ public:
         return w_[RecvLayout::plans].ReinterpretCast<uint32_t>().GetValue(token)&255U;
     }
     __aicore__ inline bool Ready(uint32_t token){
+        const uint64_t start=DirectProfile::Clock();
         const uint32_t valid=Valid(token);
         if(!valid)return true;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
@@ -58,9 +61,12 @@ public:
             uint32_t(64U),uint32_t(kFlagWords/64U),uint32_t(8U));
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
         sync::Sync<AscendC::HardEvent::V_S>();
-        return w_[RecvLayout::sum].ReinterpretCast<float>().GetValue(0U)==float(Popcount8(valid)*120U);
+        const bool ready=w_[RecvLayout::sum].ReinterpretCast<float>().GetValue(0U)==float(Popcount8(valid)*120U);
+        if(ctx_.profile)ctx_.profile->Probe(start,ready);
+        return ready;
     }
     __aicore__ inline void Reduce(uint32_t token){
+        const uint64_t start=DirectProfile::Clock();
         using L=RecvLayout;
         const uint32_t valid=Valid(token);
         uint32_t keys[kTopK],count=0U;
@@ -99,8 +105,10 @@ public:
         sync::Sync<AscendC::HardEvent::V_MTE3>();
         Store(uint64_t(ctx_.y_out)+uint64_t(token)*kRawDataBytes,output,kRawDataBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[out]);
+        if(ctx_.profile){ctx_.profile->Add(ReduceTicks,DirectProfile::Clock()-start);ctx_.profile->Add(ReduceCalls,1);}
     }
     __aicore__ inline void Respond(uint32_t helper,uint32_t token){
+        const uint64_t start=DirectProfile::Clock();
         using L=RecvLayout;
         // Publish assignment body completely before its generation stamp.
         const auto payload=w_[L::scratch].ReinterpretCast<uint32_t>();
@@ -108,10 +116,14 @@ public:
         Write(ctx_.peer_bases[ctx_.rank]+Assignment(helper),w_[L::scratch],32U);
         Store(ctx_.peer_bases[ctx_.rank]+Response(helper),w_[L::readyFrame],32U);
         sync::Sync<AscendC::HardEvent::MTE3_S>();
+        if(ctx_.profile)ctx_.profile->Add(ResponseTicks,DirectProfile::Clock()-start);
     }
     __aicore__ inline bool Requested(uint32_t helper){
+        const uint64_t start=DirectProfile::Clock();
         Read(ctx_.peer_bases[ctx_.rank]+Request(helper),w_[RecvLayout::scratch+32U],32U);
-        return StampIs(w_[RecvLayout::scratch+32U],ctx_.generation);
+        const bool ready=StampIs(w_[RecvLayout::scratch+32U],ctx_.generation);
+        if(ctx_.profile)ctx_.profile->Add(RequestTicks,DirectProfile::Clock()-start);
+        return ready;
     }
     __aicore__ inline void Finish(){
         for(uint32_t lane=0U;lane<kLanes;++lane){
@@ -136,10 +148,12 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[lane]);
     }
     __aicore__ inline void Complete(uint32_t token){
+        const uint64_t start=DirectProfile::Clock();
         AscendC::DataCopy(Output(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+480U),w_[RecvLayout::zero],
             AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,0U,15U});
         sync::Sync<AscendC::HardEvent::MTE3_S>();
         Store(ctx_.peer_bases[ctx_.rank]+bank_.Credit(token),w_[RecvLayout::readyFrame+token*32U],32U);
+        if(ctx_.profile)ctx_.profile->Add(ClearTicks,DirectProfile::Clock()-start);
     }
     const Context& ctx_;const Bank& bank_;AscendC::LocalTensor<uint8_t> w_;
     uint32_t inputSequence_=0U,completed_=0U;
@@ -176,6 +190,7 @@ __aicore__ inline void RunReceive(const Context& ctx,const Bank& bank,AscendC::L
 }
 
 __aicore__ inline void RunHelp(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t> w){
+    const uint64_t start=DirectProfile::Clock();
     const uint64_t local=ctx.peer_bases[ctx.rank];
     auto scratch=w[SendLayout::scratch];
     Read(local+Response(ctx.core),scratch,32U);
@@ -192,6 +207,7 @@ __aicore__ inline void RunHelp(const Context& ctx,const Bank& bank,AscendC::Loca
     }
     Read(local+Assignment(ctx.core),scratch,32U);
     const uint32_t token=scratch.ReinterpretCast<uint32_t>().GetValue(0U);
+    if(ctx.profile)ctx.profile->Add(HelpWaitTicks,DirectProfile::Clock()-start);
     if(token==kNoToken)return;
     EP_DEVICE_ASSERT(token<ctx.bs);
     Receiver recv(ctx,bank,w);recv.Init();

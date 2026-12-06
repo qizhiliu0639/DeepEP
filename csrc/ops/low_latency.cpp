@@ -545,6 +545,12 @@ void bind_low_latency(py::module_& module)
         void* ubx_source_plan = get("ubx_source_plan", {b}, "int32");
         void* source_weights = get("source_weights", {b, k}, "float32");
         void* y_out = get("output", {b, h}, dtype.c_str());
+        void* profile_out=nullptr;
+        if(tensors.contains("direct_profile") && !tensors["direct_profile"].is_none()) {
+            profile_out=get("direct_profile",{64,56,64},"int64");
+            if(reinterpret_cast<uintptr_t>(profile_out)%512U)
+                throw std::invalid_argument("Direct profile requires 512-byte alignment");
+        }
         const uint32_t send_cores=deep_ep::combine_ep16_direct_send_cores();
         session.pin_combine_ep16_path(1U,send_cores);
         session.workspace();
@@ -552,7 +558,7 @@ void bind_low_latency(py::module_& module)
         session.invalidate_dispatch_controls();
         deep_ep::launch_combine_ep16_direct(expert_out,send_counts,ubx_row_meta,ubx_source_plan,
             source_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
-            int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),send_cores,
+            int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),send_cores,profile_out,
             reinterpret_cast<void*>(stream_address));
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,

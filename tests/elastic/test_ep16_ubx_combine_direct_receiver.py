@@ -6,6 +6,7 @@ import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
 def test_receiver_flag_credit_weights_and_helpers(tmp_path):
+    (tmp_path/'kernel_operator.h').write_text('#pragma once\n')
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
@@ -63,11 +64,12 @@ inline void Add(LocalTensor<float>d,LocalTensor<float>a,LocalTensor<float>b,unsi
 }
 struct Pipe{template<AscendC::HardEvent E>int AllocEventID(){for(int i=0;i<7;++i)if(!AscendC::allocated[int(E)][i]){AscendC::allocated[int(E)][i]=true;return i;}assert(false);return -1;}template<AscendC::HardEvent E>void ReleaseEventID(int i){assert(AscendC::allocated[int(E)][i]&&!AscendC::flags[int(E)][i]);AscendC::allocated[int(E)][i]=false;}};
 inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
+#include <deep_ep/impls/ep/ubx_combine_ep16_direct_profile.hpp>
 namespace deep_ep::ubx_combine_ep16::direct {
 constexpr unsigned kMaxBs=128,kLanes=6,kTopK=8,kHidden=3584,kRawDataBytes=7168,kInputStride=7424,kFlagBlocks=120,kFlagWords=960,kNoToken=UINT32_MAX;
 struct RecvLayout{static constexpr unsigned plans=0,weights=512,pending=4608,flags=5120,sum=9216,work=9472,zero=11520,acc=15360,cast=29696,product=44032,input=58368,output=input+6*7424,readyFrame=output+2*7168,scratch=readyFrame+4096,bytes=scratch+512;};
 struct SendLayout{static constexpr unsigned scratch=130000;};
-struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;unsigned rank,bs,capacity_rows,core,send_cores,recv_cores,generation;};
+struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;unsigned rank,bs,capacity_rows,core,send_cores,recv_cores,generation;DirectProfile* profile=nullptr;};
 struct WorkRange{unsigned begin,count;};
 inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return {n*c/p,n*(c+1)/p-n*c/p};}
 inline unsigned Popcount8(unsigned v){return __builtin_popcount(v&255);}

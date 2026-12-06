@@ -4,7 +4,7 @@
 namespace deep_ep::ubx_combine_ep16::direct {
 class SendPipeline {
 public:
-    __aicore__ inline explicit SendPipeline(AscendC::LocalTensor<uint8_t> w):w_(w){}
+    __aicore__ inline explicit SendPipeline(AscendC::LocalTensor<uint8_t> w,DirectProfile* profile=nullptr):w_(w),profile_(profile){}
     __aicore__ inline void Init(){
         uint64_t mask[2]={0xffU,0U};
         for(uint32_t s=0;s<kLanes;++s){
@@ -29,6 +29,7 @@ public:
         if(count_==kLanes)Flush();
     }
     __aicore__ inline void Flush(){
+        const uint64_t start=DirectProfile::Clock();
         for(uint32_t s=0;s<count_;++s){
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded_[s]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
@@ -42,9 +43,11 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
         }
         count_=0U;
+        if(profile_){profile_->Add(FlushTicks,DirectProfile::Clock()-start);profile_->Add(FlushCalls,1);}
     }
     __aicore__ inline void Finish(){
         Flush();
+        const uint64_t start=DirectProfile::Clock();
         for(uint32_t s=0;s<kLanes;++s){
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
@@ -53,14 +56,17 @@ public:
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
         }
         sync::Sync<AscendC::HardEvent::MTE3_S>();
+        if(profile_)profile_->Add(SendDrainTicks,DirectProfile::Clock()-start);
     }
 private:
     AscendC::LocalTensor<uint8_t>w_;
+    DirectProfile* profile_;
     int32_t freeInput_[kLanes],loaded_[kLanes],freeWire_[kLanes];
     uint64_t destinations_[kLanes];uint32_t count_=0U;
 };
 
 __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t>w){
+    const uint64_t meta_start=DirectProfile::Clock();
     Read(uint64_t(ctx.send_counts)+383U*4U,w[SendLayout::scratch],4U);
     const uint32_t rows=w[SendLayout::scratch].ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(rows<=ctx.capacity_rows && rows<=kMaxLocalRows);
@@ -80,7 +86,8 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
         else meta.SetValue(tail[s]*8U+5U,i);
         tail[s]=i;
     }
-    SendPipeline pipe(w);pipe.Init();
+    if(ctx.profile)ctx.profile->Add(MetadataTicks,DirectProfile::Clock()-meta_start);
+    SendPipeline pipe(w,ctx.profile);pipe.Init();
     uint32_t remaining=range.count;
     while(remaining){
         for(uint32_t step=0;step<16U;++step){

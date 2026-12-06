@@ -1,5 +1,6 @@
 #pragma once
 #include <kernel_operator.h>
+#include <deep_ep/impls/ep/ubx_combine_ep16_direct_profile.hpp>
 #include <deep_ep/common/exception.hpp>
 #include <deep_ep/layout/ep/ubx_combine_ep16_direct.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/sync.hpp>
@@ -9,6 +10,7 @@ struct Context {
     const __gm__ uint64_t* peer_bases;
     __gm__ uint8_t *expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;
     uint32_t rank,bs,capacity_rows,core,send_cores,recv_cores,generation;
+    DirectProfile* profile=nullptr;
 };
 __aicore__ inline AscendC::GlobalTensor<uint8_t> Input(uint64_t address){
     AscendC::GlobalTensor<uint8_t> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(address));
@@ -36,10 +38,12 @@ __aicore__ inline void Write(uint64_t address,AscendC::LocalTensor<uint8_t> ub,u
 // Populates SendLayout::creditMask[t]==0xff iff all eight credit words match N-2.
 __aicore__ inline void LoadCreditFrame(const Context& ctx,const Bank& bank,uint32_t target,AscendC::LocalTensor<uint8_t> w){
     if(ctx.generation<3U)return;
+    const uint64_t start=DirectProfile::Clock();
     sync::Sync<AscendC::HardEvent::V_MTE2>();
     Load(ctx.peer_bases[target]+bank.credit,w[SendLayout::creditFrame],ctx.bs*32U);
     sync::Sync<AscendC::HardEvent::MTE2_V>();
     AscendC::Compares(w[SendLayout::creditMask],w[SendLayout::creditFrame].ReinterpretCast<uint32_t>(),ctx.generation-2U,AscendC::CMPMODE::EQ,ctx.bs*8U);
     sync::Sync<AscendC::HardEvent::V_S>();
+    if(ctx.profile){ctx.profile->Add(CreditTicks,DirectProfile::Clock()-start);ctx.profile->Add(CreditCalls,1);}
 }
 } // namespace deep_ep::ubx_combine_ep16::direct

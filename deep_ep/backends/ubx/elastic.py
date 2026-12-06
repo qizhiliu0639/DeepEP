@@ -137,6 +137,9 @@ def combine(
                     if direct:
                         tensors.pop("ubx_pair_plan")
                         tensors["source_weights"] = handle.ubx_direct_weights
+                        profile = getattr(handle, "_ubx_direct_profile", None)
+                        if profile is not None:
+                            tensors["direct_profile"] = profile
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):

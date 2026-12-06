@@ -46,7 +46,7 @@ int main(){
  assert(d::kUbBytes<192*1024);
 }
 ''')
-    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-O2','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 
 
@@ -169,6 +169,7 @@ def test_helper_exhaustive_early_owner_late_helper_and_single_assignment():
 
 
 def test_production_credit_frame_requires_all_eight_words(tmp_path):
+    (tmp_path/'kernel_operator.h').write_text('#pragma once\n')
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp').read_text()
@@ -196,9 +197,10 @@ void Compares(LocalTensor<uint8_t> out,LocalTensor<uint32_t> in,uint32_t value,C
  for(unsigned i=0;i<count;++i)if(reinterpret_cast<uint32_t*>(in.p)[i]==value)out.p[i/8]|=1U<<(i%8);
 }
 }
+#include <deep_ep/impls/ep/ubx_combine_ep16_direct_profile.hpp>
 namespace deep_ep::ubx_combine_ep16::direct {
 namespace sync {template<AscendC::HardEvent E>void Sync(){}}
-struct Context{const uint64_t* peer_bases;unsigned bs,generation;};
+struct Context{const uint64_t* peer_bases;unsigned bs,generation;DirectProfile* profile=nullptr;};
 std::array<uint32_t,1024> remote;
 unsigned loads=0;
 uint64_t expectedAddress;
@@ -228,5 +230,5 @@ int main(){
  }
 }
 ''')
-    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-O2','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
