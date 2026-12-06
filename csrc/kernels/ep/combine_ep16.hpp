@@ -35,6 +35,7 @@ static void launch_combine_ep16(
     const int& rank_idx,
     const int& num_tokens,
     const int& capacity_rows,
+    const int& local_rows,
     const int64_t& peer_mem_bytes,
     const int64_t& ffts_val,
     const int& num_vec_cores,
@@ -64,13 +65,13 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_ep16
     int32_t rank_idx,
     int32_t num_tokens,
     int32_t capacity_rows,
-    int32_t reserved0,
+    int32_t local_rows,
     int64_t peer_mem_bytes,
     int64_t ffts_val)
 {{
     ubx_combine_ep16::combine_ep16_body<{}>(
         expert_out, send_counts, ubx_row_meta, ubx_source_plan, ubx_pair_plan, y_out, peer_ptrs,
-        rank_idx, num_tokens, capacity_rows, reserved0, peer_mem_bytes, ffts_val,
+        rank_idx, num_tokens, capacity_rows, local_rows, peer_mem_bytes, ffts_val,
         OrdinaryCoreContext());
 }}
 static void __instantiate_kernel() {{
@@ -87,10 +88,9 @@ static void __instantiate_kernel() {{
     launch_options.stream = static_cast<aclrtStream>(stream);
     launch_options.num_blocks = num_vec_cores;
     launch_options.num_ubuf_bytes = num_ub_bytes;
-    const int32_t reserved0 = 0;
     jit->launch(kernel, launch_options,
                 expert_out, send_counts, ubx_row_meta, ubx_source_plan, ubx_pair_plan, y_out, peer_ptrs,
-                rank_idx, num_tokens, capacity_rows, reserved0, peer_mem_bytes, ffts_val);
+                rank_idx, num_tokens, capacity_rows, local_rows, peer_mem_bytes, ffts_val);
 }
 
 }  // namespace deep_ep

@@ -26,6 +26,8 @@ constexpr uint32_t kMaxBs = 128U;
 constexpr uint32_t kCores = 56U;
 constexpr uint32_t kEndpointCores = 24U;
 constexpr uint32_t kTransitCores = 32U;
+// Bounded failure path: a missing peer traps this kernel; the job must restart.
+constexpr uint32_t kMaxPollSweeps = 1U << 24U;
 static_assert(kEndpointCores + kTransitCores == kCores, "EP16 Combine 24+32 core partition");
 
 constexpr uint32_t kPairFp32Threshold = 3U;

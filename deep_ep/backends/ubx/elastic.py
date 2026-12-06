@@ -9,7 +9,7 @@ from ...utils.event import EventHandle, EventOverlap
 
 
 def _parse_ep16_combine_mode() -> int:
-    raw = os.environ.get("DEEPEP_UBX_EP16_COMBINE_MODE", "v1").strip().lower()
+    raw = os.environ.get("DEEPEP_UBX_EP16_COMBINE_MODE", "v0").strip().lower()
     mapping = {
         "0": 0,
         "v0": 0,
@@ -95,6 +95,12 @@ def combine(
         and getattr(handle, "ubx_combine_meta_version", 0) == 1
     )
     if use_ep16_mte:
+        if not getattr(handle, "ubx_exact_rows", False):
+            raise NotImplementedError("UBX EP16 Combine requires do_cpu_sync=True and exact valid rows")
+        if handle.rank != runtime.rank or handle.world_size != runtime.world_size:
+            raise ValueError("UBX EP16 Combine handle rank/world must match the buffer")
+        if bias is not None or num_qps != 0 or previous_event is not None or previous_event_before_epilogue is not None or async_with_compute_stream or allocate_on_comm_stream:
+            raise NotImplementedError("UBX EP16 Combine V0 requires default stream options, bias=None and num_qps=0")
         if x.dtype != torch.bfloat16:
             raise ValueError("UBX EP16 Combine supports bfloat16 expert output only")
         combine_mode = _parse_ep16_combine_mode()

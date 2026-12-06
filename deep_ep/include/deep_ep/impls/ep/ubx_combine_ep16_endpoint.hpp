@@ -14,9 +14,9 @@ __aicore__ inline void RunEndpoint(
     const uint64_t local = ctx.peer_bases[ctx.rank];
 
     // --- Phase 1: Send owned expert output rows (read actual local_rows from device send_counts[383]) ---
-    ReadGmSync(uint64_t(ctx.send_counts) + uint64_t(kExperts - 1U) * sizeof(uint32_t), w[L::scalarScratch], 32U);
+    ReadGmSync(uint64_t(ctx.send_counts) + uint64_t(kExperts - 1U) * sizeof(uint32_t), w[L::scalarScratch], sizeof(uint32_t));
     const uint32_t localRows = w[L::scalarScratch].ReinterpretCast<uint32_t>().GetValue(0U);
-    EP_DEVICE_ASSERT(localRows <= ctx.capacity_rows);
+    EP_DEVICE_ASSERT(localRows == ctx.local_rows && localRows <= ctx.capacity_rows);
     EP_DEVICE_ASSERT(localRows == 0U || ctx.expert_out != nullptr);
 
     const WorkRange rowRange = SplitRange(localRows, ctx.core, kEndpointCores);
@@ -84,7 +84,7 @@ __aicore__ inline void RunEndpoint(
                 u16::Sync<AscendC::HardEvent::S_MTE3>();
 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(loadReady[slot]);
-                CopyOutGm(dstAddr, wireSlot, kRawWireBytes);
+                PublishWirePacket(dstAddr, wireSlot, kRawWireBytes);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(reuseMte2[slot]);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(reuseScalar[slot]);
                 pendingMask |= (1U << slot);
@@ -139,7 +139,9 @@ __aicore__ inline void RunEndpoint(
         uint32_t consumedMask = 0U;
         bool anyContrib = false;
 
+        uint32_t polls = 0U;
         while (seenRaw != rawExpected || (hasPartial && !seenPartial)) {
+            EP_DEVICE_ASSERT(++polls < kMaxPollSweeps);
             const uint32_t remainingRaw = rawExpected & ~seenRaw;
             for (uint32_t k = 0U; k < kTopK; ++k) {
                 if (((remainingRaw >> k) & 1U) == 0U) continue;

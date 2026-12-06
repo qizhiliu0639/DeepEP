@@ -3,9 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <kernel_operator.h>
-#include <deep_ep/common/assert.hpp>
-#include <deep_ep/common/core_context.hpp>
-#include <deep_ep/common/utils.hpp>
+#include <deep_ep/common/exception.hpp>
+#include <kernels/common/core_context.h>
 #include <deep_ep/impls/ep/ubx_combine_ep16_endpoint.hpp>
 #include <deep_ep/impls/ep/ubx_combine_ep16_transit.hpp>
 
@@ -22,7 +21,7 @@ struct CombineEp16Args {
     int32_t rank_idx;
     int32_t num_tokens;
     int32_t capacity_rows;
-    int32_t reserved0;
+    int32_t local_rows;
     int64_t peer_mem_bytes;
     int64_t ffts_val;
 };
@@ -43,11 +42,11 @@ __aicore__ inline void combine_ep16_body(
     const int32_t rank_idx,
     const int32_t num_tokens,
     const int32_t capacity_rows,
-    const int32_t reserved0,
+    const int32_t local_rows,
     const int64_t peer_mem_bytes,
     const int64_t ffts_val,
     CoreContext core) {
-    (void)reserved0;
+    EP_DEVICE_ASSERT(local_rows >= 0 && local_rows <= capacity_rows);
     EP_STATIC_ASSERT(kMode <= kModePairBf16, "Unsupported EP16 Combine mode");
     EP_STATIC_ASSERT(EndpointUbLayout::bytes + u16::kVectorEpochBytes <= kNumUbBytes, "Endpoint UB exceeds hardware");
     EP_STATIC_ASSERT(TransitUbLayout::bytes + u16::kVectorEpochBytes <= kNumUbBytes, "Transit UB exceeds hardware");
@@ -61,7 +60,7 @@ __aicore__ inline void combine_ep16_body(
                      ubx_source_plan != nullptr && ubx_pair_plan != nullptr &&
                      y_out != nullptr && peer_ptrs != nullptr);
 
-    util_set_ffts_config(uint64_t(ffts_val));
+    (void)ffts_val;  // Software completion stamps do not use FFTS/SyncAll.
 
     CombineContext ctx{};
     ctx.peer_bases = reinterpret_cast<const __gm__ uint64_t*>(peer_ptrs);
@@ -74,6 +73,7 @@ __aicore__ inline void combine_ep16_body(
     ctx.rank = uint32_t(rank_idx);
     ctx.bs = uint32_t(num_tokens);
     ctx.capacity_rows = uint32_t(capacity_rows);
+    ctx.local_rows = uint32_t(local_rows);
     ctx.core = core.index;
     ctx.cores = core.count;
 
@@ -102,15 +102,15 @@ __aicore__ inline void combine_ep16_body(
     } else {
         RunTransit<kMode>(ctx, mem, w, epoch);
     }
+    epoch.Join();
+    CopyOutGm(stateAddr, epoch.Values().ReinterpretCast<uint8_t>(), 32U);
+    u16::Sync<AscendC::HardEvent::MTE3_S>();
     RankCompletionBarrier(
         ctx, mem,
         w[isEndpoint ? EndpointUbLayout::flagSample : TransitUbLayout::flagSample],
         w[isEndpoint ? EndpointUbLayout::flagMask : TransitUbLayout::flagMask],
         epoch);
 
-    epoch.Join();
-    CopyOutGm(stateAddr, epoch.Values().ReinterpretCast<uint8_t>(), 32U);
-    u16::Sync<AscendC::HardEvent::MTE3_S>();
     epoch.Release();
 }
 

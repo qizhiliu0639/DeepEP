@@ -10,9 +10,9 @@ existing API selection; the kernel selects its implementation by EP size:
 
 Both paths admit 56 AIV, FP8, H3584, TopK8, E384, and uniform BS32/64/128.
 Hidden, scale and weight tensors remain separate; output tensors and per-expert
-counts retain the DeepEP LL API. EP16 adds an opt-in MTE Combine path (BF16
-expert output, FP32 accumulation, 24 Endpoint + 32 Transit AIVs, device-side
-`send_counts[383]` row count for ACL Graph / `do_cpu_sync=0` compatibility,
+counts retain the DeepEP LL API. EP16 adds a development MTE Combine path (BF16
+expert output, FP32 accumulation, 24 Endpoint + 32 Transit AIVs, requiring
+`do_cpu_sync=True` and exact valid rows,
 with `DEEPEP_UBX_EP16_COMBINE_META=0` preserving the D0 Dispatch-only baseline
 and `DEEPEP_UBX_EP16_COMBINE_MODE=v0|v1|v2` selecting raw relay vs. paired
 reduction); EP32 remains Dispatch-only and still rejects native RDMA Combine.
@@ -56,7 +56,7 @@ profiler records; reject contended performance samples. Compare EP32 against
 O1+O3 using identical shape, input, clock settings and hardware.
 
 The current acceptance target is fixed shape/routes and Dispatch outputs/counts;
-Combine metadata and arbitrary route-changing acceptance are not claimed. The
+The historical measurements below do not validate Combine metadata or arbitrary route changes. The
 inherited EP32 compact packet-tail limitation is described in the
 [native SGL notes](plans/native-sgl-dispatch.md).
 
@@ -86,3 +86,26 @@ It does not import the reference standalone host launcher/round barrier.
 The existing EP32 planner, IO adapter and bank offsets are retained.
 The O3 encoder now explicitly qualifies `AscendC::CMPMODE`; its host wire
 regression remains byte-equivalent to the scalar encoder.
+
+## EP16 Combine development branch
+
+The EP16 MTE Combine implementation defaults to V0 raw return (24 Endpoint and
+32 Transit AIVs). It requires an exact-row, CPU-synchronized Dispatch handle,
+BF16 expert output and default stream options; bias and explicit QPs are rejected.
+Set `DEEPEP_UBX_EP16_COMBINE_META=0` to retain Dispatch-only behavior.
+`DEEPEP_UBX_EP16_COMBINE_MODE=v1` selects experimental FP32 pair partials; `v2`
+selects experimental BF16 partials. All ranks must select the same mode and call
+sequence. Metadata survives later Dispatch calls and handle reuse.
+
+Each core drains and publishes its epoch before core 0 acquires all local stamps
+and exchanges rank completion in alternating banks. Poll exhaustion traps and
+requires job restart; use an external watchdog, with no in-session recovery.
+
+Packet publication drains payload-only writes before issuing epoch flags; the
+extra synchronization cost is part of the V0 baseline. CPU checks cover
+metadata/layout arithmetic, a scheduler model, and the production completion
+and publication functions with simulated transfers. They
+do not establish device API compatibility or remote payload/flag visibility.
+Target CANN compilation and hardware validation are still required; run
+`test_ep16_ubx_combine_device.py` with its documented 16-rank command. No latency
+or hardware correctness claim is made for this development branch.

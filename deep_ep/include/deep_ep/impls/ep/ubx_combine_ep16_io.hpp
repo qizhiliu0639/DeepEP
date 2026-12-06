@@ -21,6 +21,7 @@ struct CombineContext {
     uint32_t rank = 0U;
     uint32_t bs = 0U;
     uint32_t capacity_rows = 0U;
+    uint32_t local_rows = 0U;
     uint32_t core = 0U;
     uint32_t cores = 0U;
 };
@@ -44,9 +45,23 @@ __aicore__ inline void ReadGmSync(uint64_t address, const AscendC::LocalTensor<u
     u16::Sync<AscendC::HardEvent::MTE2_S>();
 }
 
-__aicore__ inline void WriteGmSync(uint64_t address, const AscendC::LocalTensor<uint8_t>& ub, uint32_t bytes) {
+// Correctness baseline: payload writes contain NO epoch flags. Drain all body
+// fragments before issuing flags, so a receiver cannot observe a fresh ready
+// stamp from a DMA that still has pending payload fragments.
+__aicore__ inline void PublishWirePacket(
+    uint64_t address, const AscendC::LocalTensor<uint8_t>& wire, uint32_t wireBytes) {
+    EP_DEVICE_ASSERT(wireBytes == kRawWireBytes || wireBytes == kPartialFp32WireBytes);
+    const uint32_t fragments = wireBytes / kFragmentBytes;
     u16::Sync<AscendC::HardEvent::S_MTE3>();
-    CopyOutGm(address, ub, bytes);
+    u16::Sync<AscendC::HardEvent::V_MTE3>();
+    u16::Sync<AscendC::HardEvent::MTE2_MTE3>();
+    for (uint32_t f = 0U; f < fragments; ++f)
+        CopyOutGm(address + uint64_t(f) * kFragmentBytes,
+                  wire[f * kFragmentBytes], kFragmentPayloadBytes);
+    u16::Sync<AscendC::HardEvent::MTE3_S>();
+    for (uint32_t f = 0U; f < fragments; ++f)
+        CopyOutGm(address + uint64_t(f) * kFragmentBytes + kFragmentPayloadBytes,
+                  wire[f * kFragmentBytes + kFragmentPayloadBytes], kFlagBytes);
     u16::Sync<AscendC::HardEvent::MTE3_S>();
 }
 
@@ -218,17 +233,30 @@ __aicore__ inline void AccumulatePartialFp32(
     AscendC::PipeBarrier<PIPE_V>();
 }
 
-// Per-launch 16-rank completion barrier executed after ALL 56 cores finish local work and SyncAll.
-// Core 0 stamps epoch to every peer's bank.doneFlags[rank] and waits for all 16 ranks' completion.
+// Every core publishes CoreStateOffset only after draining its pipelines. Core 0
+// acquires all local stamps before publishing rank completion. Two alternating
+// banks prevent a fast rank from overwriting generation g with g+2 before all
+// ranks have left g (reaching g+2 requires every rank to complete g+1).
 __aicore__ inline void RankCompletionBarrier(
     const CombineContext& ctx,
     const CombineBankLayout& mem,
     const AscendC::LocalTensor<uint8_t>& flagSample,
     const AscendC::LocalTensor<uint8_t>& flagMask,
     u16::VectorEpoch& epoch) {
-    // All 56 AIVs must reach SyncAll<true>() with all MTE2/MTE3/Vector operations drained.
-    AscendC::SyncAll<true>();
     if (ctx.core != 0U) return;
+    for (uint32_t core = 0U; core < kCores; ++core) {
+        uint32_t polls = 0U;
+        for (;;) {
+            ReadGmSync(ctx.peer_bases[ctx.rank] + CoreStateOffset(core), flagSample, kFlagBytes);
+            const auto words = flagSample.ReinterpretCast<uint32_t>();
+            const auto expected = epoch.Values();
+            bool ready = true;
+            for (uint32_t i = 0U; i < kFlagWordsPerFragment; ++i)
+                ready = ready && words.GetValue(i) == expected.GetValue(i);
+            if (ready) break;
+            EP_DEVICE_ASSERT(++polls < kMaxPollSweeps);
+        }
+    }
 
     const auto stamp = epoch.Values().ReinterpretCast<uint8_t>();
     u16::Sync<AscendC::HardEvent::V_MTE3>();
@@ -240,7 +268,9 @@ __aicore__ inline void RankCompletionBarrier(
 
     const uint64_t localDone = ctx.peer_bases[ctx.rank] + mem.doneFlags;
     const auto flags = flagSample.ReinterpretCast<uint32_t>();
+    uint32_t polls = 0U;
     for (;;) {
+        EP_DEVICE_ASSERT(++polls < kMaxPollSweeps);
         u16::Sync<AscendC::HardEvent::V_MTE2>();
         AscendC::GlobalTensor<uint8_t> gm;
         gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(localDone), uint32_t(kRanks) * 512U);

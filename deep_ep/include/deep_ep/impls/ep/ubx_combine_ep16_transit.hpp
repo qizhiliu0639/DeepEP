@@ -45,7 +45,9 @@ __aicore__ inline void RunTransit(
         if (ShouldReducePair(kMode, expected)) {
             uint32_t seen = 0U;
             bool anyContrib = false;
+            uint32_t polls = 0U;
             while (seen != expected) {
+                EP_DEVICE_ASSERT(++polls < kMaxPollSweeps);
                 const uint32_t remaining = expected & ~seen;
                 for (uint32_t k = 0U; k < kTopK; ++k) {
                     if (((remaining >> k) & 1U) == 0U) continue;
@@ -72,7 +74,7 @@ __aicore__ inline void RunTransit(
                 WriteWireHeader(w[L::partialWire + kPartialFp32HeaderPhysical], ph);
                 u16::Sync<AscendC::HardEvent::V_MTE3>();
                 u16::Sync<AscendC::HardEvent::S_MTE3>();
-                CopyOutGm(sourceBase + mem.FinalPartialOffset(t), w[L::partialWire], kPartialFp32WireBytes);
+                PublishWirePacket(sourceBase + mem.FinalPartialOffset(t), w[L::partialWire], kPartialFp32WireBytes);
                 u16::Sync<AscendC::HardEvent::MTE3_V>();
                 u16::Sync<AscendC::HardEvent::MTE3_S>();
             } else if constexpr (kMode == kModePairBf16) {
@@ -96,14 +98,16 @@ __aicore__ inline void RunTransit(
                 WriteWireHeader(w[L::partialWire + kRawHeaderPhysical], ph);
                 u16::Sync<AscendC::HardEvent::V_MTE3>();
                 u16::Sync<AscendC::HardEvent::S_MTE3>();
-                CopyOutGm(sourceBase + mem.FinalPartialOffset(t), w[L::partialWire], kRawWireBytes);
+                PublishWirePacket(sourceBase + mem.FinalPartialOffset(t), w[L::partialWire], kRawWireBytes);
                 u16::Sync<AscendC::HardEvent::MTE3_V>();
                 u16::Sync<AscendC::HardEvent::MTE3_S>();
             }
         } else {
             // V0 raw relay OR V1/V2 below reduction threshold: forward raw wire packets in ready order.
             uint32_t seen = 0U;
+            uint32_t polls = 0U;
             while (seen != expected) {
+                EP_DEVICE_ASSERT(++polls < kMaxPollSweeps);
                 const uint32_t remaining = expected & ~seen;
                 for (uint32_t k = 0U; k < kTopK; ++k) {
                     if (((remaining >> k) & 1U) == 0U) continue;
@@ -113,7 +117,7 @@ __aicore__ inline void RunTransit(
                     ReadGmSync(addr, w[L::recvRaw], kRawWireBytes);
                     const WireHeader h = ReadWireHeader(w[L::recvRaw + kRawHeaderPhysical]);
                     EP_DEVICE_ASSERT(ValidWireHeader(h, s, t, (1U << k), kKindRawBf16));
-                    WriteGmSync(sourceBase + mem.FinalRawOffset(t, k), w[L::recvRaw], kRawWireBytes);
+                    PublishWirePacket(sourceBase + mem.FinalRawOffset(t, k), w[L::recvRaw], kRawWireBytes);
                     seen |= (1U << k);
                 }
             }

@@ -436,7 +436,7 @@ def test_python_ep16_combine_mode_parser(monkeypatch):
     from deep_ep.backends.ubx.elastic import _parse_ep16_combine_mode
 
     monkeypatch.delenv("DEEPEP_UBX_EP16_COMBINE_MODE", raising=False)
-    assert _parse_ep16_combine_mode() == 1
+    assert _parse_ep16_combine_mode() == 0
     for env_val, expected in [
         ("0", 0), ("v0", 0), ("RAW", 0),
         ("1", 1), ("v1", 1), ("fp32", 1), ("pair_fp32", 1),
@@ -450,7 +450,7 @@ def test_python_ep16_combine_mode_parser(monkeypatch):
 
 
 def test_python_ep16_mte_combine_adapter_routing_and_ep32_isolation(monkeypatch):
-    """Verify EP16 combine-meta handles invoke combine_ep16_ubx (supporting do_cpu_sync=False capacity rows)
+    """Verify exact-row EP16 combine-meta handles invoke combine_ep16_ubx
     while EP32 handles keep using combine_low_latency."""
     import contextlib
     import sys
@@ -522,6 +522,7 @@ def test_python_ep16_mte_combine_adapter_routing_and_ep32_isolation(monkeypatch)
 
     comm_stream = SimpleNamespace(npu_stream=12345)
     runtime = SimpleNamespace(
+        rank=0,
         world_size=16,
         device=0,
         native=object(),
@@ -535,7 +536,7 @@ def test_python_ep16_mte_combine_adapter_routing_and_ep32_isolation(monkeypatch)
     monkeypatch.setattr(ubx_elastic, "runtime_of", lambda _buf: runtime)
     buf = SimpleNamespace(_handle_token="tok", _upload_low_latency=lambda data, dev: FakeTensor((len(data),), "torch.uint8", dev))
 
-    # Case 1: EP16 with do_cpu_sync=False capacity rows (16 * 32 * 8 = 4096).
+    # Case 1: EP16 with exact valid rows and separately retained metadata capacity.
     cap_rows = 16 * 32 * 8
     handle = SimpleNamespace(
         _buffer_token="tok",
@@ -548,6 +549,9 @@ def test_python_ep16_mte_combine_adapter_routing_and_ep32_isolation(monkeypatch)
         num_experts=384,
         num_max_tokens_per_rank=32,
         num_expanded_tokens=cap_rows,
+        rank=0,
+        world_size=16,
+        ubx_exact_rows=True,
         ubx_combine_meta_version=1,
         ubx_capacity_rows=cap_rows,
         send_counts=FakeTensor((384,), "torch.int32"),
@@ -563,6 +567,13 @@ def test_python_ep16_mte_combine_adapter_routing_and_ep32_isolation(monkeypatch)
         ("combine_ep16_ubx", 32, 3584, 8, 384, 32, cap_rows, "bfloat16", 1,
          ["comm_args", "input", "output", "send_counts", "ubx_pair_plan", "ubx_row_meta", "ubx_source_plan"])
     ]
+
+    handle.ubx_exact_rows = False
+    with pytest.raises(NotImplementedError, match="exact valid rows"):
+        ubx_elastic.combine(buf, x, handle, None, None, 0, 0, None, None, False, False)
+    handle.ubx_exact_rows = True
+    with pytest.raises(NotImplementedError, match="default stream options"):
+        ubx_elastic.combine(buf, x, handle, None, None, 0, 0, None, None, True, False)
 
     # Case 2: EP32 handle must NOT take EP16 MTE Combine; falls through to combine_low_latency.
     calls.clear()

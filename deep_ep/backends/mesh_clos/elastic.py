@@ -378,7 +378,7 @@ class ElasticBuffer:
         """Declare a reserved QP sizing query, not a generic DMA resource count."""
         _unavailable("ElasticBuffer.get_theoretical_num_qps")
 
-    def _notify_low_latency(self, indices: torch.Tensor, num_experts: int) -> Optional[int]:
+    def _notify_low_latency(self, indices: torch.Tensor, num_experts: int, require_unique: bool = False) -> Optional[int]:
         """Return exact expanded rows using the existing EP group, or None."""
         runtime = runtime_of(self)
         if runtime.group is None:
@@ -399,16 +399,25 @@ class ElasticBuffer:
         ids = indices.reshape(-1)
         valid = (ids >= 0) & (ids < num_experts)
         destinations = torch.where(valid, ids // (num_experts // runtime.world_size), 0)
-        counts = torch.zeros(runtime.world_size, dtype=torch.int32, device=indices.device)
+        counts = torch.zeros(runtime.world_size + int(require_unique), dtype=torch.int32, device=indices.device)
         counts.scatter_add_(0, destinations.to(torch.int64), valid.to(torch.int32))
+        if require_unique:
+            sorted_ids = indices.sort(dim=1).values
+            duplicate = (sorted_ids[:, 1:] == sorted_ids[:, :-1]) & (sorted_ids[:, 1:] >= 0) & (sorted_ids[:, 1:] < num_experts)
+            counts[-1] = duplicate.any().to(torch.int32)
         if store_group:
             # Exchange only the small rank histogram, using the existing Store.
             peers = runtime.group.all_gather(counts.cpu().tolist(), "ll dispatch counts")
+            if require_unique and any(peer[-1] for peer in peers):
+                raise ValueError("UBX EP16 Combine metadata requires distinct valid experts per token")
             return sum(peer[runtime.rank] for peer in peers)
         if backend == "gloo":
             counts = counts.cpu()
         dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=runtime.group)
-        return int(counts[runtime.rank].item())
+        values = counts.cpu().tolist()
+        if require_unique and values[-1]:
+            raise ValueError("UBX EP16 Combine metadata requires distinct valid experts per token")
+        return int(values[runtime.rank])
 
     @staticmethod
     def _upload_low_latency(data: bytes, device: torch.device) -> torch.Tensor:
@@ -484,6 +493,16 @@ class ElasticBuffer:
         b, h = hidden.shape
         k = topk_idx.shape[1]
         dtype = str(hidden.dtype).removeprefix("torch.")
+        emit_ubx_ep16_meta = (
+            runtime.ll_backend == "rdma"
+            and runtime.world_size == 16
+            and b in (32, 64, 128)
+            and h == 3584
+            and k == 8
+            and num_experts == 384
+            and dtype == "float8_e4m3fn"
+            and os.environ.get("DEEPEP_UBX_EP16_COMBINE_META", "1") != "0"
+        )
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -498,7 +517,7 @@ class ElasticBuffer:
                 retained = (hidden, indices, topk_weights) + (() if scales is None else (scales,))
                 runtime.notify_inflight = retained
                 try:
-                    rows = self._notify_low_latency(indices, num_experts) if do_cpu_sync is not False else None
+                    rows = self._notify_low_latency(indices, num_experts, require_unique=emit_ubx_ep16_meta) if do_cpu_sync is not False else None
                     c = plan["capacity_rows"]
                     output_rows = (
                         runtime.world_size * capacity * min(k, num_experts // runtime.world_size) if rows is None else c
@@ -530,16 +549,6 @@ class ElasticBuffer:
                         "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
-                    emit_ubx_ep16_meta = (
-                        runtime.ll_backend == "rdma"
-                        and runtime.world_size == 16
-                        and b in (32, 64, 128)
-                        and h == 3584
-                        and k == 8
-                        and num_experts == 384
-                        and dtype == "float8_e4m3fn"
-                        and os.environ.get("DEEPEP_UBX_EP16_COMBINE_META", "1") != "0"
-                    )
                     if emit_ubx_ep16_meta:
                         tensors["ubx_row_meta"] = torch.empty((c, 8), dtype=torch.int32, device=hidden.device)
                         tensors["ubx_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
@@ -578,6 +587,7 @@ class ElasticBuffer:
                     result.source_weights = tensors["source_weights"]
                     result.send_counts = tensors["send_counts"]
                     if emit_ubx_ep16_meta:
+                        result.ubx_exact_rows = rows is not None
                         result.ubx_combine_meta_version = 1
                         result.ubx_capacity_rows = c
                         result.ubx_row_meta = tensors["ubx_row_meta"]
