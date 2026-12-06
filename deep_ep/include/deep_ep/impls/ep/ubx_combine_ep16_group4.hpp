@@ -59,6 +59,9 @@ public:
             AscendC::Duplicate<float>(w_[wire_+i*kRawWireBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
         sync::Sync<AscendC::HardEvent::V_MTE3>();
+        // Pull ready headers overlap the Vector-cleared first payload block.
+        // V_MTE3 protects DMA readers, but Scalar header stores require V_S.
+        if constexpr(kPullStages)sync::Sync<AscendC::HardEvent::V_S>();
     }
     __aicore__ inline void Stage(uint64_t input,uint64_t localStage,uint64_t ready,const WireHeader& h){
         const uint32_t lane=Take();

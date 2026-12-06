@@ -93,6 +93,10 @@ def test_group4_production_packet_pipe_header_and_dma_lifetimes(tmp_path):
     stub=stub.replace('E==HardEvent::V_MTE3||E==HardEvent::V_MTE2','E==HardEvent::V_MTE3||E==HardEvent::V_MTE2||E==HardEvent::V_S')
     stub=stub.replace('assert(n==7168);++inputLoads;','assert(n==7168||n==512);++inputLoads;')
     stub=stub.replace('assert(p.a==1&&p.b==1&&p.d==16&&p.s==15);','assert(p.a==1&&p.b==1&&((p.d==16&&p.s==15)||(p.d==1&&p.s==16)));')
+    # V_MTE3 stalls DMA, not Scalar: retain overlapping initialization until V_S.
+    stub=stub.replace('inline unsigned maxLoads=0;', 'inline unsigned maxLoads=0;inline std::vector<std::function<void()>> initZeros;')
+    stub=stub.replace('template<HardEvent E>void WaitFlag(int i){', 'template<HardEvent E>void WaitFlag(int i){if constexpr(E==HardEvent::V_S)drain(initZeros);')
+    stub=stub.replace('for(unsigned i=0;i<n;++i)u.SetValue(i,v);}', 'if constexpr(std::is_same_v<T,uint32_t>){if(n==120){initZeros.push_back([=]{for(unsigned i=0;i<n;++i)u.SetValue(i,v);});return;}}for(unsigned i=0;i<n;++i)u.SetValue(i,v);}')
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_group4.hpp').read_text()
     packet=source[source.index('class PacketPipe {'):source.index('__aicore__ inline void SendRows(')]
     sender=source[source.index('__aicore__ inline void SendRows('):source.index('__aicore__ inline void ReduceGroups(')]
@@ -103,6 +107,7 @@ def test_group4_production_packet_pipe_header_and_dma_lifetimes(tmp_path):
     numeric_header_helpers+=io_source[io_source.index('__aicore__ inline WireHeader ReadWireHeader'):io_source.index('// Pre-fill all 15 fragment')]
     code=stub+r'''
 #define __gm__
+#include <type_traits>
 using bfloat16_t=uint16_t;
 namespace AscendC{
 enum class RoundMode{CAST_NONE};
@@ -152,6 +157,7 @@ inline void Acquire(const Context&,const Bank&,unsigned targets,AscendC::LocalTe
 struct L{static constexpr unsigned metadata=0,input=92160,wire=107520,flags=122880,sum=129024,work=129536,zero=133632,mask=138240,acc=49152,cast=63488;};
 struct WireHeader{uint32_t version,source,token,covered_mask,kind,weight_bits,reserved0,reserved1;};
 inline void WriteWireHeader(AscendC::LocalTensor<uint8_t>d,const WireHeader& h){
+ assert(AscendC::initZeros.empty());
  auto w=d.ReinterpretCast<uint32_t>();
  w.SetValue(0,h.version);w.SetValue(1,h.source);w.SetValue(2,h.token);w.SetValue(3,h.covered_mask);
  w.SetValue(4,h.kind);w.SetValue(5,h.weight_bits);w.SetValue(6,h.reserved0);w.SetValue(7,h.reserved1);
@@ -279,6 +285,14 @@ int main(){
     src=tmp_path/'packet.cpp';src.write_text(code);exe=tmp_path/'packet'
     subprocess.run([compiler,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
+    # Removing only the production V_S edge must expose the header/zero race.
+    fence='if constexpr(kPullStages)sync::Sync<AscendC::HardEvent::V_S>();'
+    assert code.count(fence)==1
+    bad=tmp_path/'packet-without-init-fence.cpp';bad.write_text(code.replace(fence,'',1))
+    bad_exe=tmp_path/'packet-without-init-fence'
+    subprocess.run([compiler,'-std=c++17','-O2','-I',str(ROOT/'deep_ep/include'),str(bad),'-o',str(bad_exe)],check=True)
+    failed=subprocess.run([str(bad_exe)],capture_output=True,text=True)
+    assert failed.returncode!=0 and 'initZeros.empty()' in failed.stderr
 
 def test_group4_transport_options_are_parsed_once_and_pinned(tmp_path):
     cc=shutil.which('c++')
