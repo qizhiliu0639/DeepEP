@@ -4,6 +4,7 @@
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp>
 #include <deep_ep/impls/ep/ubx_combine_ep16_io.hpp>
 #include <deep_ep/layout/ep/ubx_combine_ep16_group4.hpp>
+#include <deep_ep/impls/ep/ubx_combine_ep16_group4_pull_io.hpp>
 namespace deep_ep::ubx_combine_ep16::group4 {
 using direct::Input;using direct::Output;using direct::Load;using direct::Store;using direct::Read;using direct::Write;
 namespace sync=deep_ep::ubx_ep16;
@@ -54,20 +55,45 @@ public:
         for(uint32_t i=0U;i<lanes_;++i){
             freeV_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
             freeS_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_S>();
+            if constexpr(kPullStages)AscendC::Duplicate(w_[wire_+i*kRawWireBytes].ReinterpretCast<uint32_t>(),uint32_t(0U),120U);
             AscendC::Duplicate<float>(w_[wire_+i*kRawWireBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
         sync::Sync<AscendC::HardEvent::V_MTE3>();
     }
-    __aicore__ inline void Queue(uint64_t input,uint64_t destination,const WireHeader& h){
+    __aicore__ inline void Stage(uint64_t input,uint64_t localStage,uint64_t ready,const WireHeader& h){
         const uint32_t lane=Take();
+        Load(input,w_[input_+lane*direct::kInputStride],kRawDataBytes);
+        sync::Sync<AscendC::HardEvent::MTE2_MTE3>();
+        Store(localStage,w_[input_+lane*direct::kInputStride],kRawDataBytes);
+        WriteWireHeader(w_[wire_+lane*kRawWireBytes],h);
+        readyDest_[lane]=ready;stageLanes_[staged_++]=lane;
+        if(staged_==lanes_)FlushStages();
+    }
+    __aicore__ inline void FlushStages(){
+        if(!staged_)return;
+        // Drain LOCAL bodies before publishing remote ready+weight frames.
+        // This phase precedes all direct remote data writes on the sender.
+        sync::Sync<AscendC::HardEvent::MTE3_S>();
+        sync::Sync<AscendC::HardEvent::S_MTE3>();
+        for(uint32_t i=0U;i<staged_;++i){
+            const uint32_t lane=stageLanes_[i];
+            Store(readyDest_[lane],w_[wire_+lane*kRawWireBytes],512U);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeV_[lane]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(freeS_[lane]);used_|=1U<<lane;
+        }
+        staged_=0U;
+    }
+    __aicore__ inline void Queue(uint64_t input,uint64_t destination,const WireHeader& h){
+        FlushStages();const uint32_t lane=Take();
         Load(input,w_[input_+lane*direct::kInputStride],kRawDataBytes);
         sync::Sync<AscendC::HardEvent::MTE2_V>();
         Send(lane,w_[input_+lane*direct::kInputStride],destination,h);
     }
     __aicore__ inline void Partial(AscendC::LocalTensor<uint8_t> data,uint64_t destination,const WireHeader& h){
-        const uint32_t lane=Take();Send(lane,data,destination,h);
+        FlushStages();const uint32_t lane=Take();Send(lane,data,destination,h);
     }
     __aicore__ inline void Finish(){
+        FlushStages();
         for(uint32_t i=0U;i<lanes_;++i){
             Wait(i);GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(freeV_[i]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_S>(freeS_[i]);
@@ -95,7 +121,7 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(freeS_[lane]);used_|=1U<<lane;
     }
     AscendC::LocalTensor<uint8_t>w_;int32_t freeV_[6],freeS_[6];
-    uint32_t lanes_,input_,wire_,next_=0U,used_=0U;
+    uint32_t lanes_,input_,wire_,next_=0U,used_=0U,staged_=0U,stageLanes_[6];uint64_t readyDest_[6];
 };
 __aicore__ inline void SendRows(const Context& c,const Bank& b,AscendC::LocalTensor<uint8_t>w){
     const auto range=SplitRange(c.rows,c.core,kSend);if(!range.count)return;
@@ -111,22 +137,39 @@ __aicore__ inline void SendRows(const Context& c,const Bank& b,AscendC::LocalTen
         const uint32_t group=c.rank/4U,mask=plan::Mask(p,group);
         EP_DEVICE_ASSERT(mask&(1U<<k));
         const uint32_t target=plan::Reduce(s,group,mask)?group*4U+plan::Lane(p,group):s;
-        targets|=1U<<target;meta.SetValue(i*8U+7U,UINT32_MAX);
+        if constexpr(kPullStages){
+            if(plan::Reduce(s,group,mask))targets|=plan::StageReaders(c.rank);else targets|=1U<<target;
+        }else targets|=1U<<target;
+        meta.SetValue(i*8U+7U,UINT32_MAX);
         if(head[target]==UINT32_MAX)head[target]=i;else meta.SetValue(tail[target]*8U+7U,i);
         tail[target]=i;
     }
     Acquire(c,b,targets,w);
     PacketPipe pipe(w,kDeepSend?6U:2U,kDeepSend?kSendInput:L::input,kDeepSend?kSendWire:L::wire);pipe.Init();
+    // Grouped local staging/ready publication is completed before direct
+    // remote data writes, so body drains do not inherit their network latency.
+    for(uint32_t phase=0U;phase<(kPullStages?2U:1U);++phase){
     for(uint32_t step=0U;step<16U;++step){
         const uint32_t target=direct::Target(c.rank,c.core,step);
         for(uint32_t i=head[target];i!=UINT32_MAX;i=meta.GetValue(i*8U+7U)){
             const uint32_t s=meta.GetValue(i*8U),t=meta.GetValue(i*8U+1U),k=meta.GetValue(i*8U+2U);
             const plan::Plan p{meta.GetValue(i*8U+5U),meta.GetValue(i*8U+6U)};
             const bool reduce=plan::Reduce(s,c.rank/4U,plan::Mask(p,c.rank/4U));
+            if constexpr(kPullStages){
+                if(reduce!=(phase==0U))continue;
+                if(reduce){
+                    pipe.Stage(uint64_t(c.expert)+uint64_t(range.begin+i)*kRawDataBytes,
+                        c.bases[c.rank]+b.Inbox(s,t,k),c.bases[target]+b.Ready(s,t,k),
+                        WireHeader{kWireVersion,s,t,1U<<k,kKindRawBf16,meta.GetValue(i*8U+3U),c.rank,4U});
+                    continue;
+                }
+            }
             const uint64_t dest=c.bases[target]+(reduce?b.Inbox(s,t,k):b.Raw(t,k));
             pipe.Queue(uint64_t(c.expert)+uint64_t(range.begin+i)*kRawDataBytes,dest,
                 WireHeader{kWireVersion,s,t,1U<<k,kKindRawBf16,meta.GetValue(i*8U+3U),c.rank,0U});
         }
+    }
+    pipe.FlushStages();
     }
     pipe.Finish();
 }
@@ -151,10 +194,15 @@ __aicore__ inline void ReduceGroups(const Context& c,const Bank& b,AscendC::Loca
     }
     if(!left)return;
     Acquire(c,b,targets,w);PacketPipe pipe(w);pipe.Init();uint32_t scan=0U;
+    PullInputs pull(w,c.bases,c.rank);if constexpr(kPullStages)pull.Init();
     while(left){
         const uint32_t s=pending.GetValue(scan*4U),t=pending.GetValue(scan*4U+1U),mask=pending.GetValue(scan*4U+2U);
         const uint64_t input=c.bases[c.rank]+b.Inbox(s,t,0U);
-        if(Ready(input,0U,plan::Count(mask),w)){
+        const uint64_t ready=c.bases[c.rank]+b.Ready(s,t,0U);
+        const bool available=kPullStages?ReadyStages(ready,mask,w):Ready(input,0U,plan::Count(mask),w);
+        if(available){
+            if constexpr(kPullStages)pull.Accumulate(b,s,t,mask);
+            else{
             bool first=true;
             for(uint32_t k=0U;k<8U;++k)if(mask&(1U<<k)){
                 const WireHeader h=ReadPacket(input+uint64_t(k)*kRawWireBytes,w);
@@ -162,16 +210,17 @@ __aicore__ inline void ReduceGroups(const Context& c,const Bank& b,AscendC::Loca
                 AccumulateWeightedBf16(w[L::acc].ReinterpretCast<float>(),w[L::cast].ReinterpretCast<float>(),
                     w[L::input].ReinterpretCast<bfloat16_t>(),BitsToFloat(h.weight_bits),first);first=false;
             }
+            }
             AscendC::Cast(w[L::product].ReinterpretCast<bfloat16_t>(),w[L::acc].ReinterpretCast<float>(),AscendC::RoundMode::CAST_RINT,kHidden);
             AscendC::PipeBarrier<PIPE_V>();
             pipe.Partial(w[L::product],c.bases[s]+b.Partial(t,c.rank/4U),
                 WireHeader{kWireVersion,s,t,mask,kKindPartialBf16,0U,c.rank/4U,2U});
-            Clear(input,8U,w);
+            if constexpr(kPullStages)ClearReady(ready,w);else Clear(input,8U,w);
             --left;for(uint32_t j=0U;j<3U;++j)pending.SetValue(scan*4U+j,pending.GetValue(left*4U+j));
         }else ++scan;
         if(scan>=left)scan=0U;
     }
-    pipe.Finish();
+    pipe.Finish();if constexpr(kPullStages)pull.Finish();
 }
 __aicore__ inline void Final(const Context& c,const Bank& b,AscendC::LocalTensor<uint8_t>w){
     const auto range=SplitRange(c.bs,c.core-kSend-kReduce,kFinal);

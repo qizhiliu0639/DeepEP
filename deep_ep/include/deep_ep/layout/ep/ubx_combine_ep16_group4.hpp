@@ -11,14 +11,14 @@
 #endif
 namespace deep_ep::ubx_combine_ep16::group4 {
 constexpr uint32_t kOptMask=DEEPEP_UBX_EP16_GROUP4_OPT_MASK;
-static_assert(kOptMask<=3U);
-constexpr bool kDeepSend=(kOptMask&1U)!=0U,kCachedFinal=(kOptMask&2U)!=0U;
+static_assert(kOptMask<=7U);
+constexpr bool kDeepSend=(kOptMask&1U)!=0U,kCachedFinal=(kOptMask&2U)!=0U,kPullStages=(kOptMask&4U)!=0U;
 constexpr uint32_t kSendInput=32768U,kSendWire=77824U;
 namespace plan=deep_ep::ubx_ep16::group4;
 constexpr uint32_t kSend=24U,kReduce=16U,kFinal=16U;
 constexpr uint64_t kStateBase=direct::kControlBase+65536U;
 constexpr uint64_t kInboxBase=(768ULL<<20U);
-constexpr uint64_t kPartialBase=(896ULL<<20U);
+constexpr uint64_t kPartialBase=(896ULL<<20U),kReadyBase=(912ULL<<20U);
 struct Bank {
     uint64_t window;
     EP_GROUP4_LAYOUT_INLINE explicit Bank(uint32_t generation):window(uint64_t(generation&1U)*ubx::kWindowBytes){}
@@ -27,6 +27,9 @@ struct Bank {
     }
     EP_GROUP4_LAYOUT_INLINE uint64_t Raw(uint32_t t,uint32_t k)const{return window+direct::kDataBase+(uint64_t(t)*8U+k)*kRawWireBytes;}
     EP_GROUP4_LAYOUT_INLINE uint64_t Partial(uint32_t t,uint32_t group)const{return window+kPartialBase+(uint64_t(t)*4U+group)*kRawWireBytes;}
+    EP_GROUP4_LAYOUT_INLINE uint64_t Ready(uint32_t source,uint32_t t,uint32_t k)const{
+        return window+kReadyBase+((uint64_t(source)*kMaxBs+t)*8U+k)*512U;
+    }
     EP_GROUP4_LAYOUT_INLINE uint64_t Credit(uint32_t rank)const{return window+kPartialBase+uint64_t(kMaxBs)*4U*kRawWireBytes+uint64_t(rank)*32U;}
 };
 struct L {
@@ -49,7 +52,9 @@ static_assert(L::credit+512U<=L::mask && L::mask+128U<=L::output);
 static_assert(L::output+kRawDataBytes<=L::routes && L::routes+kMaxBs*32U<=L::weights);
 static_assert(L::weights+kMaxBs*32U<=L::scratch && L::scratch+512U<=L::stamp);
 static_assert(kInboxBase+uint64_t(16U)*kMaxBs*8U*kRawWireBytes<=kPartialBase);
-static_assert(kPartialBase+uint64_t(kMaxBs)*4U*kRawWireBytes+512U<ubx::kWindowBytes);
+static_assert(kPartialBase+uint64_t(kMaxBs)*4U*kRawWireBytes+512U<kReadyBase);
+static_assert(kReadyBase+uint64_t(16U)*kMaxBs*8U*512U<ubx::kWindowBytes);
+static_assert(4U*direct::kInputStride<=L::pending);
 static_assert(kStateBase+56U*512U<kCombineStateBase);
 static_assert(CombineBankLayout(0U).end<kInboxBase);
 } // namespace deep_ep::ubx_combine_ep16::group4

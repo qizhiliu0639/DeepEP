@@ -31,6 +31,9 @@ EP_GROUP4_INLINE Plan Build(const uint32_t (&experts)[8]){
 EP_GROUP4_INLINE constexpr bool Reduce(uint32_t source,uint32_t group,uint32_t mask){
     return group!=source/4U && Count(mask)>=2U;
 }
+// Local staging can be read by a different elected reducer on a later route.
+// All four possible old readers must retire before this producer reuses it.
+EP_GROUP4_INLINE constexpr uint32_t StageReaders(uint32_t owner){return 15U<<((owner/4U)*4U);}
 struct SourcePlan {uint32_t raw=0U,partials=0U,valid=0U,masks=0U,expected=0U;};
 EP_GROUP4_INLINE SourcePlan BuildSource(const uint32_t (&experts)[8],uint32_t source){
     const auto p=Build(experts);SourcePlan out;out.masks=p.masks;
