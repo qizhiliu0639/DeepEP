@@ -46,27 +46,29 @@ __aicore__ inline WireHeader ReadPacket(uint64_t raw,AscendC::LocalTensor<uint8_
 }
 class PacketPipe {
 public:
-    __aicore__ inline explicit PacketPipe(AscendC::LocalTensor<uint8_t>w):w_(w){}
+    __aicore__ inline explicit PacketPipe(AscendC::LocalTensor<uint8_t>w,
+        uint32_t lanes=2U,uint32_t input=L::input,uint32_t wire=L::wire)
+        :w_(w),lanes_(lanes),input_(input),wire_(wire){}
     __aicore__ inline void Init(){
         uint64_t mask[2]={255U,0U};
-        for(uint32_t i=0U;i<2U;++i){
+        for(uint32_t i=0U;i<lanes_;++i){
             freeV_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
             freeS_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_S>();
-            AscendC::Duplicate<float>(w_[L::wire+i*kRawWireBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
+            AscendC::Duplicate<float>(w_[wire_+i*kRawWireBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
         sync::Sync<AscendC::HardEvent::V_MTE3>();
     }
     __aicore__ inline void Queue(uint64_t input,uint64_t destination,const WireHeader& h){
         const uint32_t lane=Take();
-        Load(input,w_[L::input+lane*direct::kInputStride],kRawDataBytes);
+        Load(input,w_[input_+lane*direct::kInputStride],kRawDataBytes);
         sync::Sync<AscendC::HardEvent::MTE2_V>();
-        Send(lane,w_[L::input+lane*direct::kInputStride],destination,h);
+        Send(lane,w_[input_+lane*direct::kInputStride],destination,h);
     }
     __aicore__ inline void Partial(AscendC::LocalTensor<uint8_t> data,uint64_t destination,const WireHeader& h){
         const uint32_t lane=Take();Send(lane,data,destination,h);
     }
     __aicore__ inline void Finish(){
-        for(uint32_t i=0U;i<2U;++i){
+        for(uint32_t i=0U;i<lanes_;++i){
             Wait(i);GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(freeV_[i]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_S>(freeS_[i]);
         }
@@ -78,9 +80,9 @@ private:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(freeS_[lane]);used_&=~(1U<<lane);
         }
     }
-    __aicore__ inline uint32_t Take(){const uint32_t lane=next_++&1U;Wait(lane);return lane;}
+    __aicore__ inline uint32_t Take(){const uint32_t lane=next_++%lanes_;Wait(lane);return lane;}
     __aicore__ inline void Send(uint32_t lane,AscendC::LocalTensor<uint8_t> data,uint64_t destination,const WireHeader& h){
-        auto wire=w_[L::wire+lane*kRawWireBytes];
+        auto wire=w_[wire_+lane*kRawWireBytes];
         const auto dst=wire.ReinterpretCast<int32_t>(),src=data.ReinterpretCast<int32_t>();
         // Copy only data, never the 32B Scalar header in the last fragment.
         AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
@@ -92,7 +94,8 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeV_[lane]);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(freeS_[lane]);used_|=1U<<lane;
     }
-    AscendC::LocalTensor<uint8_t>w_;int32_t freeV_[2],freeS_[2];uint32_t next_=0U,used_=0U;
+    AscendC::LocalTensor<uint8_t>w_;int32_t freeV_[6],freeS_[6];
+    uint32_t lanes_,input_,wire_,next_=0U,used_=0U;
 };
 __aicore__ inline void SendRows(const Context& c,const Bank& b,AscendC::LocalTensor<uint8_t>w){
     const auto range=SplitRange(c.rows,c.core,kSend);if(!range.count)return;
@@ -112,7 +115,8 @@ __aicore__ inline void SendRows(const Context& c,const Bank& b,AscendC::LocalTen
         if(head[target]==UINT32_MAX)head[target]=i;else meta.SetValue(tail[target]*8U+7U,i);
         tail[target]=i;
     }
-    Acquire(c,b,targets,w);PacketPipe pipe(w);pipe.Init();
+    Acquire(c,b,targets,w);
+    PacketPipe pipe(w,kDeepSend?6U:2U,kDeepSend?kSendInput:L::input,kDeepSend?kSendWire:L::wire);pipe.Init();
     for(uint32_t step=0U;step<16U;++step){
         const uint32_t target=direct::Target(c.rank,c.core,step);
         for(uint32_t i=head[target];i!=UINT32_MAX;i=meta.GetValue(i*8U+7U)){
@@ -174,15 +178,30 @@ __aicore__ inline void Final(const Context& c,const Bank& b,AscendC::LocalTensor
     Read(uint64_t(c.routes),w[L::routes],c.bs*32U);Read(uint64_t(c.weights),w[L::weights],c.bs*32U);
     const auto routes=w[L::routes].ReinterpretCast<uint32_t>(),weights=w[L::weights].ReinterpretCast<uint32_t>();
     const auto pending=w[L::pending].ReinterpretCast<uint32_t>();
-    for(uint32_t i=0U;i<range.count;++i)pending.SetValue(i,range.begin+i);
+    for(uint32_t i=0U;i<range.count;++i){
+        const uint32_t t=range.begin+i;
+        if constexpr(kCachedFinal){
+            uint32_t experts[8];for(uint32_t k=0U;k<8U;++k)experts[k]=routes.GetValue(t*8U+k);
+            const auto task=plan::BuildSource(experts,c.rank);
+            pending.SetValue(i*8U,t);pending.SetValue(i*8U+1U,task.raw);
+            pending.SetValue(i*8U+2U,task.partials);pending.SetValue(i*8U+3U,task.valid);
+            pending.SetValue(i*8U+4U,task.masks);pending.SetValue(i*8U+5U,task.expected);
+        }else pending.SetValue(i,t);
+    }
     uint32_t left=range.count,scan=0U;
     while(left){
-        const uint32_t t=pending.GetValue(scan);uint32_t experts[8];
-        for(uint32_t k=0U;k<8U;++k)experts[k]=routes.GetValue(t*8U+k);
-        const auto p=plan::Build(experts);uint32_t raw=0U,partials=0U,valid=0U;
-        for(uint32_t g=0U;g<4U;++g){const uint32_t m=plan::Mask(p,g);valid|=m;if(plan::Reduce(c.rank,g,m))partials|=1U<<g;else raw|=m;}
+        uint32_t t;plan::SourcePlan task;
+        if constexpr(kCachedFinal){
+            t=pending.GetValue(scan*8U);task.raw=pending.GetValue(scan*8U+1U);
+            task.partials=pending.GetValue(scan*8U+2U);task.valid=pending.GetValue(scan*8U+3U);
+            task.masks=pending.GetValue(scan*8U+4U);task.expected=pending.GetValue(scan*8U+5U);
+        }else{
+            t=pending.GetValue(scan);uint32_t experts[8];
+            for(uint32_t k=0U;k<8U;++k)experts[k]=routes.GetValue(t*8U+k);
+            task=plan::BuildSource(experts,c.rank);
+        }
+        const uint32_t raw=task.raw,partials=task.partials,valid=task.valid,expected=task.expected;
         const uint64_t input=c.bases[c.rank]+b.Raw(t,0U),partial=c.bases[c.rank]+b.Partial(t,0U);
-        const uint32_t expected=plan::Count(raw)+plan::Count(partials);
         if(!expected || Ready(input,partial,expected,w)){
             bool first=true;uint32_t consumed=0U;
             for(uint32_t k=0U;k<8U;++k)if(raw&(1U<<k)){
@@ -192,7 +211,7 @@ __aicore__ inline void Final(const Context& c,const Bank& b,AscendC::LocalTensor
                 first=false;consumed|=1U<<k;
             }
             for(uint32_t g=0U;g<4U;++g)if(partials&(1U<<g)){
-                const WireHeader h=ReadPacket(partial+uint64_t(g)*kRawWireBytes,w);const uint32_t m=plan::Mask(p,g);
+                const WireHeader h=ReadPacket(partial+uint64_t(g)*kRawWireBytes,w);const uint32_t m=(task.masks>>(g*8U))&255U;
                 EP_DEVICE_ASSERT(h.version==kWireVersion && h.source==c.rank && h.token==t && h.covered_mask==m && h.kind==kKindPartialBf16 && h.reserved0==g && h.reserved1==2U && (consumed&m)==0U);
                 AccumulateWeightedBf16(w[L::acc].ReinterpretCast<float>(),w[L::cast].ReinterpretCast<float>(),w[L::input].ReinterpretCast<bfloat16_t>(),1.0f,first);
                 first=false;consumed|=m;
@@ -203,7 +222,10 @@ __aicore__ inline void Final(const Context& c,const Bank& b,AscendC::LocalTensor
             sync::Sync<AscendC::HardEvent::V_MTE3>();Store(uint64_t(c.out)+uint64_t(t)*kRawDataBytes,w[L::output],kRawDataBytes);
             // One output slot: drain before its next Cast/Duplicate, and clear async.
             sync::Sync<AscendC::HardEvent::MTE3_V>();Clear(input,8U,w);Clear(partial,4U,w);
-            --left;pending.SetValue(scan,pending.GetValue(left));
+            --left;
+            if constexpr(kCachedFinal){
+                for(uint32_t j=0U;j<6U;++j)pending.SetValue(scan*8U+j,pending.GetValue(left*8U+j));
+            }else pending.SetValue(scan,pending.GetValue(left));
         }else ++scan;
         if(scan>=left)scan=0U;
     }

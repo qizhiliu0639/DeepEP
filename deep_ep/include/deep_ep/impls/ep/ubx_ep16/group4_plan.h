@@ -31,5 +31,14 @@ EP_GROUP4_INLINE Plan Build(const uint32_t (&experts)[8]){
 EP_GROUP4_INLINE constexpr bool Reduce(uint32_t source,uint32_t group,uint32_t mask){
     return group!=source/4U && Count(mask)>=2U;
 }
+struct SourcePlan {uint32_t raw=0U,partials=0U,valid=0U,masks=0U,expected=0U;};
+EP_GROUP4_INLINE SourcePlan BuildSource(const uint32_t (&experts)[8],uint32_t source){
+    const auto p=Build(experts);SourcePlan out;out.masks=p.masks;
+    for(uint32_t g=0U;g<4U;++g){
+        const uint32_t mask=Mask(p,g);out.valid|=mask;
+        if(Reduce(source,g,mask))out.partials|=1U<<g;else out.raw|=mask;
+    }
+    out.expected=Count(out.raw)+Count(out.partials);return out;
+}
 } // namespace deep_ep::ubx_ep16::group4
 #undef EP_GROUP4_INLINE

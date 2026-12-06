@@ -16,6 +16,11 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_ep16
 static void __instantiate_kernel() {{auto p=reinterpret_cast<void*>(&combine_ep16_group4_jit);(void)p;}}
 )",ub);
     deep_jit::ascend::CompilerOptions options;options.extra_bisheng_flags=combine_ep16_flags(0U);
+    const char* maskRaw=std::getenv("DEEPEP_UBX_EP16_GROUP4_OPT_MASK");
+    const std::string mask=maskRaw?maskRaw:"0";
+    if(mask!="0" && mask!="1" && mask!="2" && mask!="3")
+        throw std::invalid_argument("Group4 optimization mask must be 0..3");
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_OPT_MASK="+mask);
     const auto kernel=jit->compile("combine_ep16_group4",source,options);
     deep_jit::ascend::LaunchOptions launch;launch.stream=static_cast<aclrtStream>(stream);launch.num_blocks=cores;launch.num_ubuf_bytes=ub;
     jit->launch(kernel,launch,expert,counts,meta,routes,weights,out,peers,rank,bs,rows,bytes);

@@ -6,7 +6,14 @@
 #else
 #define EP_GROUP4_LAYOUT_INLINE inline
 #endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_OPT_MASK
+#define DEEPEP_UBX_EP16_GROUP4_OPT_MASK 0
+#endif
 namespace deep_ep::ubx_combine_ep16::group4 {
+constexpr uint32_t kOptMask=DEEPEP_UBX_EP16_GROUP4_OPT_MASK;
+static_assert(kOptMask<=3U);
+constexpr bool kDeepSend=(kOptMask&1U)!=0U,kCachedFinal=(kOptMask&2U)!=0U;
+constexpr uint32_t kSendInput=32768U,kSendWire=77824U;
 namespace plan=deep_ep::ubx_ep16::group4;
 constexpr uint32_t kSend=24U,kReduce=16U,kFinal=16U;
 constexpr uint64_t kStateBase=direct::kControlBase+65536U;
@@ -29,6 +36,10 @@ struct L {
     static constexpr uint32_t output=138752U,routes=145920U,weights=150016U,scratch=154112U,stamp=154624U,bytes=154656U;
 };
 static_assert(L::bytes<=192U*1024U);
+// Sender never uses reducer accumulators, pending tasks or receive flag samples.
+static_assert(direct::kMaxRowsPerSender*32U<=kSendInput);
+static_assert(kSendInput+6U*direct::kInputStride<=kSendWire);
+static_assert(kSendWire+6U*kRawWireBytes<=L::credit);
 static_assert(L::metadata+1024U*32U<=L::pending && L::pending+1024U*16U<=L::acc);
 static_assert(L::acc+kHidden*4U<=L::cast && L::cast+kHidden*4U<=L::product);
 static_assert(L::product+kHidden*4U<=L::input && L::input+2U*direct::kInputStride<=L::wire);

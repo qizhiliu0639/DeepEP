@@ -39,6 +39,14 @@ int main(){
    assert(writers==(reduce?1U:0U));
   }
   assert(anchors<=3);
+  const auto task=group4::plan::BuildSource(experts,source);
+  unsigned raw=0,partials=0;
+  for(unsigned g=0;g<4;++g){
+   unsigned mask=0,count=0;for(unsigned k=0;k<8;++k)if(experts[k]<384 && experts[k]/96==g){mask|=1U<<k;++count;}
+   if(g!=source/4 && count>=2)partials|=1U<<g;else raw|=mask;
+  }
+  assert(task.raw==raw&&task.partials==partials&&task.valid==unionMask&&task.masks==p.masks);
+  assert(task.expected==group4::plan::Count(raw)+group4::plan::Count(partials));
   for(unsigned k=0;k<8;++k)assert(bool(unionMask&(1U<<k))==(experts[k]<384));
  }
  assert(group4::plan::First(0)==8 && group4::plan::Count(255)==8);
@@ -88,10 +96,10 @@ inline void WriteWireHeader(AscendC::LocalTensor<uint8_t>d,const WireHeader& h){
 }
 int main(){
  using namespace deep_ep::ubx_combine_ep16;
- for(unsigned count:{1U,2U,3U,7U,19U,128U}){
+ for(unsigned lanes:{2U,6U})for(unsigned count:{1U,2U,3U,7U,19U,128U}){
   direct::packets.clear();direct::destinations.clear();
-  std::vector<uint8_t> ub(32768,0xAA),data(7168);
-  group4::PacketPipe pipe({ub.data()});pipe.Init();
+  std::vector<uint8_t> ub(131072,0xAA),data(7168);
+  group4::PacketPipe pipe({ub.data()},lanes,lanes==6?32768:group4::L::input,lanes==6?77824:group4::L::wire);pipe.Init();
   std::vector<std::vector<uint8_t>> originals;
   for(unsigned i=0;i<count;++i){
    for(unsigned j=0;j<7168;++j)data[j]=uint8_t(i*7+j);
