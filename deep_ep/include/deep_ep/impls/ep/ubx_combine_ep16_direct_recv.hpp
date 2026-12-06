@@ -39,18 +39,12 @@ public:
     __aicore__ inline bool Ready(uint32_t token){
         const uint32_t valid=Valid(token);
         if(!valid)return true;
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
-        AscendC::DataCopy(w_[RecvLayout::flags],Input(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+480U),
-            AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,15U,0U});
-        sync::Sync<AscendC::HardEvent::MTE2_V>();
-        // All960 words are binary0/1 under token credits. No truncated mask,
-        // generation checksum or first-word-only flag check is used here.
-        AscendC::ReduceSum(w_[RecvLayout::sum].ReinterpretCast<float>(),
-            w_[RecvLayout::flags].ReinterpretCast<float>(),w_[RecvLayout::work].ReinterpretCast<float>(),
-            uint32_t(64U),uint32_t(kFlagWords/64U),uint32_t(8U));
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
-        sync::Sync<AscendC::HardEvent::V_S>();
-        return w_[RecvLayout::sum].ReinterpretCast<float>().GetValue(0U)==float(Popcount8(valid)*120U);
+        const uint64_t base=ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U);
+        const uint32_t count=Popcount8(valid);
+        // Negative-only filter: last-fragment flags never authorize payload use.
+        // A positive candidate must still pass the complete960-word check.
+        if(!ProbeFlags(base+kPacketBytes-kFlagBytes,kTopK,(kPacketBytes-kFlagBytes)/kFlagBytes,float(count*kFlagWordsPerFragment)))return false;
+        return ProbeFlags(base+kFragmentPayloadBytes,kFlagBlocks,(kFragmentBytes-kFlagBytes)/kFlagBytes,float(count*(kFlagWords/kTopK)));
     }
     __aicore__ inline void Reduce(uint32_t token){
         using L=RecvLayout;
@@ -118,6 +112,18 @@ public:
         sync::Sync<AscendC::HardEvent::MTE3_S>();
     }
 private:
+    __aicore__ inline bool ProbeFlags(uint64_t address,uint32_t blocks,uint32_t stride,float expected){
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
+        AscendC::DataCopy(w_[RecvLayout::flags],Input(address),
+            AscendC::DataCopyParams{uint16_t(blocks),1U,uint16_t(stride),0U});
+        sync::Sync<AscendC::HardEvent::MTE2_V>();
+        AscendC::ReduceSum(w_[RecvLayout::sum].ReinterpretCast<float>(),
+            w_[RecvLayout::flags].ReinterpretCast<float>(),w_[RecvLayout::work].ReinterpretCast<float>(),
+            uint32_t(64U),uint32_t(blocks/kFlagWordsPerFragment),uint32_t(8U));
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
+        sync::Sync<AscendC::HardEvent::V_S>();
+        return w_[RecvLayout::sum].ReinterpretCast<float>().GetValue(0U)==expected;
+    }
     __aicore__ inline void Issue(uint32_t token,uint32_t k,uint32_t member){
         const uint32_t lane=(inputSequence_+member)%kLanes;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
