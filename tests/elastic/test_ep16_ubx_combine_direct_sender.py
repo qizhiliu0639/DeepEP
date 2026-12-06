@@ -8,6 +8,7 @@ ROOT=Path(__file__).resolve().parents[2]
 @pytest.mark.parametrize("wire_option",[0,6,8,12,16])
 @pytest.mark.parametrize("flat_send",[0,1])
 def test_direct_sender_wire_order_and_lifetimes(tmp_path,wire_option,flat_send):
+    (tmp_path/"kernel_operator.h").write_text("#pragma once\n")
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
@@ -57,6 +58,7 @@ struct Pipe{
  template<AscendC::HardEvent E>void ReleaseEventID(int i){assert(AscendC::allocated[int(E)][i]&&!AscendC::flags[int(E)][i]);AscendC::allocated[int(E)][i]=false;}
 };
 inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
+#include <deep_ep/impls/ep/ubx_combine_ep16_direct_profile.hpp>
 namespace deep_ep::ubx_combine_ep16::direct {
 #ifndef DEEPEP_UBX_EP16_DIRECT_SEND_WIRES
 #define DEEPEP_UBX_EP16_DIRECT_SEND_WIRES 0
@@ -70,7 +72,7 @@ constexpr unsigned kSendWires=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?DEEPEP_UBX_EP16_
 constexpr unsigned kWireRetireWidth=kSendWires>8?2:1,kWireRetireGroups=kSendWires/kWireRetireWidth,kPackedEvents=kWireRetireGroups;
 constexpr unsigned kLanes=6,kRawDataBytes=7168,kInputStride=7424,kPacketBytes=7680,kMaxRowsPerSender=683,kMaxLocalRows=16384,kNoToken=UINT32_MAX;
 struct SendLayout{static constexpr unsigned metadata=0,input=22016,wire=input+kSendInputs*7424,creditFrame=wire+kSendWires*7680,creditMask=creditFrame+4096,scratch=creditMask+128,bytes=scratch+512;};
-struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;unsigned rank,bs,capacity_rows,core,send_cores,recv_cores,generation;};
+struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;unsigned rank,bs,capacity_rows,core,send_cores,recv_cores,generation;DirectProfile* profile=nullptr;};
 struct WorkRange{unsigned begin,count;};
 inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return {n*c/p,n*(c+1)/p-n*c/p};}
 struct Bank{uint64_t Raw(unsigned t,unsigned k)const{return (t*8+k)*7680;}};
