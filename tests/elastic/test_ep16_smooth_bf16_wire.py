@@ -43,7 +43,20 @@ struct VectorEpoch{unsigned value;void Copy(AscendC::LocalTensor<uint32_t> dst,u
 template<AscendC::HardEvent>void Sync(){}
 }
 ''' + methods + r'''
+struct Prefix {const unsigned* p;unsigned GetValue(unsigned i)const{assert(i<384);return p[i];}};
 int main(){
+ for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank){
+  std::array<unsigned,384> sums{};unsigned total=0;
+  for(unsigned i=0;i<384;++i){total+=(i+3)%(bs/8+1);sums[i]=total;}
+  Prefix prefix{sums.data()};
+  for(unsigned i=0;i<384;++i){unsigned prior=i?sums[i-1]:0,n=sums[i]-prior,row=0;
+   for(unsigned q=0;q<n;++q){unsigned d=u::zero::Descriptor(bs,rank,i/16,i%16,q);
+    assert(u::smooth::DescriptorRow(prefix,bs,rank,i%16,d,row)&&row==prior+q);
+    assert(!u::smooth::DescriptorRow(prefix,bs,rank^1,i%16,d,row));
+    assert(!u::smooth::DescriptorRow(prefix,bs,rank,(i%16)^1,d,row));}
+   assert(!u::smooth::DescriptorRow(prefix,bs,rank,i%16,u::zero::Descriptor(bs,rank,i/16,i%16,n),row));
+  }
+ }
  static_assert(u::smooth::kBf16HeaderPhysical/512==15);
  for(unsigned bs:{32U,64U,128U})for(unsigned bank:{0U,1U})for(bool dedup:{false,true}){
   u::smooth::Bf16BankLayout mem(bs,bank,dedup);

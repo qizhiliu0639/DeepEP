@@ -15,7 +15,9 @@ event.current_stream_wait()
 
 支持 EP16、RDMA backend、同机 16 rank、56 AIV、BS32/64/128、H3584、K8、E384、capacity<=256。所有 rank 必须使用同一种模式、shape、相同 Smooth 表和一致的调用轮次。每 token 的有效 expert ID 必须互不重复；范围外 expert 继续作为无效项处理。该接口不支持 Smooth 与 FP8 输入混用、缓存 handle、HT fallback、Combine 或内部 reference profile。未传 `smooth` 的 FP8/EP32 路径不变。
 
-共享表每 token 量化一次，同一 packet 可用于多个专家。逐专家表每个有效 `(token,k)` 单独量化，因此需要更多量化和 FirstHop 搬运；两种模式的吞吐不能等同。逐专家模式预留独立 mirror 槽，避免量化结果互相覆盖。两种模式都保留现有 2×8P、对称堆、8 槽管理和 Epoch/双 Bank 协议。
+逐专家模式在 Sender/Relay 传 BF16，按目标 Rank 去重；每 token 最多一份 BF16 FirstHop。接收核先把 packet 头映射回原 expert/source/token 行，再按连续行处理，在专家切换时加载 Smooth 表。共享模式仍每 token 量化一次、发送 INT8。
+
+本卡 24 个专家在 32 核分段下可能被切开，Smooth 读取不是固定 24 次，非空连续分段最多 55 行表读取。为保持映射与 scratch 生命周期，首版先完成本核映射并逐行量化写回；其头读取、等待和局部同步开销需设备验证。
 
 数值规则与 PR74 固定版本一致：`y=float32(x)*smooth`，`m=max(abs(y))`，`alpha=float32(127/m)`，`scale=float32(1/alpha)`，`q=RINT(y*alpha)` 后经 INT32→FP16→INT8。`m<=0` 时 q/scale 为零。有限输入也可能使中间乘积或 alpha 溢出；本适配未新增与 PR 不同的非有限转换规则，该范围不属于已验证数值域。
 
@@ -30,7 +32,7 @@ event.current_stream_wait()
 --backend rdma --do-cpu-sync 0
 ```
 
-将 `--smooth shared` 换为 `--smooth expert` 测逐专家表，逐组测试 BS32/64/128。ST 在 Host 构造具有负值、列变化以及专家间差异的 FP32 表，检查 H2D 内容，逐有效行核对 INT8 与 FP32 scale bits；不会从量化后的 hidden 里还原身份并排序。已有 correctness repeats 会变更 seed 并覆盖连续 Epoch/Bank 复用。profiler 入口名为 `dispatch_smooth_jit`，与 `dispatch_jit` 混入同一结果时拒绝计时。
+将 `--smooth shared` 换为 `--smooth expert` 测逐专家表，逐组测试 BS32/64/128。ST 在 Host 构造具有负值、列变化以及专家间差异的 FP32 表，检查 H2D 内容，逐有效行核对 INT8 与 FP32 scale bits；不会从量化后的 hidden 里还原身份并排序。已有 correctness repeats 会变更 seed 并覆盖连续 Epoch/Bank 复用。PerExpert profiler 入口名为 `dispatch_smooth_resident_jit`（Shared 仍为 `dispatch_smooth_jit`），与 `dispatch_jit` 混入同一结果时拒绝计时。
 
 `--clock-align --clock-align-mode graph` 沿用原校准和统一 deadline，不新增计时协议。`--skip-perf-test` 时仍是无 profiler 的正确性与 clock 检查，不产生 kernel Mean/P99。
 
@@ -38,4 +40,6 @@ event.current_stream_wait()
 
 CPU 测试执行实际量化 helper、stable q/header/mirror 规划、完整 Source/Relay 循环、事件与槽复用模型、prefix/task 映射和 4 B scale 写回，并覆盖 Python/native 接线与 ST 参数。这些不代替 CANN 编译或硬件正确性，也不能据此宣称目标 API、DMA 可见性、4 B tail 或性能已在实机通过。
 
-实现与维护规格见 [设计文档](specs/2026-12-06-ep16-smooth-int8.md)。数值参考：[PR74](https://github.com/lueelu/DeepEP/pull/74)，固定 `55f7bf493ad85f19a3a8793b4dfc81d01ea40205`；本分支父版 `468f7adcc4b51b3183830ff9824d810820cc5d9e`。未移植 PR 的 4×4 transport 或 Combine 协议。
+实现与维护规格见 [设计文档](specs/2026-12-06-ep16-smooth-int8.md)。数值参考：[PR74](https://github.com/lueelu/DeepEP/pull/74)，固定 `55f7bf493ad85f19a3a8793b4dfc81d01ea40205`；本分支是 **收端专家驻留量化** 试验版，基于 `bb0abb09`，沿用 `468f7ad` 的已保留优化。未移植 PR 的 4×4 transport 或 Combine 协议。
+
+两路线对照与实现边界见 [比较说明](ep16-smooth-route-comparison.md)。

@@ -11,7 +11,7 @@
 
 recv物理槽改为(source,token)，16*BS*8192，避免同目标Rank多个expert重复写GM。头字段为count+8个稳定q descriptor（原ZeroDescriptor编码）；每个BF16packet包含本token全部有效目标descriptor，Direct按Rank去重，Relay同样按Rank去重。
 Count帧[128..144)新增该目的Rank的token bitmap，空mask照常发布。每个Receiver本地读原8KiB count并算prefix/SmallReceiveTasks384。仅对本核输出范围涉及的source，按目的tokenbitmap扫描16片flags与64B头，将本核范围内descriptor的输出row映射到BF16物理槽；拒重复/缺失映射，再按原有连续输出行处理，专家切换才读smooth。该映射是rank去重所需的显式开销，不伪称目录完全消失。
-每核连续行段可能切开专家，因而每卡smooth读取上界为24+31行（非固定24行）；只扫描相关source，绝不将32核重复检查的头与Flag流量算成零。没有核间Barrier。
+每核连续行段可能切开专家，因而每卡smooth读取上界为24+31行（非固定24行）；只扫描相关source，绝不将32核重复检查的头与Flag流量算成零。没有核间Barrier。现有ST normal强制每token 8个不同Rank，该输入无rank去重流量收益；去重有效性另以同Rank多expert的CPU用例验证，不改正式normal输入。
 
 ## 路线2：Expert-major source/relay + INT8 recv
 
