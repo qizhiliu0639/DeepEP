@@ -7,7 +7,8 @@ ROOT=Path(__file__).resolve().parents[2]
 
 @pytest.mark.parametrize("wire_option",[0,6,8,12,16])
 @pytest.mark.parametrize("flat_send",[0,1])
-def test_direct_sender_wire_order_and_lifetimes(tmp_path,wire_option,flat_send):
+@pytest.mark.parametrize("lazy_flags",[0,1])
+def test_direct_sender_wire_order_and_lifetimes(tmp_path,wire_option,flat_send,lazy_flags):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
@@ -64,6 +65,10 @@ namespace deep_ep::ubx_combine_ep16::direct {
 #ifndef DEEPEP_UBX_EP16_DIRECT_FLAT_SEND
 #define DEEPEP_UBX_EP16_DIRECT_FLAT_SEND 0
 #endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_LAZY_FLAGS
+#define DEEPEP_UBX_EP16_DIRECT_LAZY_FLAGS 0
+#endif
+constexpr bool kLazyFlags=DEEPEP_UBX_EP16_DIRECT_LAZY_FLAGS!=0;
 constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
 constexpr unsigned kSendInputs=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?2:6;
 constexpr unsigned kSendWires=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?DEEPEP_UBX_EP16_DIRECT_SEND_WIRES:6;
@@ -129,5 +134,5 @@ int main(){
 }
 '''
     src=tmp_path/'send.cpp';src.write_text(code);exe=tmp_path/'send'
-    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-DDEEPEP_UBX_EP16_DIRECT_LAZY_FLAGS='+str(lazy_flags),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

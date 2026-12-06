@@ -20,7 +20,8 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
             }
             if(s<kPackedEvents)packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
-            AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
+            if constexpr(!kLazyFlags)
+                AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
         // Per-input release orders padding before MTE2; per-wire packed orders
         // flag initialization and Copy before MTE3. No global initialization drain.
@@ -61,6 +62,14 @@ private:
         const uint32_t group=wireLane/kWireRetireWidth;
         if(wireLane%kWireRetireWidth==0U)
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+        if constexpr(kLazyFlags){
+            if(!(initializedWires_&(1U<<wireLane))){
+                uint64_t mask[2]={0xffU,0U};
+                AscendC::Duplicate<float>(w_[SendLayout::wire+wireLane*kPacketBytes+480U].ReinterpretCast<float>(),
+                    1.0f,mask,uint8_t(15U),1U,16U);
+                initializedWires_|=1U<<wireLane;
+            }
+        }
         const auto src=w_[SendLayout::input+lane*kInputStride].ReinterpretCast<int32_t>();
         const auto dst=w_[SendLayout::wire+wireLane*kPacketBytes].ReinterpretCast<int32_t>();
         AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
@@ -88,7 +97,7 @@ private:
     }
     AscendC::LocalTensor<uint8_t>w_;
     int32_t freeInput_[kSendInputs],loaded_[kSendInputs],freeWire_[kWireRetireGroups],packed_[kPackedEvents];
-    uint64_t destinations_[kSendInputs],pairDestination_=0U;uint32_t queued_=0U,sent_=0U;
+    uint64_t destinations_[kSendInputs],pairDestination_=0U;uint32_t queued_=0U,sent_=0U,initializedWires_=0U;
 };
 
 __aicore__ inline uint32_t ValidateSendRow(const Context& ctx,AscendC::LocalTensor<uint32_t> meta,uint32_t i){
