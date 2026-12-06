@@ -17,7 +17,7 @@ public:
         ReceiverInputBytes,ReceiverOutputBytes,InitSlots,Reserved,StatCount};
     __aicore__ inline void Init(__gm__ uint8_t* address,uint32_t rank,uint32_t core,uint32_t bs) {
 #ifdef DEEPEP_LL_REFERENCE_PROFILE
-        record_=address?reinterpret_cast<__gm__ uint64_t*>(address)+core*profile::kWordsPerCore:nullptr;
+        record_=address?reinterpret_cast<__gm__ uint64_t*>(address)+core*::profile::kWordsPerCore:nullptr;
         rank_=rank;core_=core;bs_=bs;
 #endif
     }
@@ -70,5 +70,5 @@ private:
 #endif
 };
 static_assert(StageProfile::PointCount==27U && StageProfile::StatCount==32U,"EP16SM1 field layout");
-static_assert(profile::kWordsPerCore>=128U,"EP16SM1 reference record capacity");
+static_assert(::profile::kWordsPerCore>=128U,"EP16SM1 reference record capacity");
 }

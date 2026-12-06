@@ -11,3 +11,5 @@
 预计 .79 BS32 16rank×3 capture；使用原ST reference流程/warm10/settle100/Exp100/strictoracle/repeats3，clock-align按现有互斥关闭，不新增门控/时钟模型。用`summarize_ep16_smooth_profile.py`导出`cores.csv`、`summary.json`、`summary.md`。先确认48sample/2688core真实齐全再分析；部分结果不能称完成。角色之间只比较本核duration分布，最长localduration不是global最后结束核。无正式Mean/P99；正式性能仍使用独立OFF包+原clock-align graph。
 
 字段和命令见[规格](../specs/2026-12-06-smooth-stage-profile.md)。
+
+首轮 b8c 目标 JIT 拒绝 `profile::kWordsPerCore`：真实 include 顺序先声明 `deep_ep::ubx_ep16::profile`，遮蔽全局 `::profile`。本次仅将两处引用限定全局 namespace，并在 Sender/Receiver ON/OFF 实际模型中先包含真实 `sender_profile.h`。修复前四项均复现相同编译错误，修复后相关51项通过（实际ON/OFF4项、parser32项、汇总9项、接线6项）；不修改阶段/统计/同步/布局或生产00c。首轮raw/parsed均0，旧失败保留。

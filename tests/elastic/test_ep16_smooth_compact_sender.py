@@ -38,7 +38,7 @@ template<MemDsbT>void DataSyncBarrier(){++profile_model::barriers;}
 }
 inline void dcci_cachelines(uint8_t*,unsigned last){assert(last==1023);++profile_model::flushes;}
 '''
-    harness += '\n#include <deep_ep/impls/ep/ubx_ep16/smooth_stage_profile.h>\n'
+    harness += '\n#include <deep_ep/impls/ep/ubx_ep16/sender_profile.h>\n#include <deep_ep/impls/ep/ubx_ep16/smooth_stage_profile.h>\n'
     harness = harness.replace('unsigned quant=0,', 'unsigned slotUses[8]{},wraps=0;\nunsigned quant=0,')
     harness = harness.replace('if constexpr(E==HardEvent::MTE3_S)++model::records;', 'if constexpr(E==HardEvent::MTE3_S){++model::records;++model::slotUses[id];}')
     harness = harness.replace('allocated[int(E)][i]=false;', 'allocated[int(E)][i]=false;if constexpr(E==HardEvent::MTE3_S){model::wraps+=model::slotUses[i]>1;model::slotUses[i]=0;}')

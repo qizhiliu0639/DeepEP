@@ -37,6 +37,7 @@ template<MemDsbT>void DataSyncBarrier(){++profile_model::barriers;}
 }
 inline void dcci_cachelines(uint8_t*,unsigned last){assert(last==1023);++profile_model::flushes;}
 
+#include <deep_ep/impls/ep/ubx_ep16/sender_profile.h>
 #include <deep_ep/impls/ep/ubx_ep16/smooth_stage_profile.h>
 #include <deep_ep/impls/ep/ubx_ep16/compact_receiver_engine.h>
 #include <map>
