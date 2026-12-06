@@ -115,4 +115,3 @@ for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank)for(unsigned m
 }
 
 ''')
-
