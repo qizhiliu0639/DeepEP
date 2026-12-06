@@ -29,8 +29,8 @@ struct SendLayout {
     static constexpr uint32_t input=22016U;
     static constexpr uint32_t wire=input+kLanes*kInputStride;
     static constexpr uint32_t creditFrame=wire+kLanes*kPacketBytes;
-    static constexpr uint32_t creditMask=creditFrame+4096U;
-    static constexpr uint32_t scratch=creditMask+128U;
+    static constexpr uint32_t creditMask=creditFrame+16U*4096U;
+    static constexpr uint32_t scratch=creditMask+16U*128U;
     static constexpr uint32_t bytes=scratch+512U;
 };
 struct RecvLayout {

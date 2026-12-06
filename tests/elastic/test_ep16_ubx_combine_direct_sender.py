@@ -56,7 +56,7 @@ struct Pipe{
 inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
 namespace deep_ep::ubx_combine_ep16::direct {
 constexpr unsigned kLanes=6,kRawDataBytes=7168,kInputStride=7424,kPacketBytes=7680,kMaxRowsPerSender=683,kMaxLocalRows=16384,kNoToken=UINT32_MAX;
-struct SendLayout{static constexpr unsigned metadata=0,input=22016,wire=input+6*7424,creditFrame=wire+6*7680,creditMask=creditFrame+4096,scratch=creditMask+128,bytes=scratch+512;};
+struct SendLayout{static constexpr unsigned metadata=0,input=22016,wire=input+6*7424,creditFrame=wire+6*7680,creditMask=creditFrame+16*4096,scratch=creditMask+16*128,bytes=scratch+512;};
 struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;unsigned rank,bs,capacity_rows,core,send_cores,recv_cores,generation;};
 struct WorkRange{unsigned begin,count;};
 inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return {n*c/p,n*(c+1)/p-n*c/p};}
@@ -71,10 +71,13 @@ inline void Store(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){
  assert(n==7680);std::vector<uint8_t>before(u.p,u.p+n);destinations.push_back(a);
  AscendC::stores.push_back([=]{assert(std::memcmp(before.data(),u.p,n)==0);assert(!packets.count(a));packets[a]=std::vector<uint8_t>(u.p,u.p+n);});
 }
-inline void LoadCreditFrame(const Context&c,const Bank&,unsigned target,AscendC::LocalTensor<uint8_t>u){
- ++creditReads;std::memset(u.p+SendLayout::creditMask,255,c.bs);
- // Target0 is deliberately unavailable on the first sweep; other targets progress.
- if(c.generation>=3&&target==0&&creditReads<=16)std::memset(u.p+SendLayout::creditMask,0,c.bs);
+inline void LoadCreditFrames(const Context&c,const Bank&,unsigned targets,AscendC::LocalTensor<uint8_t>u){
+ ++creditReads;
+ for(unsigned target=0;target<16;++target)if(targets&(1U<<target)){
+  std::memset(u.p+SendLayout::creditMask+target*128,255,c.bs);
+  // Target0 unavailable on the first sweep; other targets must progress.
+  if(c.generation>=3&&target==0&&creditReads==1)std::memset(u.p+SendLayout::creditMask,0,c.bs);
+ }
 }
 namespace sync{template<AscendC::HardEvent E>void Sync(){AscendC::SetFlag<E>(7);AscendC::WaitFlag<E>(7);}}
 }

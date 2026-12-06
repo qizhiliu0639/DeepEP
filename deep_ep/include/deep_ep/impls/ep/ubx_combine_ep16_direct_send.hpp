@@ -83,14 +83,16 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     SendPipeline pipe(w);pipe.Init();
     uint32_t remaining=range.count;
     while(remaining){
+        uint32_t targets=0U;
+        for(uint32_t target=0U;target<16U;++target)if(head[target]!=kNoToken)targets|=1U<<target;
+        LoadCreditFrames(ctx,bank,targets,w);
         for(uint32_t step=0;step<16U;++step){
             const uint32_t s=Target(ctx.rank,ctx.core,step);
             if(head[s]==kNoToken)continue;
-            LoadCreditFrame(ctx,bank,s,w);
             uint32_t previous=kNoToken,i=head[s];
             while(i!=kNoToken){
                 const uint32_t b=i*8U,next=meta.GetValue(b+5U),t=meta.GetValue(b+1U),k=meta.GetValue(b+2U);
-                const bool ready=ctx.generation<3U || w[SendLayout::creditMask].GetValue(t)==0xffU;
+                const bool ready=ctx.generation<3U || w[SendLayout::creditMask+s*128U].GetValue(t)==0xffU;
                 if(ready){
                     if(previous==kNoToken)head[s]=next;
                     else meta.SetValue(previous*8U+5U,next);

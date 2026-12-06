@@ -33,13 +33,18 @@ __aicore__ inline void Read(uint64_t address,AscendC::LocalTensor<uint8_t> ub,ui
 __aicore__ inline void Write(uint64_t address,AscendC::LocalTensor<uint8_t> ub,uint32_t bytes){
     sync::Sync<AscendC::HardEvent::S_MTE3>();Store(address,ub,bytes);sync::Sync<AscendC::HardEvent::MTE3_S>();
 }
-// Populates SendLayout::creditMask[t]==0xff iff all eight credit words match N-2.
-__aicore__ inline void LoadCreditFrame(const Context& ctx,const Bank& bank,uint32_t target,AscendC::LocalTensor<uint8_t> w){
+// Snapshot each active target before sending. Only one MTE2/V/Scalar join for
+// the entire peer set; every token still requires all eight N-2 credit words.
+__aicore__ inline void LoadCreditFrames(const Context& ctx,const Bank& bank,uint32_t targets,AscendC::LocalTensor<uint8_t> w){
     if(ctx.generation<3U)return;
     sync::Sync<AscendC::HardEvent::V_MTE2>();
-    Load(ctx.peer_bases[target]+bank.credit,w[SendLayout::creditFrame],ctx.bs*32U);
+    for(uint32_t target=0U;target<16U;++target)if(targets&(1U<<target))
+        Load(ctx.peer_bases[target]+bank.credit,w[SendLayout::creditFrame+target*4096U],ctx.bs*32U);
     sync::Sync<AscendC::HardEvent::MTE2_V>();
-    AscendC::Compares(w[SendLayout::creditMask],w[SendLayout::creditFrame].ReinterpretCast<uint32_t>(),ctx.generation-2U,AscendC::CMPMODE::EQ,ctx.bs*8U);
+    for(uint32_t target=0U;target<16U;++target)if(targets&(1U<<target))
+        AscendC::Compares(w[SendLayout::creditMask+target*128U],
+            w[SendLayout::creditFrame+target*4096U].ReinterpretCast<uint32_t>(),
+            ctx.generation-2U,AscendC::CMPMODE::EQ,ctx.bs*8U);
     sync::Sync<AscendC::HardEvent::V_S>();
 }
 } // namespace deep_ep::ubx_combine_ep16::direct

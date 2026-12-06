@@ -172,7 +172,7 @@ def test_production_credit_frame_requires_all_eight_words(tmp_path):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp').read_text()
-    begin=source.index('__aicore__ inline void LoadCreditFrame(')
+    begin=source.index('__aicore__ inline void LoadCreditFrames(')
     end=source.index('\n} // namespace',begin)
     function=source[begin:end]
     src=tmp_path/'credit.cpp';exe=tmp_path/'credit'
@@ -183,6 +183,7 @@ def test_production_credit_frame_requires_all_eight_words(tmp_path):
 #include <vector>
 #include <cassert>
 #include <cstring>
+#include <functional>
 namespace AscendC {
 enum class HardEvent{V_MTE2,MTE2_V,V_S};
 enum class CMPMODE{EQ};
@@ -197,13 +198,19 @@ void Compares(LocalTensor<uint8_t> out,LocalTensor<uint32_t> in,uint32_t value,C
 }
 }
 namespace deep_ep::ubx_combine_ep16::direct {
-namespace sync {template<AscendC::HardEvent E>void Sync(){}}
+inline std::vector<std::function<void()>> queued;
+inline unsigned joins=0,activeTargets=0;
+namespace sync {template<AscendC::HardEvent E>void Sync(){
+ if constexpr(E==AscendC::HardEvent::MTE2_V){++joins;for(auto& f:queued)f();queued.clear();}
+}}
 struct Context{const uint64_t* peer_bases;unsigned bs,generation;};
 std::array<uint32_t,1024> remote;
 unsigned loads=0;
 uint64_t expectedAddress;
 void Load(uint64_t address,AscendC::LocalTensor<uint8_t> out,unsigned count){
- assert(address==expectedAddress);++loads;std::memcpy(out.p,remote.data(),count);
+ assert((address&0xffffffffULL)==(expectedAddress&0xffffffffULL));
+ unsigned target=unsigned(address>>36)-1;assert(activeTargets&(1U<<target));
+ ++loads;queued.push_back([=]{std::memcpy(out.p,remote.data(),count);});
 }
 ''' + function + r'''
 }
@@ -215,16 +222,27 @@ int main(){
  for(unsigned bs:{32U,64U,128U})for(unsigned target=0;target<16;++target){
   d::Context c{bases.data(),bs,1};d::Bank b(1);
   auto before=d::loads;
-  d::LoadCreditFrame(c,b,target,{ub.data()});assert(before==d::loads);
-  c.generation=3;d::remote.fill(1);d::expectedAddress=bases[target]+b.credit;
-  d::LoadCreditFrame(c,b,target,{ub.data()});
-  for(unsigned t=0;t<bs;++t)assert(ub[d::SendLayout::creditMask+t]==255);
+  d::LoadCreditFrames(c,b,1U<<target,{ub.data()});assert(before==d::loads);
+  c.generation=3;d::activeTargets=1U<<target;d::remote.fill(1);d::expectedAddress=bases[target]+b.credit;
+  d::LoadCreditFrames(c,b,1U<<target,{ub.data()});
+  for(unsigned t=0;t<bs;++t)assert(ub[d::SendLayout::creditMask+target*128+t]==255);
   for(unsigned word=0;word<bs*8;++word){
    d::remote[word]=0;
-   d::LoadCreditFrame(c,b,target,{ub.data()});
-   assert(ub[d::SendLayout::creditMask+word/8]==uint8_t(255U&~(1U<<(word%8))));
+   d::LoadCreditFrames(c,b,1U<<target,{ub.data()});
+   assert(ub[d::SendLayout::creditMask+target*128+word/8]==uint8_t(255U&~(1U<<(word%8))));
    d::remote[word]=1;
   }
+ }
+ // Concurrent all-target and sparse snapshots: a single acquire, no inactive reads.
+ for(unsigned mask:{0xffffU,0x8001U,0x24U}){
+  d::Context c{bases.data(),128,9};d::Bank b(9);d::remote.fill(7);d::activeTargets=mask;
+  d::expectedAddress=b.credit;auto before=d::loads,joins=d::joins;
+  d::LoadCreditFrames(c,b,mask,{ub.data()});
+  assert(d::joins==joins+1 && d::queued.empty());
+  unsigned n=0;for(unsigned target=0;target<16;++target)if(mask&(1U<<target)){
+   ++n;for(unsigned t=0;t<128;++t)assert(ub[d::SendLayout::creditMask+target*128+t]==255);
+  }
+  assert(d::loads==before+n);
  }
 }
 ''')
