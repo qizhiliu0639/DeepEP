@@ -4,8 +4,9 @@
 #include <deep_ep/impls/ep/ubx_ep16/zero_receiver_plan.h>
 namespace deep_ep::ubx_dispatch_ep16 {
 constexpr uint32_t kZeroReceiverUbBytes=u::ZeroReceiverUbLayout::bytes;
-struct ZeroReceiverPayloadIo {
-    ReceiverDeviceIo& io;
+template<class IO>
+struct ZeroReceiverPayloadIoT {
+    IO& io;
     AscendC::LocalTensor<uint8_t> w;
     u::VectorEpoch& epoch;
     uint64_t recv;
@@ -40,6 +41,7 @@ struct ZeroReceiverPayloadIo {
     __aicore__ inline void OutputRow(uint32_t slot,uint32_t row) {io.OutputDense(0U,slot*4096U,1U,&row);}
     __aicore__ inline void Record(uint32_t slot) {io.Record(slot);}
 };
+using ZeroReceiverPayloadIo=ZeroReceiverPayloadIoT<ReceiverDeviceIo>;
 template<class Trace>
 __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const u::ZeroBankLayout& mem,
     const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace trace) {

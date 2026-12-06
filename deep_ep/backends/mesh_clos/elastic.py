@@ -420,7 +420,7 @@ class ElasticBuffer:
         pinned.copy_(source)
         return pinned.to(device=device, non_blocking=True)
 
-    def _low_latency_plan(self, x, topk_idx, topk_weights, num_experts, capacity):
+    def _low_latency_plan(self, x, topk_idx, topk_weights, num_experts, capacity, smooth=None):
         """Check only Host metadata before selecting LL; never read routes."""
         import torch
 
@@ -429,6 +429,15 @@ class ElasticBuffer:
         if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
             return None
         b, h = hidden.shape
+        if smooth is not None:
+            if (runtime.world_size != 16 or runtime.ll_backend != "rdma"
+                    or b not in (32, 64, 128) or h != 3584 or num_experts != 384
+                    or hidden.dtype != torch.bfloat16 or scales is not None
+                    or not isinstance(smooth, torch.Tensor) or smooth.dtype != torch.float32
+                    or tuple(smooth.shape) not in ((1, h), (num_experts, h))
+                    or not smooth.is_contiguous() or smooth.device != hidden.device
+                    or hidden.device.type != "npu"):
+                raise ValueError("Smooth INT8 requires EP16 RDMA BF16 [B,3584] and contiguous FP32 [1,H] or [384,H] on the input NPU")
         if (
             type(capacity) is not int
             or not b <= capacity <= 256
@@ -441,6 +450,8 @@ class ElasticBuffer:
         if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2:
             return None
         k = topk_idx.shape[1]
+        if smooth is not None and k != 8:
+            raise ValueError("Smooth INT8 requires topk=8")
         if type(num_experts) is not int or num_experts < runtime.world_size or num_experts % runtime.world_size:
             return None
         if (self.hidden and h != self.hidden) or (self.num_topk and k != self.num_topk):
@@ -468,12 +479,13 @@ class ElasticBuffer:
                 return None
         if scales is not None and not scales.is_contiguous():
             return None
-        return require_native("ElasticBuffer.dispatch").low_latency_layout(
-            runtime.world_size, capacity, h, k, num_experts, str(hidden.dtype).removeprefix("torch.")
-        )
+        layout_args = (runtime.world_size, capacity, h, k, num_experts,
+                       str(hidden.dtype).removeprefix("torch."))
+        native = require_native("ElasticBuffer.dispatch")
+        return native.low_latency_layout(*layout_args, True) if smooth is not None else native.low_latency_layout(*layout_args)
 
     def _dispatch_low_latency(
-        self, x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
+        self, x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan, smooth=None
     ):
         import torch
         from ...utils.event import EventHandle, EventOverlap
@@ -491,11 +503,11 @@ class ElasticBuffer:
             with npu.stream(runtime.stream):
                 producer.current_stream_wait()
                 indices = topk_idx.clone() if do_handle_copy else topk_idx
-                for value in (hidden, topk_idx, indices, topk_weights, scales):
+                for value in (hidden, topk_idx, indices, topk_weights, scales, smooth):
                     if value is not None:
                         value.record_stream(runtime.stream)
                 # Every allocation is kept alive on error after the first collective.
-                retained = (hidden, indices, topk_weights) + (() if scales is None else (scales,))
+                retained = (hidden, indices, topk_weights) + (() if scales is None else (scales,)) + (() if smooth is None else (smooth,))
                 runtime.notify_inflight = retained
                 try:
                     rows = self._notify_low_latency(indices, num_experts) if do_cpu_sync is not False else None
@@ -512,11 +524,12 @@ class ElasticBuffer:
                         "indices": indices.to(torch.int32),
                         "weights": topk_weights,
                         "scales": scales,
-                        "output": torch.empty((output_rows, h), dtype=hidden.dtype, device=hidden.device),
+                        "output": torch.empty((output_rows, h), dtype=torch.int8 if smooth is not None else hidden.dtype, device=hidden.device),
                         "output_scales": torch.empty(
-                            (output_rows, (h + 127) // 128), dtype=scales.dtype, device=hidden.device
+                            (output_rows, 1 if smooth is not None else (h + 127) // 128),
+                            dtype=torch.float32 if smooth is not None else scales.dtype, device=hidden.device
                         )
-                        if scales is not None
+                        if scales is not None or smooth is not None
                         else None,
                         "expert_recv_counts": torch.empty(
                             (num_experts // runtime.world_size,), dtype=torch.int64, device=hidden.device
@@ -530,6 +543,8 @@ class ElasticBuffer:
                         "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    if smooth is not None:
+                        tensors["smooth"] = smooth
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -579,7 +594,7 @@ class ElasticBuffer:
                     raise
             event.current_stream_wait()
             runtime.notify_inflight = None
-            return (out, out_scales) if scales is not None else out, None, None, result, event
+            return (out, out_scales) if scales is not None or smooth is not None else out, None, None, result, event
 
     def _combine_low_latency(
         self,
@@ -703,6 +718,7 @@ class ElasticBuffer:
         do_expand: Optional[bool] = None,
         do_zero_padding: bool = False,
         use_aligned_col_major_sf: bool = False,
+        smooth: Optional[torch.Tensor] = None,
     ) -> Tuple[
         Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]],
         Optional[torch.Tensor],
@@ -714,6 +730,10 @@ class ElasticBuffer:
 
         Supports H <= 7168: BF16 (H divisible by 16) or FP8 E4M3FN (H divisible by 128,
         with FP32 [T,H/128] scales),
+        Smooth INT8 accepts BF16 plus contiguous FP32 smooth=[1,H] or [E,H]
+        on the same NPU, returning (INT8 [R,H], FP32 [R,1]). It requires EP16
+        RDMA, 56 cores, B=32/64/128, H3584, K8, E384 and capacity<=256.
+        Tables must agree across ranks. Cached calls and HT fallback are rejected.
         Fresh calls with resolved num_max_tokens_per_rank <= 256 prefer LL;
         unsupported LL options use HT only before payload launch. HT supports
         fresh/cached expanded routing with expert_alignment=1, num_qps=0/2,
@@ -738,11 +758,17 @@ class ElasticBuffer:
 
         runtime = runtime_of(self)
         runtime.ensure_alive()
+        if smooth is not None:
+            from ...utils.ll_reference_profile import _state as reference_state
+            if id(self) in getattr(reference_state, "active", {}):
+                raise ValueError("Smooth INT8 does not support LL reference profiling")
         native, npu = require_native("ElasticBuffer.dispatch"), npu_api()
         if getattr(runtime, "combine_only", False):
             raise ValueError("Dispatch requires combine_only=False when constructing ElasticBuffer")
         if issubclass(type(handle), EPHandle) and handle.is_low_latency:
             raise NotImplementedError("Cached dispatch is not supported for LL handles")
+        if smooth is not None and handle is not None:
+            raise ValueError("Smooth INT8 does not support cached dispatch")
         if handle is None:
             hidden = x[0] if isinstance(x, tuple) and len(x) == 2 else x
             if isinstance(hidden, torch.Tensor) and hidden.ndim == 2:
@@ -775,7 +801,10 @@ class ElasticBuffer:
                     and do_zero_padding is False
                     and use_aligned_col_major_sf is False
                 )
-                plan = self._low_latency_plan(x, topk_idx, topk_weights, num_experts, capacity) if ll_options else None
+                smooth_options = {} if smooth is None else {"smooth": smooth}
+                plan = self._low_latency_plan(
+                    x, topk_idx, topk_weights, num_experts, capacity, **smooth_options
+                ) if ll_options else None
                 if plan is not None:
                     if runtime.capacity != 8 << 30:
                         raise ValueError(
@@ -783,8 +812,10 @@ class ElasticBuffer:
                             f"got {runtime.capacity} bytes for EP{runtime.world_size}"
                         )
                     return self._dispatch_low_latency(
-                        x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
+                        x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan, **smooth_options
                     )
+        if smooth is not None:
+            raise ValueError("Unsupported Smooth INT8 dispatch shape or options; HT fallback is disabled")
         with runtime.notify_lock:
             error, signature = None, []
             try:

@@ -54,6 +54,7 @@ __aicore__ inline void WaitZeroCounts(uint64_t address,
     ReadGm(address,snapshot,8192U);
     u::Sync<AscendC::HardEvent::S_V>();
 }
+template<bool ExportAssignments=false>
 __aicore__ inline void ProduceZeroCounts(DispatchContext& ctx,uint32_t core,
     const u::ZeroBankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {
     const uint32_t rank=ctx.view.rank,target=core-24U,paired=rank^2U;
@@ -65,6 +66,22 @@ __aicore__ inline void ProduceZeroCounts(DispatchContext& ctx,uint32_t core,
     AscendC::PipeBarrier<PIPE_V>();
     CountZeroDestination(w,mem.bs,target,frame);
     if(target==paired) u::BuildZeroBitmap(w,mem.bs,rank,frame[96U]);
+    if constexpr(ExportAssignments) {
+        if(target==paired) {
+            // Retire the Vector zero fill before Scalar writes disjoint mask bytes.
+            u::Sync<AscendC::HardEvent::V_S>();
+            const auto routes=w.ReinterpretCast<uint32_t>();
+            const auto masks=frame[128U];
+            for(uint32_t token=0U;token<mem.bs;++token) {
+                uint8_t mask=0U;
+                for(uint32_t k=0U;k<8U;++k) {
+                    const uint32_t expert=routes.GetValue(token*8U+k);
+                    if(expert<384U && u::zero::TwoHop(rank,expert/24U)) mask|=uint8_t(1U<<k);
+                }
+                masks.SetValue(token,mask);
+            }
+        }
+    }
     epoch.Copy(frame[480U].ReinterpretCast<uint32_t>(),8U);
     // Publish Vector histogram, bitmap, and epoch flags before the frame write.
     u::Sync<AscendC::HardEvent::S_MTE3>();

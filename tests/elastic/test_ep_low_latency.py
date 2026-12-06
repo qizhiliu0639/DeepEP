@@ -120,6 +120,7 @@ def case_config(args, m):
         "dtype": args.dtype,
         "do_cpu_sync": bool(args.do_cpu_sync),
         "fp8_scale_dtype": args.fp8_scale_dtype,
+        **({"smooth": args.smooth} if getattr(args, "smooth", None) else {}),
     }
 
 
@@ -152,6 +153,7 @@ def comparison_metadata(args, world, m):
                 case=case_config(args,m), route=args.route, seed=args.seed,
                 routing=routing_metadata(world, args.num_tokens, args.num_experts, args.seed, args.route),
                 route_sha256=getattr(args, 'sample_route_sha256', None),
+                smooth_table_sha256=getattr(args, 'smooth_table_sha256', None),
                 warmup=args.warmup, num_iters=args.num_iters, perf_tail=args.perf_tail,
                 delay_rows=args.delay_rows, delay_cols=args.delay_cols, group_backend=args.group_backend,
                 timer_mode='reference' if diagnostic_requested(args) else None,
@@ -174,11 +176,14 @@ def validate_native_cases(native, cases, world):
         dtype = {"bf16": "bfloat16", "fp8": "float8_e4m3fn"}[case.dtype]
         shape = (world, case.num_tokens, case.hidden, case.num_topk, case.num_experts)
         try:
-            if native.low_latency_layout(*shape, dtype) is None:
+            smooth = getattr(case, "smooth", None)
+            plan = native.low_latency_layout(*shape, dtype, True) if smooth else native.low_latency_layout(*shape, dtype)
+            if plan is None:
                 raise ValueError("dispatch layout rejected")
-            native.low_latency_combine_tiling(
-                *shape, "bfloat16", validate_args(case, world)
-            )
+            if not smooth:
+                native.low_latency_combine_tiling(
+                    *shape, "bfloat16", validate_args(case, world)
+                )
         except (ValueError, RuntimeError) as exc:
             raise ValueError(
                 f"Unsupported LL combination {case_config(case, validate_args(case, world))}: {exc}"
@@ -215,6 +220,8 @@ def make_parser():
     parser.add_argument("--hidden", nargs="+", action=MatrixValues, type=int, default=7168)
     parser.add_argument("--num-topk", nargs="+", action=MatrixValues, type=int, default=8)
     parser.add_argument("--num-experts", nargs="+", action=MatrixValues, type=int, default=128)
+    parser.add_argument("--smooth", choices=("shared", "expert"), default=None,
+                        help="BF16 Smooth INT8 Dispatch, shared [1,H] or expert [E,H]")
     parser.add_argument("--dtype", nargs="+", action=MatrixValues, choices=("bf16", "fp8"), default="bf16")
     parser.add_argument(
         "--fp8-scale-dtype",
@@ -298,7 +305,7 @@ def make_parser():
 DISPATCH_LOGICAL_NAME = "dispatch_server_dedup_kernel"
 # AOT and JIT expose different task names for the same logical Dispatch. Both
 # are admitted here, once, so the ordinary and graph extraction paths agree.
-DISPATCH_PROFILER_ENTRIES = ("dispatch_server_dedup_kernel", "dispatch_jit")
+DISPATCH_PROFILER_ENTRIES = ("dispatch_server_dedup_kernel", "dispatch_jit", "dispatch_smooth_jit")
 WAIT_PROFILER_ENTRY = "clock_wait_table"
 PROFILER_LOGICAL_NAMES = {name: DISPATCH_LOGICAL_NAME for name in DISPATCH_PROFILER_ENTRIES}
 
@@ -579,6 +586,11 @@ def validate_args(args, world):
                 values = {key: getattr(case, key) for key in MATRIX_FIELDS}
                 raise ValueError(f"Unsupported LL combination {values}: {exc}") from exc
         return max(capacities)
+    if getattr(args, "smooth", None):
+        if (world != 16 or args.dtype != "bf16" or args.num_tokens not in (32, 64, 128)
+                or args.hidden != 3584 or args.num_topk != 8 or args.num_experts != 384
+                or not args.dispatch_only or args.backend != "rdma" or diagnostic_requested(args)):
+            raise ValueError("Smooth ST requires EP16 RDMA BF16 BS32/64/128 H3584 K8 E384, --dispatch-only, no stage diagnostics")
     if args.num_bytes != 8 << 30:
         raise ValueError("LL ST requires --num-bytes 8589934592 (exactly 8 GiB)")
     if world not in (16, 32, 64, 128, 256):
@@ -843,6 +855,10 @@ def verify_dispatch(recv, handle, entries, args, world, m):
         raise AssertionError("LL recv token metadata differs from R/C contract")
     if handle.num_recv_tokens_per_expert_list != (None if exact else []):
         raise AssertionError("Unexpected CPU expert-list field")
+    if getattr(args, "smooth", None):
+        from ep16_smooth_reference import verify_smooth_dispatch
+        verify_smooth_dispatch(recv, entries, args, world, m, payload)
+        return
     if isinstance(recv, tuple):
         if recv[1].dtype != getattr(torch, args.fp8_scale_dtype) or recv[1].shape != (
             expected_rows,
@@ -2000,6 +2016,15 @@ def run_case(buffer, args, rank, world, m, mode):
     if not torch.equal(weights.cpu(), host_weights):
         raise AssertionError("Routing weights changed during Host-to-NPU transfer")
 
+    smooth_options = {}
+    if getattr(args, "smooth", None):
+        from ep16_smooth_reference import make_smooth
+        smooth_host = make_smooth(args.smooth, args.num_experts, args.hidden)
+        smooth_device = smooth_host.npu()
+        if not torch.equal(smooth_device.cpu(), smooth_host):
+            raise AssertionError("Smooth table changed during Host-to-NPU transfer")
+        smooth_options["smooth"] = smooth_device
+
     def dispatch():
         return buffer.dispatch(
             x,
@@ -2012,9 +2037,13 @@ def run_case(buffer, args, rank, world, m, mode):
             do_handle_copy=bool(args.do_handle_copy),
             num_compute_units=args.num_sms,
             num_qps=args.num_qps,
+            **smooth_options,
         )
 
     import hashlib
+
+    if smooth_options:
+        args.smooth_table_sha256 = hashlib.sha256(smooth_host.numpy().tobytes(order="C")).hexdigest()
 
     mapped = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines() if len(line.split()) >= 6}
     classes = [

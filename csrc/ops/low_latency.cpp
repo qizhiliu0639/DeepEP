@@ -22,6 +22,7 @@
 #include "../kernels/combine/low_latency/combine_layout.h"
 #include "../kernels/combine/low_latency/ep_memory_server_dedup_combine_tiling.h"
 #include "kernels/ep/dispatch.hpp"
+#include "kernels/ep/dispatch_smooth.hpp"
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -87,10 +88,12 @@ uint8_t* reference_profile(py::dict tensors, uint32_t cores)
         throw std::invalid_argument("LL reference profile requires 512-byte alignment");
     return pointer;
 }
-deep_ep::EpMemoryServerDedupLayout layout(int p, int b, int h, int k, int e, bool fp8)
+deep_ep::EpMemoryServerDedupLayout layout(int p, int b, int h, int k, int e, bool fp8, bool smooth = false)
 {
     const uint32_t coreNum = query_ll_core_config().active;
-    const auto mode = fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
+    if (smooth && (fp8 || p != 16 || coreNum != 56 || b > 256 || h != 3584 || k != 8 || e != 384))
+        throw std::invalid_argument("Unsupported Smooth INT8 layout");
+    const auto mode = smooth ? deep_ep::EpServerDedupInputMode::SmoothInt8 : fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
                          : deep_ep::EpServerDedupInputMode::Plain16;
     if (b <= 0 || b > 65536) {
         throw std::invalid_argument("LL dispatch exceeds topology, shape, UB or workspace limits");
@@ -277,19 +280,20 @@ void bind_low_latency(py::module_& module)
                "Wait until deadlines[index] (device cycles) on every active AIV core; "
                "records, when requested, are int64[num_iters][cores][16] with the four "
                "leading words per slot holding enter, release, batch and core.");
-    module.def("low_latency_layout", [](int p, int b, int h, int k, int e, const std::string& dtype) {
+    module.def("low_latency_layout", [](int p, int b, int h, int k, int e, const std::string& dtype, bool smooth) {
         // A rejected shape is a Host-only capability result, not a launch failure.
         check_dispatch_dtype(dtype);
         try {
-            auto plan = layout(p, b, h, k, e, dtype == "float8_e4m3fn");
+            auto plan = layout(p, b, h, k, e, dtype == "float8_e4m3fn", smooth);
             py::dict result;
             result["capacity_rows"] = plan.capacityRows;
-            result["scale_packs"] = (h + 127) / 128;
+            result["scale_packs"] = smooth ? 1 : (h + 127) / 128;
             return py::object(result);
         } catch (const std::invalid_argument&) {
             return py::object(py::none());
         }
-    });
+    }, py::arg("world"), py::arg("capacity"), py::arg("hidden"), py::arg("topk"),
+       py::arg("experts"), py::arg("dtype"), py::arg("smooth") = false);
     module.def("low_latency_comm_args", [](Session& session) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
         if (session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
@@ -349,16 +353,22 @@ void bind_low_latency(py::module_& module)
         check_dispatch_dtype(dtype);
         // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present",
         // everything else is plain BF16 on the same kernel.
+        const bool smooth = tensors.contains("smooth") && !tensors["smooth"].is_none();
+        if (smooth && tensors.contains("ll_reference_profile") && !tensors["ll_reference_profile"].is_none())
+            throw std::invalid_argument("Smooth INT8 does not support LL reference profiling");
         const bool fp8 = dtype == "float8_e4m3fn";
         const uint32_t cores = pin_session_cores(session);
-        if (session.ll_rdma() && !deep_ep::ubx::Supported(
+        if (smooth && (fp8 || !session.ll_rdma() || session.world() != 16 || cores != 56 ||
+                       (b != 32 && b != 64 && b != 128) || h != 3584 || k != 8 || e != 384 || capacity > 256))
+            throw std::invalid_argument("Smooth INT8 requires EP16 RDMA, 56 AIV, BF16 BS32/64/128 H3584 K8 E384, capacity<=256");
+        if (!smooth && session.ll_rdma() && !deep_ep::ubx::Supported(
                 uint32_t(session.world()), cores, uint32_t(b), uint32_t(h),
                 uint32_t(k), uint32_t(e), fp8)) {
             throw std::invalid_argument(
                 "UBX Dispatch requires EP16 or EP32, 56 AIV, uniform BS32/64/128, "
                 "hidden=3584, topk=8, experts=384 and FP8 input; other configurations are not yet ported");
         }
-        const auto mode = fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
+        const auto mode = smooth ? deep_ep::EpServerDedupInputMode::SmoothInt8 : fp8 ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
                               : deep_ep::EpServerDedupInputMode::Plain16;
         const auto plan = deep_ep::get_dispatch_buffer_size(
             uint32_t(session.world()), uint32_t(capacity), uint32_t(h), uint32_t(k), uint32_t(e), mode, cores);
@@ -376,7 +386,7 @@ void bind_low_latency(py::module_& module)
         void* x = get("input", {b, h}, dtype.c_str());
         void* expert_ids = get("indices", {b, k}, "int32");
         void* expert_scales = get("weights", {b, k}, "float32");
-        void* expand_x_out = get("output", {rows, h}, dtype.c_str());
+        void* expand_x_out = get("output", {rows, h}, smooth ? "int8" : dtype.c_str());
         // Both formats occupy four bytes per 128 hidden elements. The kernel
         // transports opaque bytes: FP32 per-128 or packed E8M0 per-32.
         const char* scale_dtype = "int32";
@@ -386,7 +396,7 @@ void bind_low_latency(py::module_& module)
                 scale_dtype = "float32";
             }
         }
-        void* dynamic_scales_out = fp8 ? get("output_scales", {rows, (h + 127) / 128}, scale_dtype) : nullptr;
+        void* dynamic_scales_out = smooth ? get("output_scales", {rows, 1}, "float32") : fp8 ? get("output_scales", {rows, (h + 127) / 128}, scale_dtype) : nullptr;
         void* expert_token_nums_out = get("expert_recv_counts", {e / session.world()}, "int64");
         void* send_counts_out = get("send_counts", {e}, "int32");
         void* token_type_out = get("token_type", {c}, "int32");
@@ -397,25 +407,56 @@ void bind_low_latency(py::module_& module)
         void* source_mask_out = get("source_mask", {capacity}, "int32");
         void* source_weights_out = get("source_weights", {capacity, k}, "float32");
         void* input_scales = fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr;
+        bool shared_smooth = false;
+        if (smooth) {
+            auto table = py::reinterpret_borrow<py::object>(tensors["smooth"]);
+            auto shape = table.attr("shape").cast<Shape>();
+            if (shape != Shape{1, h} && shape != Shape{e, h})
+                throw std::invalid_argument("Smooth table must have shape [1,H] or [E,H]");
+            require_npu(tensors["input"], "Smooth input");
+            require_npu(table, "Smooth table");
+            if (!table.attr("device").attr("__eq__")(tensors["input"].attr("device")).cast<bool>())
+                throw std::invalid_argument("Smooth table must share the input NPU");
+            if (tensors.contains("scales") && !tensors["scales"].is_none())
+                throw std::invalid_argument("Smooth input cannot also carry FP8 scales");
+            input_scales = tensor(table, shape, "float32");
+            shared_smooth = shape[0] == 1;
+        }
         void* profile_out = reference_profile(tensors, cores);
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;
         session.workspace();  // Validate the owning context before launch.
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
-        deep_ep::launch_dispatch(
-            x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
-            expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
-            relay_read_index_out, source_mask_out, source_weights_out, input_scales,
-            peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
-            session.rank(), b, deep_ep::kNumRanksPerHost,
-            session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
-            session.ll_rdma() ? int(session.ll_rdma_qps()) : 0,
-            int64_t(session.capacity()), shmemx_get_ffts_config(),
-            session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
-            int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
-            int(group), fp8, dedup, session.ll_rdma(),
-            reinterpret_cast<void*>(stream_address));
+        if (smooth) {
+            deep_ep::launch_dispatch_smooth(
+                x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
+                expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
+                relay_read_index_out, source_mask_out, source_weights_out, input_scales,
+                peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
+                session.rank(), b, deep_ep::kNumRanksPerHost,
+                session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
+                session.ll_rdma() ? int(session.ll_rdma_qps()) : 0,
+                int64_t(session.capacity()), shmemx_get_ffts_config(),
+                session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
+                int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
+                int(group), shared_smooth,
+                reinterpret_cast<void*>(stream_address));
+        } else {
+            deep_ep::launch_dispatch(
+                x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out,
+                expert_token_nums_out, send_counts_out, token_type_out, destination_index_out,
+                relay_read_index_out, source_mask_out, source_weights_out, input_scales,
+                peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
+                session.rank(), b, deep_ep::kNumRanksPerHost,
+                session.ll_rdma() ? int(deep_ep::rdma::kBackend) : 0,
+                session.ll_rdma() ? int(session.ll_rdma_qps()) : 0,
+                int64_t(session.capacity()), shmemx_get_ffts_config(),
+                session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
+                int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
+                int(group), fp8, dedup, session.ll_rdma(),
+                reinterpret_cast<void*>(stream_address));
+        }
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {

@@ -51,6 +51,15 @@ struct ZeroBankLayout : BankLayout {
         localRoutes=plan=descriptor=0U;
     }
 };
+// Expert Smooth keeps one immutable mirror per original (token,k).
+struct SmoothBankLayout : ZeroBankLayout {
+    __aicore__ constexpr SmoothBankLayout(uint32_t tokens,uint32_t bank,bool shared)
+        : ZeroBankLayout(tokens,bank) {
+        countRecv=mirror+uint64_t(tokens)*(shared?1U:8U)*kLocalSlotBytes;
+        countRelay=countRecv+16U*512U;end=countRelay+6U*512U;
+    }
+};
+static_assert(SmoothBankLayout(128U,1U,false).end<2U*ubx::kWindowBytes,"Smooth bank bounds");
 namespace zero {
 __aicore__ constexpr bool TwoHop(uint32_t source,uint32_t target) {
     return ((source^target)&2U)!=0U && source/4U!=target/4U;

@@ -2,6 +2,7 @@
 from pathlib import Path
 import subprocess
 import runpy
+import pytest
 _bitmap = runpy.run_path(str(Path(__file__).with_name("test_ep16_zero_polish_bitmap.py")))
 bitmap_model, bitmap_production = _bitmap["bitmap_model"], _bitmap["bitmap_production"]
 ROOT = Path(__file__).resolve().parents[2]
@@ -14,14 +15,20 @@ def extract(text, name):
     while depth:
         depth += (text[end] == '{') - (text[end] == '}')
         end += 1
+    previous = text.rfind("\n", 0, start - 1) + 1
+    if text[previous:start].startswith("template<"):
+        start = previous
     return text[start:end]
 
 
-def test_zero_control_topology_layout_and_actual_workers(tmp_path):
+@pytest.mark.parametrize("export_assignments", [False, True])
+def test_zero_control_topology_layout_and_actual_workers(tmp_path, export_assignments):
     control = (ROOT / 'deep_ep/include/deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp').read_text()
     workers = extract(control, 'ProduceZeroCounts') + extract(control, 'RelayZeroCounts')
+    workers = workers.replace('template<bool ExportAssignments=false>',
+                              'template<bool ExportAssignments=' + str(export_assignments).lower() + '>')
     source = tmp_path / 'zero_control.cpp'
-    source.write_text(bitmap_model() + r'''
+    source.write_text('#define TEST_ASSIGNMENTS ' + str(int(export_assignments)) + '\n' + bitmap_model() + r'''
 #define __aicore__
 #define PIPE_V 0
 #include <deep_ep/layout/ep/ubx_dispatch_ep16.hpp>
@@ -101,6 +108,13 @@ int main(){
    for(unsigned token=0;token<bs;++token)for(unsigned k=0;k<8;++k){unsigned e=routes[s][token*8+k];
     if(e<384&&e/24==d)++expected[e%24];
     if(d==(s^2)&&e<384&&u::zero::TwoHop(s,e/24))expected[24+token/32]|=1U<<(token%32);}
+   if(TEST_ASSIGNMENTS && d==(s^2)) {
+    auto* mask=reinterpret_cast<uint8_t*>(expected)+128;
+    for(unsigned token=0;token<bs;++token)for(unsigned k=0;k<8;++k) {
+     unsigned e=routes[s][token*8+k];
+     if(e<384 && u::zero::TwoHop(s,e/24)) mask[token]|=uint8_t(1U<<k);
+    }
+   }
    for(unsigned i=120;i<128;++i)expected[i]=bank+3;
    assert(std::memcmp(data.data(),expected,512)==0);
   }
