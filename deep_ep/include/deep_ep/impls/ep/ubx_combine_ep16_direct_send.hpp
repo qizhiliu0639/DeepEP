@@ -8,18 +8,18 @@ public:
     __aicore__ inline void Init(){
         uint64_t mask[2]={0xffU,0U};
         for(uint32_t s=0;s<kSendInputs;++s){
-            freeInput_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
-            loaded_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>();
+            freeInput_[s]=sync::Allocate<AscendC::HardEvent::V_MTE2>(s);
+            loaded_[s]=sync::Allocate<AscendC::HardEvent::MTE2_V>(s);
             AscendC::Duplicate(w_[SendLayout::input+s*kInputStride+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
         }
         for(uint32_t s=0;s<kSendWires;++s){
             if(s%kWireRetireWidth==0U){
                 const uint32_t group=s/kWireRetireWidth;
-                freeWire_[group]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
+                freeWire_[group]=sync::Allocate<AscendC::HardEvent::MTE3_V>(group);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
             }
-            if(s<kPackedEvents)packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
+            if(s<kPackedEvents)packed_[s]=sync::Allocate<AscendC::HardEvent::V_MTE3>(s);
             AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
         // Per-input release orders padding before MTE2; per-wire packed orders
@@ -42,15 +42,15 @@ public:
             PostPair(((sent_-1U)%kSendWires)/kWireRetireWidth,0U,false);
         for(uint32_t s=0;s<kSendInputs;++s){
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_V>(loaded_[s]);
+            sync::Release<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
+            sync::Release<AscendC::HardEvent::MTE2_V>(loaded_[s]);
         }
         for(uint32_t s=0;s<kWireRetireGroups;++s){
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
+            sync::Release<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
         }
         for(uint32_t s=0;s<kPackedEvents;++s)
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE3>(packed_[s]);
+            sync::Release<AscendC::HardEvent::V_MTE3>(packed_[s]);
         sync::Sync<AscendC::HardEvent::MTE3_S>();
     }
 private:

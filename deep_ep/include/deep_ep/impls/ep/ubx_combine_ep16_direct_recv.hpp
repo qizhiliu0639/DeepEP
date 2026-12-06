@@ -22,14 +22,14 @@ public:
         AscendC::Duplicate(w_[L::readyFrame].ReinterpretCast<uint32_t>(),ctx_.generation,kMaxBs*8U);
         sync::Sync<AscendC::HardEvent::V_MTE3>();
         for(uint32_t lane=0U;lane<kLanes;++lane){
-            inputFree_[lane]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
-            inputReady_[lane]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>();
+            inputFree_[lane]=sync::Allocate<AscendC::HardEvent::V_MTE2>(lane);
+            inputReady_[lane]=sync::Allocate<AscendC::HardEvent::MTE2_V>(lane);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
         }
-        probeFree_=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
+        probeFree_=sync::Allocate<AscendC::HardEvent::V_MTE2>(6U);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
         for(uint32_t lane=0U;lane<2U;++lane){
-            outputFree_[lane]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
+            outputFree_[lane]=sync::Allocate<AscendC::HardEvent::MTE3_V>(lane);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[lane]);
         }
     }
@@ -106,14 +106,14 @@ public:
     __aicore__ inline void Finish(){
         for(uint32_t lane=0U;lane<kLanes;++lane){
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_V>(inputReady_[lane]);
+            sync::Release<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
+            sync::Release<AscendC::HardEvent::MTE2_V>(inputReady_[lane]);
         }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
-        GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(probeFree_);
+        sync::Release<AscendC::HardEvent::V_MTE2>(probeFree_);
         for(uint32_t lane=0U;lane<2U;++lane){
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[lane]);
-            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(outputFree_[lane]);
+            sync::Release<AscendC::HardEvent::MTE3_V>(outputFree_[lane]);
         }
         sync::Sync<AscendC::HardEvent::MTE3_S>();
     }

@@ -5,7 +5,8 @@ import subprocess
 import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
-def test_receiver_flag_credit_weights_and_helpers(tmp_path):
+@pytest.mark.parametrize("fixed_events",[0,1])
+def test_receiver_flag_credit_weights_and_helpers(tmp_path,fixed_events):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
@@ -91,6 +92,9 @@ inline void Write(uint64_t a,AscendC::LocalTensor<uint8_t>s,unsigned n){Store(a,
 namespace sync{template<AscendC::HardEvent E>void Sync(){AscendC::SetFlag<E>(7);AscendC::WaitFlag<E>(7);}}
 }
 ''')
+    import runpy
+    inject=runpy.run_path(str(Path(__file__).with_name('ep16_direct_events_mock.py')))['inject_events']
+    stub.write_text(inject(stub.read_text(),ROOT))
     code=r'''
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_recv.hpp>
 using namespace deep_ep::ubx_combine_ep16::direct;
@@ -158,8 +162,10 @@ int main(){
  for(unsigned j=0;j<32;++j)assert(ub[j]==0xA5&&ub[ub.size()-1-j]==0xA5);
  assert(m2.tasks.empty()&&m3.tasks.empty()&&vec.tasks.empty());
  for(unsigned e=0;e<10;++e)for(unsigned i=0;i<8;++i)assert(!AscendC::flags[e][i]&&!AscendC::allocated[e][i]);
+ if(kFixedEvents)assert(eventAllocCalls==0&&eventReleaseCalls==0&&eventFetchCalls==0);
+ else assert(eventAllocCalls>0&&eventAllocCalls==eventReleaseCalls&&eventFetchCalls>0);
 }
 '''
     src=tmp_path/'recv.cpp';src.write_text(code);exe=tmp_path/'recv'
-    subprocess.run([compiler,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_FIXED_EVENTS='+str(fixed_events),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

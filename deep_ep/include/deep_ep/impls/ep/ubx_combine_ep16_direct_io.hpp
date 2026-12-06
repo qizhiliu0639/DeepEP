@@ -2,9 +2,8 @@
 #include <kernel_operator.h>
 #include <deep_ep/common/exception.hpp>
 #include <deep_ep/layout/ep/ubx_combine_ep16_direct.hpp>
-#include <deep_ep/impls/ep/ubx_ep16/sync.hpp>
+#include <deep_ep/impls/ep/ubx_combine_ep16_direct_events.hpp>
 namespace deep_ep::ubx_combine_ep16::direct {
-namespace sync=deep_ep::ubx_ep16;
 struct Context {
     const __gm__ uint64_t* peer_bases;
     __gm__ uint8_t *expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;

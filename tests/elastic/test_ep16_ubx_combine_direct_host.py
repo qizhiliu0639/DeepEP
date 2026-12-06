@@ -19,10 +19,21 @@ def test_direct_host_options_pin(tmp_path):
 #include <stdexcept>
 #include <string>
 #include <cassert>
+#include <utility>
 '''+parser+'''
 struct Session{uint32_t combine_ep16_path_=UINT32_MAX;void check_context(){}
 '''+method+'''};
 int main(){
+ unsetenv("DEEPEP_UBX_EP16_DIRECT_FIXED_EVENTS");assert(!combine_ep16_direct_fixed_events(32,24));
+ for(const char* v:{"0","1"}){setenv("DEEPEP_UBX_EP16_DIRECT_FIXED_EVENTS",v,1);assert(combine_ep16_direct_fixed_events(32,24)==(std::string(v)=="1"));}
+ for(const char* v:{"","2"," 1","1x","-1"}){
+  setenv("DEEPEP_UBX_EP16_DIRECT_FIXED_EVENTS",v,1);bool bad=false;
+  try{combine_ep16_direct_fixed_events(32,24);}catch(const std::invalid_argument&){bad=true;}assert(bad);
+ }
+ setenv("DEEPEP_UBX_EP16_DIRECT_FIXED_EVENTS","1",1);
+ for(auto shape:{std::pair<int,unsigned>{64,24},{128,24},{32,28}}){bool bad=false;
+  try{combine_ep16_direct_fixed_events(shape.first,shape.second);}catch(const std::invalid_argument&){bad=true;}assert(bad);
+ }
  unsetenv("DEEPEP_UBX_EP16_DIRECT_FLAT_SEND");assert(!combine_ep16_direct_flat_send());
  for(const char* v:{"0","1"}){setenv("DEEPEP_UBX_EP16_DIRECT_FLAT_SEND",v,1);assert(combine_ep16_direct_flat_send()==(std::string(v)=="1"));}
  for(const char* v:{"","2"," 1","1x","-1"}){
