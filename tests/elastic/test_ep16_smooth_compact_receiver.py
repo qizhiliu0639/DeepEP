@@ -4,11 +4,13 @@ CPU arithmetic stubs establish scheduling and storage, not CANN execution.
 """
 from pathlib import Path
 import subprocess
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_actual_compact_receiver_delayed_outputs(tmp_path):
+@pytest.mark.parametrize('profile_enabled', [False, True])
+def test_actual_compact_receiver_delayed_outputs(tmp_path, profile_enabled):
     fixture = (ROOT / 'tests/elastic/fixtures/ep16_zero_cpu.hpp').read_text()
     fixture = fixture.replace('uint8_t* GetPhyAddr()const{return p;}', r'''uint8_t* GetPhyAddr()const{return p;}
   LocalTensor operator[](unsigned i)const{return {p+i*sizeof(T)};}
@@ -27,6 +29,15 @@ def test_actual_compact_receiver_delayed_outputs(tmp_path):
 namespace model {void Safe(uint8_t*,unsigned);}
 #include "compact_cpu.hpp"
 #include <deep_ep/impls/ep/ubx_ep16/smooth_compact_layout.h>
+namespace profile_model {uint64_t clocks=0,flushes=0,barriers=0;}
+namespace AscendC {
+inline uint64_t GetSystemCycle(){return ++profile_model::clocks;}
+enum class MemDsbT {DDR};
+template<MemDsbT>void DataSyncBarrier(){++profile_model::barriers;}
+}
+inline void dcci_cachelines(uint8_t*,unsigned last){assert(last==1023);++profile_model::flushes;}
+
+#include <deep_ep/impls/ep/ubx_ep16/smooth_stage_profile.h>
 #include <deep_ep/impls/ep/ubx_ep16/compact_receiver_engine.h>
 #include <map>
 #include <deque>
@@ -145,7 +156,27 @@ int main(){
   Coeff();Outputs(oracle.size());model::gm[200000000].assign(1600,0xa5);model::gm[300000000].assign(256,0xa5);
   DispatchContext ctx{{0},1000000,200000032,300000032,10000032,100000032};
   for(unsigned core=24;core<56;++core){std::vector<uint8_t> ub(CompactUb::bytes+32,0xa5);u::VectorEpoch epoch;
-   RunSmoothCompactReceiver(ctx,core,mem,{ub.data()},epoch);assert(model::output.empty());for(unsigned i=CompactUb::bytes;i<ub.size();++i)assert(ub[i]==0xa5);}
+   std::vector<uint64_t> records((core+1U)*640U+8U,0xa5a5a5a5a5a5a5a5ULL);
+   u::smooth::StageProfile trace;trace.Init(reinterpret_cast<uint8_t*>(records.data()),ctx.view.rank,core,bs);
+   const unsigned priorLoads=model::loads,priorQuant=model::quant;
+   RunSmoothCompactReceiver(ctx,core,mem,{ub.data()},epoch,&trace);trace.Finish();
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+   auto* rec=records.data()+core*640U;assert(rec[127]==trace.kTag&&rec[96]==0&&rec[97]==core&&rec[100]==bs);
+   assert(rec[106]==(core<40?1U:core<46?2U:3U));
+   const u::ZeroReceiverRange range(oracle.size(),core-24);
+   assert(rec[32+trace.ReadyTasks]==range.tasks&&rec[32+trace.OutputRows]==range.tasks);
+   assert(rec[32+trace.ReceiverInputBytes]==range.tasks*7680U&&rec[32+trace.ReceiverOutputBytes]==range.tasks*3588U);
+   assert(rec[32+trace.ResidentLoads]==model::loads-priorLoads&&model::quant-priorQuant==range.tasks);
+   assert(rec[32+trace.ProbeTasks]>=range.tasks);
+   assert(bool(rec[105]&(1ULL<<trace.FirstReady))==bool(range.tasks));
+   for(unsigned i=trace.CountsWaitBegin;i<=trace.RecvDrainEnd;++i)if(i!=trace.FirstReady)assert(rec[105]&(1ULL<<i));
+   for(unsigned i=0;i<core*640U;++i)assert(records[i]==0xa5a5a5a5a5a5a5a5ULL);
+   for(unsigned i=core*640U+128U;i<records.size();++i)assert(records[i]==0xa5a5a5a5a5a5a5a5ULL);
+#else
+   for(auto word:records)assert(word==0xa5a5a5a5a5a5a5a5ULL);
+   assert(profile_model::clocks==0&&profile_model::flushes==0&&profile_model::barriers==0);
+#endif
+   assert(model::output.empty());for(unsigned i=CompactUb::bytes;i<ub.size();++i)assert(ub[i]==0xa5);}
   assert(model::released==32&&model::loads<=55&&model::quant==oracle.size());
   for(unsigned i=0;i<oracle.size();++i)Verify(i,oracle[i][0],oracle[i][1],oracle[i][2]);
   unsigned prefix=0;for(unsigned e=0;e<24;++e){unsigned total=0;for(unsigned s=0;s<16;++s){unsigned n;std::memcpy(&n,counts.data()+s*512+e*4,4);prefix+=n;total+=n;
@@ -156,6 +187,7 @@ int main(){
 }
 ''')
     binary = tmp_path / 'receiver'
-    subprocess.run(['c++', '-std=c++17', '-O2', '-fno-strict-aliasing', '-I', str(tmp_path),
+    subprocess.run(['c++', '-std=c++17', '-O2', '-fno-strict-aliasing',
+                    *(['-DDEEPEP_LL_REFERENCE_PROFILE=1'] if profile_enabled else []), '-I', str(tmp_path),
                     '-I', str(ROOT / 'deep_ep/include'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=90)

@@ -545,6 +545,8 @@ class ElasticBuffer:
                     }
                     if smooth is not None:
                         tensors["smooth"] = smooth
+                    from ...utils.ll_reference_profile import attach
+                    attach(self, tensors, "dispatch")
                     retained += tuple(value for value in tensors.values() if value is not None)
                     runtime.notify_inflight = retained
                     for value in retained:
@@ -758,10 +760,10 @@ class ElasticBuffer:
 
         runtime = runtime_of(self)
         runtime.ensure_alive()
-        if smooth is not None:
+        if smooth is not None and tuple(getattr(smooth, "shape", ()))[:1] == (1,):
             from ...utils.ll_reference_profile import _state as reference_state
             if id(self) in getattr(reference_state, "active", {}):
-                raise ValueError("Smooth INT8 does not support LL reference profiling")
+                raise ValueError("Shared Smooth INT8 does not support LL reference profiling")
         native, npu = require_native("ElasticBuffer.dispatch"), npu_api()
         if getattr(runtime, "combine_only", False):
             raise ValueError("Dispatch requires combine_only=False when constructing ElasticBuffer")

@@ -589,8 +589,9 @@ def validate_args(args, world):
     if getattr(args, "smooth", None):
         if (world != 16 or args.dtype != "bf16" or args.num_tokens not in (32, 64, 128)
                 or args.hidden != 3584 or args.num_topk != 8 or args.num_experts != 384
-                or not args.dispatch_only or args.backend != "rdma" or diagnostic_requested(args)):
-            raise ValueError("Smooth ST requires EP16 RDMA BF16 BS32/64/128 H3584 K8 E384, --dispatch-only, no stage diagnostics")
+                or not args.dispatch_only or args.backend != "rdma"
+                or (diagnostic_requested(args) and args.smooth != "expert")):
+            raise ValueError("Smooth ST requires EP16 RDMA BF16 BS32/64/128 H3584 K8 E384, --dispatch-only; reference profiling requires --smooth expert")
     if args.num_bytes != 8 << 30:
         raise ValueError("LL ST requires --num-bytes 8589934592 (exactly 8 GiB)")
     if world not in (16, 32, 64, 128, 256):
@@ -1942,7 +1943,8 @@ def diagnostic_calls(buffer, invoke, check, args, operation, rank, m, mode,
     # No CPU copy, correctness collective or filesystem operation in the sample loop.
     completion_boundary(args)
     for iteration, trace, output in pending:
-        agree_check(trace.complete, args, rank)
+        raw_path = (directory / f"sample_{iteration:04d}.raw.json").resolve()
+        agree_check(lambda: trace.complete(raw_path=raw_path), args, rank)
         agree_check(lambda: check(output), args, rank)
         metadata = dict(rank=rank, world_size=world, iteration=iteration,
                         comparison=comparison_metadata(args,world,m),

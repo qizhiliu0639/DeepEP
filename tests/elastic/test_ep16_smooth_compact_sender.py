@@ -3,6 +3,7 @@
 No CANN or hardware visibility claim. Delayed output checks UB ownership.
 """
 import ast
+import pytest
 from pathlib import Path
 import subprocess
 
@@ -10,23 +11,34 @@ ROOT = Path(__file__).resolve().parents[2]
 EP = ROOT / 'deep_ep/include/deep_ep/impls/ep'
 
 
-def compile_run(tmp_path, name, source):
+def compile_run(tmp_path, name, source, profile_enabled=False):
     path = tmp_path / (name + '.cpp')
     path.write_text(source)
     binary = tmp_path / name
     subprocess.run(['c++', '-std=c++17', '-O2', '-fno-strict-aliasing',
+                    *(['-DDEEPEP_LL_REFERENCE_PROFILE=1'] if profile_enabled else []),
                     '-I', str(ROOT / 'deep_ep/include'), '-I', str(ROOT / 'tests/elastic/fixtures'),
                     str(path), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=90)
 
 
-def test_actual_compact_bf16_sender(tmp_path):
+@pytest.mark.parametrize('profile_enabled', [False, True])
+def test_actual_compact_bf16_sender(tmp_path, profile_enabled):
     # Reuse the deferred-copy/event fixture, execute the new production scheduler.
     tree = ast.parse((ROOT / 'tests/elastic/test_ep16_smooth_sender.py').read_text())
     call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
                 and isinstance(n.func, ast.Attribute) and n.func.attr == 'write_text')
     harness = call.args[0].left.left.value
     harness = '#include <set>\n' + harness
+    harness += r'''namespace profile_model {uint64_t clocks=0,flushes=0,barriers=0;}
+namespace AscendC {
+inline uint64_t GetSystemCycle(){return ++profile_model::clocks;}
+enum class MemDsbT {DDR};
+template<MemDsbT>void DataSyncBarrier(){++profile_model::barriers;}
+}
+inline void dcci_cachelines(uint8_t*,unsigned last){assert(last==1023);++profile_model::flushes;}
+'''
+    harness += '\n#include <deep_ep/impls/ep/ubx_ep16/smooth_stage_profile.h>\n'
     harness = harness.replace('unsigned quant=0,', 'unsigned slotUses[8]{},wraps=0;\nunsigned quant=0,')
     harness = harness.replace('if constexpr(E==HardEvent::MTE3_S)++model::records;', 'if constexpr(E==HardEvent::MTE3_S){++model::records;++model::slotUses[id];}')
     harness = harness.replace('allocated[int(E)][i]=false;', 'allocated[int(E)][i]=false;if constexpr(E==HardEvent::MTE3_S){model::wraps+=model::slotUses[i]>1;model::slotUses[i]=0;}')
@@ -122,7 +134,30 @@ for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank)for(unsigned m
  auto run=[&](unsigned r){model::source=r;for(unsigned c=0;c<24;++c){
   model::vectorReuse=model::mteReuse=true;std::vector<uint8_t> ub(Bf16CompactSenderUb::bytes+64,0xa5);
   u::LocalSenderLaunchArgs a{};a.bs=bs;a.rank=r;a.recvBases=uint64_t(bases.data());a.expertIds=1;
-  u::VectorEpoch ev{epoch};RunCompactBf16Sender(a,c,mem,{ub.data()},ev);
+  u::VectorEpoch ev{epoch};
+  std::vector<uint64_t> records((c+1U)*640U+8U,0xa5a5a5a5a5a5a5a5ULL);
+  u::smooth::StageProfile trace;trace.Init(reinterpret_cast<uint8_t*>(records.data()),r,c,bs);
+  RunCompactBf16Sender(a,c,mem,{ub.data()},ev,&trace);trace.Finish();
+#ifdef DEEPEP_LL_REFERENCE_PROFILE
+  auto* rec=records.data()+c*640U;assert(rec[127]==trace.kTag&&rec[96]==r&&rec[97]==c&&rec[100]==bs&&rec[106]==0);
+  unsigned sources=0,direct=0,firsthop=0,relays=0,relayCalls=0;
+  const auto segment=u::Ep16TokenSegment(bs,c);
+  for(unsigned t=segment.first;t<segment.first+segment.count;++t){bool any=false,hop=false,relay=false;
+   for(unsigned k=0;k<8;++k){unsigned e=routes[t*8+k];if(e>=384)continue;any=true;
+    if(Cross(r,e/24))hop=true;else ++direct;
+    if(r!=rank&&Cross(rank,e/24)){relay=true;++relayCalls;}}
+   sources+=any;firsthop+=hop;relays+=relay;}
+  assert(rec[32+trace.SourceTokens]==sources&&rec[32+trace.DirectCalls]==direct&&rec[32+trace.FirstHopCalls]==firsthop);
+  assert(rec[32+trace.RelayTokens]==relays&&rec[32+trace.RelayCalls]==relayCalls);
+  assert(rec[32+trace.SourceInputBytes]==sources*7200U&&rec[32+trace.SourceOutputBytes]==(direct+firsthop)*8192U);
+  assert(rec[32+trace.RelayOutputBytes]==relayCalls*8192U&&rec[32+trace.InitSlots]==segment.count);
+  for(unsigned i=trace.RouteLoaded;i<=trace.SenderDrainEnd;++i)assert(rec[105]&(1ULL<<i));
+  for(unsigned i=0;i<c*640U;++i)assert(records[i]==0xa5a5a5a5a5a5a5a5ULL);
+  for(unsigned i=c*640U+128U;i<records.size();++i)assert(records[i]==0xa5a5a5a5a5a5a5a5ULL);
+#else
+  for(auto word:records)assert(word==0xa5a5a5a5a5a5a5a5ULL);
+  assert(profile_model::clocks==0&&profile_model::flushes==0&&profile_model::barriers==0);
+#endif
   assert(model::output.empty()&&model::input.empty()&&model::pendingLoads.empty());
   assert(model::initialized==u::Ep16TokenSegment(bs,c).count);
   for(unsigned i=Bf16CompactSenderUb::bytes;i<ub.size();++i)assert(ub[i]==0xa5);
@@ -139,4 +174,4 @@ for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank)for(unsigned m
 }
 }
 
-''')
+''', profile_enabled=profile_enabled)

@@ -102,3 +102,17 @@ def test_smooth_profiler_entry_keeps_identity_and_rejects_mixed_entries(tmp_path
         stream.write('dispatch_jit,9,130\n')
     with pytest.raises(ValueError, match='Mixed dispatch profiler entries'):
         st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 2)
+
+
+def test_per_expert_reference_profile_admission_keeps_clock_conflicts():
+    args = args_for(mode='expert', ll_reference_profile=True)
+    assert st.validate_args(args, 16) == 32
+    for mode in ('stream', 'graph'):
+        args.clock_align, args.clock_align_mode = True, mode
+        args.do_cpu_sync = 0
+        with pytest.raises(ValueError, match='[Cc]lock|[Gg]raph'):
+            st.validate_args(args, 16)
+    args.clock_align = False
+    args.skip_check = True
+    with pytest.raises(ValueError, match='correctness'):
+        st.validate_args(args, 16)

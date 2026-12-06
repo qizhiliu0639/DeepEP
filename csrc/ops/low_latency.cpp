@@ -354,8 +354,6 @@ void bind_low_latency(py::module_& module)
         // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present",
         // everything else is plain BF16 on the same kernel.
         const bool smooth = tensors.contains("smooth") && !tensors["smooth"].is_none();
-        if (smooth && tensors.contains("ll_reference_profile") && !tensors["ll_reference_profile"].is_none())
-            throw std::invalid_argument("Smooth INT8 does not support LL reference profiling");
         const bool fp8 = dtype == "float8_e4m3fn";
         const uint32_t cores = pin_session_cores(session);
         if (smooth && (fp8 || !session.ll_rdma() || session.world() != 16 || cores != 56 ||
@@ -422,6 +420,9 @@ void bind_low_latency(py::module_& module)
             input_scales = tensor(table, shape, "float32");
             shared_smooth = shape[0] == 1;
         }
+        if (shared_smooth && tensors.contains("ll_reference_profile") && !tensors["ll_reference_profile"].is_none())
+            throw std::invalid_argument("Shared Smooth INT8 does not support LL reference profiling");
+        // PerExpert uses the same ON-wheel, shape/device/alignment validation.
         void* profile_out = reference_profile(tensors, cores);
         void* rdma_remote_base = session.ll_rdma() ? session.workspace() : nullptr;
         void* rdma_stage_base = session.ll_rdma() ? session.ll_rdma_stage() : nullptr;

@@ -13,7 +13,7 @@
 event.current_stream_wait()
 ```
 
-支持 EP16、RDMA backend、同机 16 rank、56 AIV、BS32/64/128、H3584、K8、E384、capacity<=256。所有 rank 必须使用同一种模式、shape、相同 Smooth 表和一致的调用轮次。每 token 的有效 expert ID 必须互不重复；范围外 expert 继续作为无效项处理。该接口不支持 Smooth 与 FP8 输入混用、缓存 handle、HT fallback、Combine 或内部 reference profile。未传 `smooth` 的 FP8/EP32 路径不变。
+支持 EP16、RDMA backend、同机 16 rank、56 AIV、BS32/64/128、H3584、K8、E384、capacity<=256。所有 rank 必须使用同一种模式、shape、相同 Smooth 表和一致的调用轮次。每 token 的有效 expert ID 必须互不重复；范围外 expert 继续作为无效项处理。该接口不支持 Smooth 与 FP8 输入混用、缓存 handle、HT fallback 或 Combine。此独立诊断分支仅允许 PerExpert reference profile，Shared 仍拒绝。未传 `smooth` 的 FP8/EP32 路径不变。
 
 逐专家模式在 Sender/Relay 传 BF16，直接写入 `(expert, source, q)` 紧凑槽，不做 Rank 去重；每 token 最多一份 BF16 FirstHop。Receiver 从 count 直接生成本核任务，按专家连续段驻留 Smooth 表，8-task 批量检查完整 16 片 Epoch Flag，不再扫描全部源 Token 头。共享模式仍每 token 量化一次、发送 INT8。
 
@@ -47,3 +47,5 @@ CPU 测试执行实际量化 helper、stable q/header/mirror 规划、完整 Sou
 新版本的布局、完整 16 片探测及双输出槽依赖见 [紧凑槽规格](specs/2026-12-06-ep16-smooth-compact-receiver.md)。旧 R1/R2/分桶版的硬件结果不作为本版结果；本版必须独立构建、JIT 与实机验收。
 
 当前候选在紧凑槽基础上增加 Sender 两级预取，并仅初始化本核 Source 会使用的包槽。初始化后 BF16 包由 Scalar/MTE2 产生，保留 MTE2→MTE3 与 MTE3→Scalar 复用保护；不再逐 Token 建立 Vector→MTE3 就绪事件。具体依赖与测试顺序见 [Sender 融合规格](specs/2026-12-06-ep16-compact-sender-fusion.md)。这不代表已获得硬件流水收益。
+
+阶段画像使用独立 `DEEPEP_LL_REFERENCE_PROFILE=ON` wheel，ST 设置 `--ll-reference-profile --ll-timer-iters 3 --skip-perf-test`，同时移除 clock-align 参数。它输出同核阶段和累计调用包络，不提供 aligned kernel Mean；沿用原 ST 的 warmup/settle/capture 流程，不引入新的时钟或门控协议。字段与导出命令见 [Smooth 阶段画像](specs/2026-12-06-smooth-stage-profile.md)。

@@ -3,6 +3,7 @@
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_zero_recv.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/smooth_compact_layout.h>
 #include <deep_ep/impls/ep/ubx_ep16/compact_receiver_engine.h>
+#include <deep_ep/impls/ep/ubx_ep16/smooth_stage_profile.h>
 namespace deep_ep::ubx_dispatch_ep16 {
 struct SmoothCompactReceiverUb {
     static constexpr uint32_t bytes=96U*1024U,prefix=8192U,tasks=9728U;
@@ -40,14 +41,17 @@ struct SmoothCompactReceiverIo {
     uint64_t recv;
     int32_t receipt[2];
     uint32_t active=0U,pendingOffset=CompactUb::pending,nextOffset=CompactUb::next;
+    u::smooth::StageProfile* trace=nullptr;
     __aicore__ inline void Begin() {
         for(uint32_t i=0U;i<2U;++i)receipt[i]=pipe->AllocEventID<AscendC::HardEvent::MTE3_S>();
     }
     __aicore__ inline void Acquire(uint32_t slot) {
+        const uint64_t begin=trace?trace->Clock():0U;
         if(active&(1U<<slot)) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(receipt[slot]);
             active&=~(1U<<slot);u::Sync<AscendC::HardEvent::S_V>();
         }
+        if(trace)trace->Elapsed(u::smooth::StageProfile::ReceiverReuseTicks,begin);
     }
     __aicore__ inline void Record(uint32_t slot) {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(receipt[slot]);active|=1U<<slot;
@@ -65,6 +69,7 @@ struct SmoothCompactReceiverIo {
     __aicore__ inline void Retain(uint32_t i,uint32_t task) {w[nextOffset].ReinterpretCast<uint32_t>().SetValue(i,task);}
     __aicore__ inline void SwapPending(){const uint32_t old=pendingOffset;pendingOffset=nextOffset;nextOffset=old;}
     __aicore__ inline u::smooth::CompactReady Check(const uint32_t* slots,uint32_t count) {
+        const uint64_t begin=trace?trace->Clock():0U;
         u::Sync<AscendC::HardEvent::V_MTE2>();u::Sync<AscendC::HardEvent::S_MTE2>();
         for(uint32_t i=0U;i<count;++i) {
             AscendC::GlobalTensor<uint8_t> gm;
@@ -82,31 +87,52 @@ struct SmoothCompactReceiverIo {
         AscendC::Compares(w[CompactUb::readyBits],words,uint32_t(255),AscendC::CMPMODE::EQ,count*16U);
         u::Sync<AscendC::HardEvent::V_S>();
         const auto bits=w[CompactUb::readyBits].ReinterpretCast<uint64_t>();
-        return {{bits.GetValue(0U),count>4U?bits.GetValue(1U):0U}};
+        const u::smooth::CompactReady ready{{bits.GetValue(0U),count>4U?bits.GetValue(1U):0U}};
+        if(trace){trace->Elapsed(u::smooth::StageProfile::ProbeTicks,begin);
+            trace->Add(u::smooth::StageProfile::ProbeCalls);trace->Add(u::smooth::StageProfile::ProbeTasks,count);
+            for(uint32_t i=0U;i<count;++i)if(ready.Ready(i)){trace->First();break;}}
+        return ready;
     }
     __aicore__ inline void Resident(uint32_t expert) {
+        const uint64_t begin=trace?trace->Clock():0U;
         u::Sync<AscendC::HardEvent::V_MTE2>();
         ReadGm(uint64_t(ctx.input_scales)+uint64_t(ctx.view.rank*24U+expert)*14336U,w[CompactUb::coeff],14336U);
         u::Sync<AscendC::HardEvent::MTE2_V>();
+        if(trace){trace->Elapsed(u::smooth::StageProfile::ResidentTicks,begin);trace->Add(u::smooth::StageProfile::ResidentLoads);}
     }
-    __aicore__ inline void Load(uint32_t slot) {ReadBf16Compact(recv+uint64_t(slot)*8192U,w[CompactUb::raw]);}
+    __aicore__ inline void Load(uint32_t slot) {
+        const uint64_t begin=trace?trace->Clock():0U;
+        ReadBf16Compact(recv+uint64_t(slot)*8192U,w[CompactUb::raw]);
+        if(trace){trace->Elapsed(u::smooth::StageProfile::ReceiverLoadTicks,begin);
+            trace->Add(u::smooth::StageProfile::ReadyTasks);trace->Add(u::smooth::StageProfile::ReceiverInputBytes,7680U);}
+    }
     __aicore__ inline void Output(uint32_t slot,uint32_t row) {
+        using T=u::smooth::StageProfile;
+        const uint64_t prepare=trace?trace->Clock():0U;
         const auto q=w[CompactUb::q+slot*3584U],scale=w[CompactUb::scale+slot*32U];
         u::smooth::PrepareToken(w[CompactUb::raw],w[CompactUb::fp32],3584U);
+        if(trace)trace->Elapsed(T::PrepareTicks,prepare);
+        const uint64_t quant=trace?trace->Clock():0U;
         const float value=u::smooth::Quantize(q,w[CompactUb::fp32],w[CompactUb::coeff],w[CompactUb::work],
             w[CompactUb::half],w[CompactUb::reduceScalar],3584U);
+        if(trace)trace->Elapsed(T::QuantTicks,quant);
+        const uint64_t issue=trace?trace->Clock():0U;
         scale.ReinterpretCast<float>().SetValue(0U,value);
         u::Sync<AscendC::HardEvent::V_MTE3>();u::Sync<AscendC::HardEvent::S_MTE3>();
         CopyOutGm(uint64_t(ctx.expand_x)+uint64_t(row)*3584U,q,3584U);
         CopyOutGm(uint64_t(ctx.dynamic_scales)+uint64_t(row)*4U,scale,4U);
+        if(trace){trace->Elapsed(T::OutputIssueTicks,issue);trace->Add(T::OutputRows);trace->Add(T::ReceiverOutputBytes,3588U);}
     }
 };
 __aicore__ inline void RunSmoothCompactReceiver(DispatchContext& ctx,uint32_t core,
-    const u::smooth::CompactBf16BankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {
-    using L=SmoothCompactReceiverUb;
+    const u::smooth::CompactBf16BankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,u::smooth::StageProfile* trace=nullptr) {
+    using L=SmoothCompactReceiverUb;using T=u::smooth::StageProfile;
     const uint64_t local=uint64_t(ctx.view.local_ptr());
+    if(trace)trace->Mark(T::CountsWaitBegin);
     WaitZeroCounts(local+mem.countRecv,w,w[L::control],epoch);
+    if(trace)trace->Mark(T::CountsWaitEnd);
     u::SmallCountPrefix384(w,w[L::prefix]);u::Sync<AscendC::HardEvent::V_S>();
+    if(trace)trace->Mark(T::PrefixEnd);
     const auto prefix=w[L::prefix].ReinterpretCast<uint32_t>();
     const uint32_t total=prefix.GetValue(383U);EP_DEVICE_ASSERT(total<=16U*mem.bs*8U);
     if(core==24U) {
@@ -121,7 +147,12 @@ __aicore__ inline void RunSmoothCompactReceiver(DispatchContext& ctx,uint32_t co
     const u::ZeroReceiverRange range(total,core-24U);EP_DEVICE_ASSERT(range.tasks<=512U);
     u::SmallReceiveTasks384(w[L::prefix],w[L::tasks],range.begin,range.tasks,mem.bs);
     u::Sync<AscendC::HardEvent::V_S>();epoch.ReleaseInput();
-    SmoothCompactReceiverIo io{w,GetTPipePtr(),ctx,epoch,local+mem.recv};io.Begin();
-    u::smooth::ReceiveCompactExperts(io,range.begin,range.tasks,mem.bs);io.Finish();
+    if(trace)trace->Mark(T::TasksEnd);
+    SmoothCompactReceiverIo io{w,GetTPipePtr(),ctx,epoch,local+mem.recv};io.trace=trace;io.Begin();
+    if(trace)trace->Mark(T::RecvBegin);
+    u::smooth::ReceiveCompactExperts(io,range.begin,range.tasks,mem.bs);
+    if(trace)trace->Mark(T::RecvEnd);
+    io.Finish();
+    if(trace)trace->Mark(T::RecvDrainEnd);
 }
 }

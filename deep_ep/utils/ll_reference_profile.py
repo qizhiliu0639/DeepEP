@@ -10,6 +10,8 @@ from .ll_reference_profile_parse import (
     DEFAULT_FREQUENCY_HZ, FIELDS, FORMAT, SCHEMA, SLOTS, WORDS, parse_records,
 )
 
+from . import ep16_smooth_profile_parse as smooth_profile
+
 _state = threading.local()
 
 
@@ -41,11 +43,20 @@ class ReferenceTrace:
         self.frequency_hz = frequency_hz
         self.launches, self.raw, self.report = 0, None, None
 
-    def complete(self):
+    def complete(self, *, raw_path=None):
         if self.launches != 1:
             raise RuntimeError('A reference profile must contain exactly one LL dispatch')
         self.raw = self.tensor.cpu().tolist()
-        self.report = parse_records(self.raw, self.operation, self.frequency_hz)
+        self.report = None
+        if raw_path is not None:
+            path = Path(raw_path)
+            if not path.is_absolute():
+                raise ValueError('Raw profile path must be absolute')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('x', encoding='utf-8') as stream:
+                json.dump(dict(raw=self.raw, operation=self.operation, frequency_hz=self.frequency_hz), stream)
+        parser = smooth_profile.parse_records if smooth_profile.is_smooth(self.raw) else parse_records
+        self.report = parser(self.raw, self.operation, self.frequency_hz)
 
     def save(self, path, metadata=None):
         if self.report is None:
@@ -55,7 +66,7 @@ class ReferenceTrace:
             raise ValueError('Resolve profile output from the project root and pass an absolute path')
         path.parent.mkdir(parents=True, exist_ok=True)
         saved = dict(self.report)
-        saved.update(format=FORMAT, raw=self.raw, operation=self.operation,
+        saved.update(format=self.report.get("format", FORMAT), raw=self.raw, operation=self.operation,
                      frequency_hz=self.frequency_hz, metadata=metadata or {})
         with path.open('x', encoding='utf-8') as stream:
             json.dump(saved, stream, indent=2)

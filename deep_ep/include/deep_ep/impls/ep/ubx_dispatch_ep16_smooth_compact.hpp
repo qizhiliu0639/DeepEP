@@ -4,7 +4,7 @@
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_smooth_compact_recv.hpp>
 namespace deep_ep::ubx_dispatch_ep16 {
 template<bool Shared,uint32_t UbBytes>
-__aicore__ inline void RunSmoothCompact(DispatchContext& ctx) {
+__aicore__ inline void RunSmoothCompact(DispatchContext& ctx,u::smooth::StageProfile& trace) {
     static_assert(!Shared,"Receiver-resident route is PerExpert only");
     static_assert(Bf16CompactSenderUb::bytes+u::kVectorEpochBytes<=UbBytes,"Smooth sender UB capacity");
     static_assert(SmoothCompactReceiverUb::bytes+u::kVectorEpochBytes<=UbBytes,"Smooth receiver UB capacity");
@@ -20,19 +20,25 @@ __aicore__ inline void RunSmoothCompact(DispatchContext& ctx) {
     const uint64_t epochAddress=uint64_t(ctx.view.local_ptr())+core*512U+ubx::kEpochOffset;
     epoch.Begin(epochAddress);epoch.Prepare();u::Sync<AscendC::HardEvent::V_S>();
     EP_DEVICE_ASSERT(w[bytes].ReinterpretCast<uint32_t>().GetValue(0U)!=UINT32_MAX);
+    trace.Mark(u::smooth::StageProfile::EpochReady);trace.Mark(u::smooth::StageProfile::RoleBegin);
     if(u::IsSender(core)) {
         const u::LocalSenderLaunchArgs args{uint64_t(ctx.expert_ids),uint64_t(ctx.x),
             uint64_t(ctx.input_scales),uint64_t(ctx.expert_scales),uint64_t(ctx.view.peer_words),rank,mem.bs};
-        RunCompactBf16Sender(args,core,mem,w,epoch);
+        RunCompactBf16Sender(args,core,mem,w,epoch,&trace);
     } else {
+        if(core<46U)trace.Mark(u::smooth::StageProfile::ControlBegin);
         if(core<40U) ProduceZeroCounts<false>(ctx,core,mem,w,epoch);
         else if(core<46U) RelayZeroCounts(ctx,core,mem,w,epoch);
-        RunSmoothCompactReceiver(ctx,core,mem,w,epoch);
+        if(core<46U)trace.Mark(u::smooth::StageProfile::ControlEnd);
+        RunSmoothCompactReceiver(ctx,core,mem,w,epoch,&trace);
     }
-    epoch.Join();
+    trace.Mark(u::smooth::StageProfile::RoleEnd);
+    trace.Mark(u::smooth::StageProfile::EpochJoinBegin);
+    epoch.Join();trace.Mark(u::smooth::StageProfile::EpochJoinEnd);
     CopyOutGm(epochAddress,epoch.Values().ReinterpretCast<uint8_t>(),32U);
     u::Sync<AscendC::HardEvent::MTE3_S>();epoch.ReleaseJoin();
     if(u::IsSender(core)) epoch.ReleaseInput();
+    trace.Mark(u::smooth::StageProfile::BusinessEnd);trace.Finish();
 }
 }
 namespace deep_ep {
@@ -58,6 +64,8 @@ __aicore__ inline void dispatch_smooth_compact_body(
     EP_DEVICE_ASSERT(view.rank<16U && view.ranks_per_host==16U && view.is_rdma());
     EP_DEVICE_ASSERT(core.count==56U && core.index<56U);
     EP_DEVICE_ASSERT(num_tokens==32 || num_tokens==64 || num_tokens==128);
+    ubx_ep16::smooth::StageProfile trace;trace.Init(profile_out,view.rank,core.index,uint32_t(num_tokens));
+    trace.Mark(ubx_ep16::smooth::StageProfile::Entry);
     util_set_ffts_config(uint64_t(ffts_val));
     const uint32_t magic=RotateDispatchServerDedupMagic(view,core.index);
     DispatchContext ctx{};
@@ -69,8 +77,6 @@ __aicore__ inline void dispatch_smooth_compact_body(
     ctx.source_weights=source_weights_out;ctx.input_scales=input_scales;
     ctx.rank_idx=uint32_t(rank_idx);ctx.num_tokens=uint32_t(num_tokens);ctx.core=core;
     ctx.window_offset=DispatchServerDedupWindowOffset(int64_t(magic));
-    // Internal reference profiling has not been ported to the Smooth stages.
-    EP_DEVICE_ASSERT(profile_out==nullptr);
-    ubx_dispatch_ep16::RunSmoothCompact<Shared,UbBytes>(ctx);
+    ubx_dispatch_ep16::RunSmoothCompact<Shared,UbBytes>(ctx,trace);
 }
 }
