@@ -32,7 +32,7 @@ event.current_stream_wait()
 --backend rdma --do-cpu-sync 0
 ```
 
-将 `--smooth shared` 换为 `--smooth expert` 测逐专家表，逐组测试 BS32/64/128。ST 在 Host 构造具有负值、列变化以及专家间差异的 FP32 表，检查 H2D 内容，逐有效行核对 INT8 与 FP32 scale bits；不会从量化后的 hidden 里还原身份并排序。已有 correctness repeats 会变更 seed 并覆盖连续 Epoch/Bank 复用。PerExpert profiler 入口名为 `dispatch_smooth_expert_major_jit`（Shared 仍为 `dispatch_smooth_jit`），与 `dispatch_jit` 混入同一结果时拒绝计时。
+将 `--smooth shared` 换为 `--smooth expert` 测逐专家表，逐组测试 BS32/64/128。ST 在 Host 构造具有负值、列变化以及专家间差异的 FP32 表，检查 H2D 内容，逐有效行核对 INT8 与 FP32 scale bits；不会从量化后的 hidden 里还原身份并排序。已有 correctness repeats 会变更 seed 并覆盖连续 Epoch/Bank 复用。PerExpert profiler 入口名为 `dispatch_smooth_expert_bucket_jit`（Shared 仍为 `dispatch_smooth_jit`），与 `dispatch_jit` 混入同一结果时拒绝计时。
 
 `--clock-align --clock-align-mode graph` 沿用原校准和统一 deadline，不新增计时协议。`--skip-perf-test` 时仍是无 profiler 的正确性与 clock 检查，不产生 kernel Mean/P99。
 
@@ -43,3 +43,5 @@ CPU 测试执行实际量化 helper、stable q/header/mirror 规划、完整 Sou
 实现与维护规格见 [设计文档](specs/2026-12-06-ep16-smooth-int8.md)。数值参考：[PR74](https://github.com/lueelu/DeepEP/pull/74)，固定 `55f7bf493ad85f19a3a8793b4dfc81d01ea40205`；本分支是 **发送／中继端按专家聚集量化** 试验版，基于 `bb0abb09`，沿用 `468f7ad` 的已保留优化。未移植 PR 的 4×4 transport 或 Combine 协议。
 
 两路线对照与实现边界见 [比较说明](ep16-smooth-route-comparison.md)。
+
+当前分支在 Expert-major 上增加稳定分桶，详见 [实验说明](experiments/2026-12-06-smooth-expert-buckets.md)。旧 R2 性能与 deadline 失败不能当作此候选的结果。

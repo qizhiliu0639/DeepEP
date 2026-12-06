@@ -15,7 +15,7 @@ def test_actual_expert_major_source_and_relay(tmp_path):
     expert_production = expert_text[expert_text.index('namespace deep_ep::ubx_dispatch_ep16 {'):]
     source = tmp_path / 'sender.cpp'
     source.write_text(r'''
-#include <deep_ep/impls/ep/ubx_ep16/smooth_bf16_wire.h>
+#include <deep_ep/impls/ep/ubx_ep16/smooth_expert_buckets.h>
 #include <array>
 #include <vector>
 #include <map>
@@ -171,16 +171,19 @@ def test_actual_jit_route_selection_preserves_shared(tmp_path):
     begin = host.index('    if (!sharedSmooth) {')
     end = host.index('    deep_jit::ascend::CompilerOptions options;', begin)
     routing = host[begin:end]
+    cache_name = host.split("const auto kernel = jit->compile(", 1)[1].split(", source, options);", 1)[0]
     source = tmp_path / 'jit_identity.cpp'
     source.write_text('#include <string>\n#include <cassert>\nint main(){\n'
         'for(bool sharedSmooth:{true,false}){\n'
         'std::string source="ubx_dispatch_ep16_smooth.hpp dispatch_smooth_body<false,131072> '
         'dispatch_smooth_jit dispatch_smooth_jit_sk0 SK_BIND(dispatch_smooth_jit)";\n'
         'const auto original=source;\n' + routing + '\n'
+        'const std::string cacheName=' + cache_name + ';\n'
+        'assert(source.find(cacheName+"_jit")!=std::string::npos);\n'
         'if(sharedSmooth)assert(source==original);else {\n'
         'assert(source.find("ubx_dispatch_ep16_smooth_expert_major.hpp")!=std::string::npos);\n'
-        'assert(source.find("dispatch_smooth_expert_major_body<false,131072>")!=std::string::npos);\n'
-        'assert(source.find("dispatch_smooth_expert_major_jit_sk0")!=std::string::npos);\n'
+        'assert(source.find("dispatch_smooth_expert_bucket_body<false,131072>")!=std::string::npos);\n'
+        'assert(source.find("dispatch_smooth_expert_bucket_jit_sk0")!=std::string::npos);\n'
         'assert(source.find("dispatch_smooth_jit")==std::string::npos);}\n}}')
     binary = tmp_path / 'jit_identity'
     subprocess.run(['c++', '-std=c++17', str(source), '-o', str(binary)], check=True)

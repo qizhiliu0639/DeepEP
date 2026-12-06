@@ -86,12 +86,12 @@ static void __instantiate_kernel() {{
             }
         };
         replace_all("ubx_dispatch_ep16_smooth.hpp", "ubx_dispatch_ep16_smooth_expert_major.hpp");
-        replace_all("dispatch_smooth_body", "dispatch_smooth_expert_major_body");
-        replace_all("dispatch_smooth_jit", "dispatch_smooth_expert_major_jit");
+        replace_all("dispatch_smooth_body", "dispatch_smooth_expert_bucket_body");
+        replace_all("dispatch_smooth_jit", "dispatch_smooth_expert_bucket_jit");
     }
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
-    const auto kernel = jit->compile(sharedSmooth ? "dispatch_smooth" : "dispatch_smooth_expert_major", source, options);
+    const auto kernel = jit->compile(sharedSmooth ? "dispatch_smooth" : "dispatch_smooth_expert_bucket", source, options);
 
     // Launch. One explicit parameter per kernel argument.
     deep_jit::ascend::LaunchOptions launch_options;

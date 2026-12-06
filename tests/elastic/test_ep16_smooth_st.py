@@ -91,7 +91,7 @@ def test_actual_verify_dispatch_delegates_before_hidden_identity_sort(monkeypatc
     assert len(calls) == 1 and calls[0][0] is recv and calls[0][-1] is st.payload
 
 
-@pytest.mark.parametrize("entry", ["dispatch_smooth_jit", "dispatch_smooth_expert_major_jit"])
+@pytest.mark.parametrize("entry", ["dispatch_smooth_jit", "dispatch_smooth_expert_major_jit", "dispatch_smooth_expert_bucket_jit"])
 def test_smooth_profiler_entry_keeps_identity_and_rejects_mixed_entries(tmp_path, entry):
     path = tmp_path / 'kernel_details.csv'
     path.write_text(f'Name,Duration(us),Start Time(us)\n{entry},8.5,100\n'

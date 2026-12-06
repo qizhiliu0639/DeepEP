@@ -1,5 +1,7 @@
 # Per-Expert Smooth 两版对照
 
+当前代码为独立 R2 稳定分桶候选 `codex/ep16-smooth-expert-buckets`，基于 eac9827；下表描述其两条架构来源。新版机制和验证边界见 [实验说明](experiments/2026-12-06-smooth-expert-buckets.md)。
+
 两版使用相同公开接口 `buffer.dispatch(..., smooth=table)`、相同 INT8/FP32 row-scale 输出、相同稳定行序。仅 `table=[384,3584]` 的数据流不同；`[1,3584]` 共享表继续原 Sender 量化路径。对照基于 bb0abb09，两版均不从另一版叠改。
 
 | 项目 | Receiver-resident | Expert-major |

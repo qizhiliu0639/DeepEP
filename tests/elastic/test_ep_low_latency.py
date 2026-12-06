@@ -305,7 +305,7 @@ def make_parser():
 DISPATCH_LOGICAL_NAME = "dispatch_server_dedup_kernel"
 # AOT and JIT expose different task names for the same logical Dispatch. Both
 # are admitted here, once, so the ordinary and graph extraction paths agree.
-DISPATCH_PROFILER_ENTRIES = ("dispatch_server_dedup_kernel", "dispatch_jit", "dispatch_smooth_jit", "dispatch_smooth_expert_major_jit")
+DISPATCH_PROFILER_ENTRIES = ("dispatch_server_dedup_kernel", "dispatch_jit", "dispatch_smooth_jit", "dispatch_smooth_expert_major_jit", "dispatch_smooth_expert_bucket_jit")
 WAIT_PROFILER_ENTRY = "clock_wait_table"
 PROFILER_LOGICAL_NAMES = {name: DISPATCH_LOGICAL_NAME for name in DISPATCH_PROFILER_ENTRIES}
 

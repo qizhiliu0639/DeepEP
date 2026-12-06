@@ -38,7 +38,7 @@ __aicore__ inline void RunExpertMajor(DispatchContext& ctx) {
 }
 namespace deep_ep {
 template<bool Shared,uint32_t UbBytes>
-__aicore__ inline void dispatch_smooth_expert_major_body(
+__aicore__ inline void dispatch_smooth_expert_bucket_body(
     __gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
     __gm__ uint8_t* expand_x_out, __gm__ uint8_t* dynamic_scales_out, __gm__ uint8_t* expert_token_nums_out,
     __gm__ uint8_t* send_counts_out, __gm__ uint8_t* token_type_out, __gm__ uint8_t* destination_index_out,

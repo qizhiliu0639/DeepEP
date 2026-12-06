@@ -1,14 +1,19 @@
 #pragma once
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_smooth_bf16_io.hpp>
+#include <deep_ep/impls/ep/ubx_ep16/smooth_expert_buckets.h>
 namespace deep_ep::ubx_dispatch_ep16 {
 struct ExpertMajorUb {
     static constexpr uint32_t bytes=120U*1024U,firstPackets=8192U,poll=8192U;
     static constexpr uint32_t directory=10240U,maxTasks=1024U,header=4096U,bitmap=6144U;
+    static constexpr uint32_t grouped=14336U,offsets=18432U,cursors=18528U;
     static constexpr uint32_t raw=58368U,fp32=66048U,coeff=80384U,work=94720U;
     static constexpr uint32_t half=109056U,q=116224U,scalar=119808U;
 };
 static_assert(ExpertMajorUb::poll+u::smooth::kBf16PollBytes<=ExpertMajorUb::directory);
-static_assert(ExpertMajorUb::directory+ExpertMajorUb::maxTasks*4U<=u::kLocalTokenOffset);
+static_assert(ExpertMajorUb::directory+ExpertMajorUb::maxTasks*4U<=ExpertMajorUb::grouped);
+static_assert(ExpertMajorUb::grouped+ExpertMajorUb::maxTasks*4U<=ExpertMajorUb::offsets);
+static_assert(ExpertMajorUb::offsets+17U*4U<=ExpertMajorUb::cursors);
+static_assert(ExpertMajorUb::cursors+16U*4U<=u::kLocalTokenOffset);
 static_assert(ExpertMajorUb::firstPackets+8U*8192U<ExpertMajorUb::bytes);
 static_assert(ExpertMajorUb::raw+7680U<=ExpertMajorUb::fp32);
 static_assert(ExpertMajorUb::fp32+14336U<=ExpertMajorUb::coeff);
@@ -85,21 +90,28 @@ __aicore__ inline void RunExpertMajorSender(const u::LocalSenderLaunchArgs& args
     u::Sync<AscendC::HardEvent::V_S>();
     SmoothSenderIo io{GetTPipePtr()};io.Begin();uint32_t cursor=0U;
     const auto routes=w.ReinterpretCast<uint32_t>();
-    for(uint32_t e=core;e<384U;e+=24U) {
-        if(u::zero::TwoHop(args.rank,e/24U))continue;
-        uint32_t q=0U;bool loaded=false;
-        for(uint32_t token=0U;token<args.bs;++token)for(uint32_t k=0U;k<8U;++k) {
-            if(routes.GetValue(token*8U+k)!=e)continue;
-            if(!loaded) {
-                u::Sync<AscendC::HardEvent::V_MTE2>();
-                ReadGm(args.scales+uint64_t(e)*14336U,w[L::coeff],14336U);
-                u::Sync<AscendC::HardEvent::MTE2_V>();loaded=true;
-            }
+    const auto directory=w[L::directory].ReinterpretCast<uint32_t>();
+    const auto grouped=w[L::grouped].ReinterpretCast<uint32_t>();
+    const auto offsets=w[L::offsets].ReinterpretCast<uint32_t>();
+    const auto cursors=w[L::cursors].ReinterpretCast<uint32_t>();
+    uint32_t directTasks=0U;
+    EP_DEVICE_ASSERT(u::smooth::CollectDirectTasks(routes,args.bs,args.rank,core,
+        directory,L::maxTasks,directTasks));
+    u::smooth::BucketExpertTasks(directory,directTasks,grouped,offsets,cursors);
+    for(uint32_t target=0U;target<16U;++target) {
+        const uint32_t begin=offsets.GetValue(target),end=offsets.GetValue(target+1U);
+        if(begin==end)continue;
+        const uint32_t e=target*24U+core;
+        u::Sync<AscendC::HardEvent::V_MTE2>();
+        ReadGm(args.scales+uint64_t(e)*14336U,w[L::coeff],14336U);
+        u::Sync<AscendC::HardEvent::MTE2_V>();
+        for(uint32_t i=begin;i<end;++i) {
+            const uint32_t token=grouped.GetValue(i)/384U;
             u::Sync<AscendC::HardEvent::V_MTE2>();
             ReadGm(args.hidden+uint64_t(token)*7168U,w[L::raw],7168U);
             ReadGm(args.weights+uint64_t(token)*32U,w[L::raw+7168U],32U);
             u::Sync<AscendC::HardEvent::MTE2_V>();
-            ExpertMajorOutput(args,mem,w,io,cursor,args.rank,e,q++,w[L::raw+7168U]);
+            ExpertMajorOutput(args,mem,w,io,cursor,args.rank,e,i-begin,w[L::raw+7168U]);
         }
     }
     const auto* bases=reinterpret_cast<const __gm__ uint64_t*>(args.recvBases);
@@ -108,7 +120,6 @@ __aicore__ inline void RunExpertMajorSender(const u::LocalSenderLaunchArgs& args
     WaitLocalRoute(frame,1U,w[L::poll],epoch);
     ReadGm(frame+96U,w[L::bitmap],32U);
     const auto bitmap=w[L::bitmap].ReinterpretCast<uint32_t>();
-    const auto directory=w[L::directory].ReinterpretCast<uint32_t>();
     uint32_t tasks=0U;
     for(uint32_t token=0U;token<args.bs;++token) {
         if(!(bitmap.GetValue(token/32U)&(1U<<(token%32U))))continue;
@@ -125,18 +136,19 @@ __aicore__ inline void RunExpertMajorSender(const u::LocalSenderLaunchArgs& args
             }
         }
     }
-    for(uint32_t e=core;e<384U;e+=24U) {
-        uint32_t q=0U;bool loaded=false;
-        for(uint32_t i=0U;i<tasks;++i) {
-            const uint32_t item=directory.GetValue(i);if(item%384U!=e)continue;
-            if(!loaded) {
-                u::Sync<AscendC::HardEvent::V_MTE2>();
-                ReadGm(args.scales+uint64_t(e)*14336U,w[L::coeff],14336U);
-                u::Sync<AscendC::HardEvent::MTE2_V>();loaded=true;
-            }
-            ReadBf16Compact(bases[args.rank]+mem.mirror+uint64_t(item/384U)*8192U,w[L::raw]);
+    u::smooth::BucketExpertTasks(directory,tasks,grouped,offsets,cursors);
+    for(uint32_t target=0U;target<16U;++target) {
+        const uint32_t begin=offsets.GetValue(target),end=offsets.GetValue(target+1U);
+        if(begin==end)continue;
+        const uint32_t e=target*24U+core;
+        u::Sync<AscendC::HardEvent::V_MTE2>();
+        ReadGm(args.scales+uint64_t(e)*14336U,w[L::coeff],14336U);
+        u::Sync<AscendC::HardEvent::MTE2_V>();
+        for(uint32_t i=begin;i<end;++i) {
+            const uint32_t token=grouped.GetValue(i)/384U;
+            ReadBf16Compact(bases[args.rank]+mem.mirror+uint64_t(token)*8192U,w[L::raw]);
             u::Sync<AscendC::HardEvent::MTE2_S>();
-            ExpertMajorOutput(args,mem,w,io,cursor,paired,e,q++,w[L::raw+7168U]);
+            ExpertMajorOutput(args,mem,w,io,cursor,paired,e,i-begin,w[L::raw+7168U]);
         }
     }
     io.Finish();
