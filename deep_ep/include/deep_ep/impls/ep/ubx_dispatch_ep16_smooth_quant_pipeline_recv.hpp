@@ -2,6 +2,7 @@
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_smooth_compact_recv.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/quant_pipeline_receiver_engine.h>
 #include <deep_ep/impls/ep/ubx_ep16/smooth_quant_fused.h>
+#include <deep_ep/impls/ep/ubx_ep16/smooth_core_split.h>
 namespace deep_ep::ubx_dispatch_ep16 {
 struct SmoothQuantPipelineIo : SmoothCompactReceiverIo {
     static constexpr uint32_t raw0=CompactUb::raw,raw1=CompactUb::fp32;
@@ -83,19 +84,19 @@ __aicore__ inline void RunSmoothProbeQuantReceiver(DispatchContext& ctx,uint32_t
     u::SmallCountPrefix384(w,w[L::prefix]);u::Sync<AscendC::HardEvent::V_S>();
     const auto prefix=w[L::prefix].ReinterpretCast<uint32_t>();
     const uint32_t total=prefix.GetValue(383U);EP_DEVICE_ASSERT(total<=16U*mem.bs*8U);
-    if(core==24U) {
+    if(core==u::smooth::CompactCoreSplit::metadataCore) {
         const auto totals=w[L::totals].ReinterpretCast<int64_t>();uint32_t previous=0U;
         for(uint32_t e=0U;e<24U;++e) {
             const uint32_t inclusive=prefix.GetValue(e*16U+15U);
             totals.SetValue(e,int64_t(inclusive-previous));previous=inclusive;
         }
         // Probe publication: neither prefix nor totals is modified afterwards.
-        // Empty core24 still completes them at the enclosing entry's final MTE3_S.
+        // Empty metadata owner still completes them at the entry's final MTE3_S.
         u::Sync<AscendC::HardEvent::V_MTE3>();u::Sync<AscendC::HardEvent::S_MTE3>();
         CopyOutGm(uint64_t(ctx.send_counts),w[L::prefix],1536U);
         CopyOutGm(uint64_t(ctx.expert_token_nums),w[L::totals],192U);
     }
-    const u::ZeroReceiverRange range(total,core-24U);EP_DEVICE_ASSERT(range.tasks<=512U);
+    const auto range=u::smooth::CompactCoreSplit::ReceiverRange(total,core);EP_DEVICE_ASSERT(range.tasks<=512U);
     u::SmallReceiveTasks384(w[L::prefix],w[L::tasks],range.begin,range.tasks,mem.bs);
     u::Sync<AscendC::HardEvent::V_S>();epoch.ReleaseInput();
     SmoothQuantPipelineIo io{{w,GetTPipePtr(),ctx,epoch,local+mem.recv}};io.Begin();

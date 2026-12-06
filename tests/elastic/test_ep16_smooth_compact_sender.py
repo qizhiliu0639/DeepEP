@@ -59,7 +59,7 @@ unsigned quant=0,''')
         'model::Ready(w.p,n);assert(model::initReady&&model::headerReady);model::overlapped+=!model::input.empty();model::output.push_back')
     new = (EP / 'ubx_dispatch_ep16_smooth_compact_send.hpp').read_text()
     production = new[new.index('struct Bf16CompactSenderUb'):new.rfind('\n}')]
-    compile_run(tmp_path, 'sender', harness + '\nnamespace deep_ep::ubx_dispatch_ep16 {\n' + r'''
+    compile_run(tmp_path, 'sender', harness + '\n#include <deep_ep/impls/ep/ubx_ep16/smooth_core_split.h>\nnamespace deep_ep::ubx_dispatch_ep16 {\n' + r'''
 void InitializeBf16Slots(Bytes w,unsigned slots,u::VectorEpoch& epoch){
  model::initialized=slots;model::initReady=false;
  for(unsigned s=0;s<slots;++s){auto packet=w[s*8192];AscendC::Duplicate(packet.ReinterpretCast<unsigned>(),0U,2048);
@@ -119,12 +119,12 @@ for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank)for(unsigned m
   model::gm[f+96]=std::vector<uint8_t>(32);std::memcpy(model::gm[f+96].data(),mask.data(),16);
  };
  setup(rank,rank^2,std::vector<unsigned>(4,0));
- auto run=[&](unsigned r){model::source=r;for(unsigned c=0;c<24;++c){
+ auto run=[&](unsigned r){model::source=r;for(unsigned c=0;c<u::smooth::CompactCoreSplit::senders;++c){
   model::vectorReuse=model::mteReuse=true;std::vector<uint8_t> ub(Bf16CompactSenderUb::bytes+64,0xa5);
   u::LocalSenderLaunchArgs a{};a.bs=bs;a.rank=r;a.recvBases=uint64_t(bases.data());a.expertIds=1;
   u::VectorEpoch ev{epoch};RunCompactBf16Sender(a,c,mem,{ub.data()},ev);
   assert(model::output.empty()&&model::input.empty()&&model::pendingLoads.empty());
-  assert(model::initialized==u::Ep16TokenSegment(bs,c).count);
+  assert(model::initialized==u::smooth::CompactCoreSplit::TokenSegment(bs,c).count);
   for(unsigned i=Bf16CompactSenderUb::bytes;i<ub.size();++i)assert(ub[i]==0xa5);
   for(auto& d:AscendC::pipe.allocated)for(bool x:d)assert(!x);
  }};

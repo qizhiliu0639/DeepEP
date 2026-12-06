@@ -1,6 +1,7 @@
 #pragma once
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_smooth_bf16_io.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/smooth_compact_layout.h>
+#include <deep_ep/impls/ep/ubx_ep16/smooth_core_split.h>
 namespace deep_ep::ubx_dispatch_ep16 {
 struct Bf16CompactSenderUb {
     static constexpr uint32_t packets=8192U,poll=73728U,bytes=96U*1024U;
@@ -60,7 +61,7 @@ __aicore__ inline bool StageCompactSource(const u::LocalSenderLaunchArgs& args,u
 __aicore__ inline void RunCompactBf16Sender(const u::LocalSenderLaunchArgs& args,uint32_t core,
     const u::smooth::CompactBf16BankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {
     using L=Bf16CompactSenderUb;
-    const auto segment=u::Ep16TokenSegment(args.bs,core);
+    const auto segment=u::smooth::CompactCoreSplit::TokenSegment(args.bs,core);
     const auto routes=w.ReinterpretCast<uint32_t>();
     const auto seen=w[kZeroSenderSeen].ReinterpretCast<uint32_t>();
     const auto* bases=reinterpret_cast<const __gm__ uint64_t*>(args.recvBases);

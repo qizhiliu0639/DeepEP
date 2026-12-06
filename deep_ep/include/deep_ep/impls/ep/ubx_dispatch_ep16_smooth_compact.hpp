@@ -9,9 +9,10 @@ __aicore__ inline void RunSmoothCompact(DispatchContext& ctx) {
     static_assert(Bf16CompactSenderUb::bytes+u::kVectorEpochBytes<=UbBytes,"Smooth sender UB capacity");
     static_assert(SmoothCompactReceiverUb::bytes+u::kVectorEpochBytes<=UbBytes,"Smooth receiver UB capacity");
     const uint32_t core=ctx.core.index,rank=ctx.view.rank;
+    using Split=u::smooth::CompactCoreSplit;
     const u::smooth::CompactBf16BankLayout mem(ctx.num_tokens,uint32_t(ctx.window_offset/ubx::kWindowBytes));
     EP_DEVICE_ASSERT(mem.end<=ctx.view.peer_mem_bytes);
-    const uint32_t bytes=u::IsSender(core)?Bf16CompactSenderUb::bytes:SmoothCompactReceiverUb::bytes;
+    const uint32_t bytes=Split::IsSender(core)?Bf16CompactSenderUb::bytes:SmoothCompactReceiverUb::bytes;
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::QuePosition::VECCALC> buffer;
     pipe.InitBuffer(buffer,bytes+u::kVectorEpochBytes);
@@ -20,19 +21,19 @@ __aicore__ inline void RunSmoothCompact(DispatchContext& ctx) {
     const uint64_t epochAddress=uint64_t(ctx.view.local_ptr())+core*512U+ubx::kEpochOffset;
     epoch.Begin(epochAddress);epoch.Prepare();u::Sync<AscendC::HardEvent::V_S>();
     EP_DEVICE_ASSERT(w[bytes].ReinterpretCast<uint32_t>().GetValue(0U)!=UINT32_MAX);
-    if(u::IsSender(core)) {
+    if(Split::IsSender(core)) {
         const u::LocalSenderLaunchArgs args{uint64_t(ctx.expert_ids),uint64_t(ctx.x),
             uint64_t(ctx.input_scales),uint64_t(ctx.expert_scales),uint64_t(ctx.view.peer_words),rank,mem.bs};
         RunCompactBf16Sender(args,core,mem,w,epoch);
     } else {
-        if(core<40U) ProduceZeroCounts<false>(ctx,core,mem,w,epoch);
-        else if(core<46U) RelayZeroCounts(ctx,core,mem,w,epoch);
+        if(Split::ProducesCounts(core)) ProduceZeroCounts<false>(ctx,Split::CountRole(core),mem,w,epoch);
+        else if(Split::RelaysCounts(core)) RelayZeroCounts(ctx,Split::CountRole(core),mem,w,epoch);
         RunSmoothProbeQuantReceiver(ctx,core,mem,w,epoch);
     }
     epoch.Join();
     CopyOutGm(epochAddress,epoch.Values().ReinterpretCast<uint8_t>(),32U);
     u::Sync<AscendC::HardEvent::MTE3_S>();epoch.ReleaseJoin();
-    if(u::IsSender(core)) epoch.ReleaseInput();
+    if(Split::IsSender(core)) epoch.ReleaseInput();
 }
 }
 namespace deep_ep {
