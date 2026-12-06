@@ -1,0 +1,16 @@
+# Receiver跨专家合批Probe候选
+
+用户按画像提出两独立候选，均直接父00c508b0af8eadf915a0bfab2f079c47d905ca83，非bf98诊断；不叠对方未测包。EP16/24SEND+32RECV/BS32..128/原A SDK、紧凑8192BF16 wire/count/Epoch/Bank/外部分离Tensor ABI/Shared/FP8不变。23us是明显劣化门槛、目标21us，当前166测量32.595仅父链参考；00c未测Mean。估计25–27us不是承诺。严格INT8与FP32bits不放松，任何CPP模型不替代targetCCE或性能。先.79独立构建→BS32noprof→BS32perf，结果回报再扩shape；不自动新设备/改clock/EP32。
+
+改动：把按expert分别poll的小批改为按本核完整pending表8task扫描一轮，Ready ID按原行序收集到独立ready队列，再按expert连续段消费保持coeff驻留；未Ready仍稳定retain，slotEpoch必须完整16片×8word通过。增加仅2KiB Ready ID UB空间22400..24448（totals22208+192=22400、raw24576，静态assert），不保存fragment增量状态，不改输出行号。
+Check入口可去S_MTE2/V_MTE2：Scalar从不写flags，前一次Check末V_S确认全部flags/mask读取完成；packet量化/输出不访问flags/mask/readybits。初次flags无旧consumer，完整16片判定保持。Ready队列Scalar-only，不和flags重叠。
+Resident保留V_MTE2保护旧coeff向量读，改CopyInGm+MTE2_V，去ReadGm自带Scalar MTE2_S，不删MTE2_V。Core24 prefix和totals不再覆写，单次V_MTE3+S_MTE3后两个CopyOutGm；依赖已有轮末MTE3_S发布，不加逐token排空。无需改当前Acquire/output/raw单槽/量化helper；这些属于独立Quant包。
+CPU执行实际Check+IO+新engine：跨expert批次、partialready/全不Ready一次后恢复、空/集中512、双输出槽延期DMA、实际row顺序内容/scale、metadata尾部未排空前不可覆盖；真8task跨expert检查，多个pass驻留次数允许增加。不能许诺ProbeCalls减半，需实测后选择。
+
+## 实现与CPU证据
+
+`ReceiveCompactExperts`仅在入口初始化一次完整pending表。每轮先完成全部8-task probe，将ready原始ID稳定写入独立队列，再消费队列；未ready列表按原ID顺序保留至下一轮。resident缓存可跨轮保留最后一个expert，但下一轮从较早expert重入时会重新加载；不再使用原55次整卡加载上界声称partial-ready性能。
+
+`test_ep16_smooth_compact_receiver.py`执行实际Check、IO、engine和完整Run。17行/6专家段要求观察到同一probe批内跨expert；0/1/7/8/9/17/512任务覆盖all-ready、partial-ready、整轮不ready后恢复及双Bank地址。逐个破坏128word验证完整epoch判定，逐输出检验原row、hidden字节、scale及唯一写次数。coeff CopyIn采用延期队列，MTE2_V才消费，旧Vector读必须经过V_MTE2；flags上一轮消费者在V_S结束。输出MTE3仍按receipt前缀排空，允许另一个槽在途，所有写入检查未结束DMA读区间。
+
+metadata两笔GM写在空core24返回时仍在队列，模拟原entry尾MTE3_S时才完成；测试验证此时UB仍存活、GM此前未可见、两笔值及两侧guard正确。非空核的输出receipt可提前完成metadata。Ready队列末尾到raw的128B guard保持原值。原量化helper与数值容差均未修改；本CPU模型不能证明CANN指令语义或实际probe/quant重叠，也不提供性能数据。

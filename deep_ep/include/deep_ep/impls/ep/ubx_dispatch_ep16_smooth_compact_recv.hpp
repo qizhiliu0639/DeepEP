@@ -7,7 +7,7 @@ namespace deep_ep::ubx_dispatch_ep16 {
 struct SmoothCompactReceiverUb {
     static constexpr uint32_t bytes=96U*1024U,prefix=8192U,tasks=9728U;
     static constexpr uint32_t pending=11776U,next=13824U,flags=15872U,mask=19968U;
-    static constexpr uint32_t matchWords=20096U,readyBits=20608U,control=20640U,totals=22208U;
+    static constexpr uint32_t matchWords=20096U,readyBits=20608U,control=20640U,totals=22208U,readyQueue=22400U;
     static constexpr uint32_t raw=24576U,fp32=32768U,coeff=47104U,work=61440U,half=75776U;
     static constexpr uint32_t q=82944U,reduceScalar=90112U,scale=90144U;
 };
@@ -22,7 +22,8 @@ static_assert(CompactUb::mask+128U<=CompactUb::matchWords);
 static_assert(CompactUb::matchWords+512U<=CompactUb::readyBits);
 static_assert(CompactUb::readyBits+32U<=CompactUb::control);
 static_assert(CompactUb::control+u::smooth::kBf16PollBytes<=CompactUb::totals);
-static_assert(CompactUb::totals+192U<=CompactUb::raw);
+static_assert(CompactUb::totals+192U<=CompactUb::readyQueue);
+static_assert(CompactUb::readyQueue+512U*4U<=CompactUb::raw);
 static_assert(CompactUb::raw+7680U<=CompactUb::fp32);
 static_assert(CompactUb::fp32+14336U<=CompactUb::coeff);
 static_assert(CompactUb::coeff+14336U<=CompactUb::work);
@@ -63,9 +64,12 @@ struct SmoothCompactReceiverIo {
     }
     __aicore__ inline uint32_t Pending(uint32_t i) {return w[pendingOffset].ReinterpretCast<uint32_t>().GetValue(i);}
     __aicore__ inline void Retain(uint32_t i,uint32_t task) {w[nextOffset].ReinterpretCast<uint32_t>().SetValue(i,task);}
+    __aicore__ inline void EnqueueReady(uint32_t i,uint32_t task) {w[CompactUb::readyQueue].ReinterpretCast<uint32_t>().SetValue(i,task);}
+    __aicore__ inline uint32_t ReadyTask(uint32_t i) {return w[CompactUb::readyQueue].ReinterpretCast<uint32_t>().GetValue(i);}
     __aicore__ inline void SwapPending(){const uint32_t old=pendingOffset;pendingOffset=nextOffset;nextOffset=old;}
     __aicore__ inline u::smooth::CompactReady Check(const uint32_t* slots,uint32_t count) {
-        u::Sync<AscendC::HardEvent::V_MTE2>();u::Sync<AscendC::HardEvent::S_MTE2>();
+        // Only Vector consumes flags; the prior Check's V_S completed those
+        // reads before Scalar can submit this new sample. Scalar never writes it.
         for(uint32_t i=0U;i<count;++i) {
             AscendC::GlobalTensor<uint8_t> gm;
             gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(recv+uint64_t(slots[i])*8192U+480U),7712U);
@@ -86,7 +90,7 @@ struct SmoothCompactReceiverIo {
     }
     __aicore__ inline void Resident(uint32_t expert) {
         u::Sync<AscendC::HardEvent::V_MTE2>();
-        ReadGm(uint64_t(ctx.input_scales)+uint64_t(ctx.view.rank*24U+expert)*14336U,w[CompactUb::coeff],14336U);
+        CopyInGm(uint64_t(ctx.input_scales)+uint64_t(ctx.view.rank*24U+expert)*14336U,w[CompactUb::coeff],14336U);
         u::Sync<AscendC::HardEvent::MTE2_V>();
     }
     __aicore__ inline void Load(uint32_t slot) {ReadBf16Compact(recv+uint64_t(slot)*8192U,w[CompactUb::raw]);}
@@ -115,8 +119,11 @@ __aicore__ inline void RunSmoothCompactReceiver(DispatchContext& ctx,uint32_t co
             const uint32_t inclusive=prefix.GetValue(e*16U+15U);
             totals.SetValue(e,int64_t(inclusive-previous));previous=inclusive;
         }
-        WriteGm(uint64_t(ctx.send_counts),w[L::prefix],1536U);
-        WriteGm(uint64_t(ctx.expert_token_nums),w[L::totals],192U);
+        // Prefix/totals remain immutable until the enclosing entry's final
+        // MTE3_S. A nonempty receiver may complete them with an output receipt.
+        u::Sync<AscendC::HardEvent::V_MTE3>();u::Sync<AscendC::HardEvent::S_MTE3>();
+        CopyOutGm(uint64_t(ctx.send_counts),w[L::prefix],1536U);
+        CopyOutGm(uint64_t(ctx.expert_token_nums),w[L::totals],192U);
     }
     const u::ZeroReceiverRange range(total,core-24U);EP_DEVICE_ASSERT(range.tasks<=512U);
     u::SmallReceiveTasks384(w[L::prefix],w[L::tasks],range.begin,range.tasks,mem.bs);
