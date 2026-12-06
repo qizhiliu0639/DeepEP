@@ -20,8 +20,12 @@ public:
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
             }
             if(s<kPackedEvents)packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
-            AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
+            if constexpr(!kBulkFlags)AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
+        // Flags form one 512-byte-strided sequence across contiguous wire slots.
+        // The last 32-byte flag block ends exactly at the wire ring boundary.
+        if constexpr(kBulkFlags)
+            AscendC::Duplicate<float>(w_[SendLayout::wire+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(kSendWires*15U),1U,16U);
         // Per-input release orders padding before MTE2; per-wire packed orders
         // flag initialization and Copy before MTE3. No global initialization drain.
     }
