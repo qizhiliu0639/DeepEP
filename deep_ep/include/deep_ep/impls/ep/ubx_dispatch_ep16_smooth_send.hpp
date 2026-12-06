@@ -64,7 +64,7 @@ __aicore__ inline void PackSmoothHidden(const AscendC::LocalTensor<uint8_t>& pac
         const uint32_t words=fragment==7U?56U:120U;
         __VEC_SCOPE__ {
             namespace R=AscendC::MicroAPI;
-            const auto all=R::CreateMask<uint32_t>();
+            auto all=R::CreateMask<uint32_t>(); // CANN 9.3 requires mutable MaskReg&.
             R::RegTensor<int32_t> index;R::Arange(index,0);
             auto& lane=reinterpret_cast<R::RegTensor<uint32_t>&>(index);
             R::RegTensor<uint32_t> value,from,to;
