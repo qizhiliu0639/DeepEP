@@ -1,7 +1,7 @@
 // EP16 BF16 Smooth INT8: independent entry, unchanged FP8/EP32 JIT ABI.
 #pragma once
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_smooth_compact_send.hpp>
-#include <deep_ep/impls/ep/ubx_dispatch_ep16_smooth_compact_recv.hpp>
+#include <deep_ep/impls/ep/ubx_dispatch_ep16_smooth_quant_pipeline_recv.hpp>
 namespace deep_ep::ubx_dispatch_ep16 {
 template<bool Shared,uint32_t UbBytes>
 __aicore__ inline void RunSmoothCompact(DispatchContext& ctx) {
@@ -27,7 +27,7 @@ __aicore__ inline void RunSmoothCompact(DispatchContext& ctx) {
     } else {
         if(core<40U) ProduceZeroCounts<false>(ctx,core,mem,w,epoch);
         else if(core<46U) RelayZeroCounts(ctx,core,mem,w,epoch);
-        RunSmoothCompactReceiver(ctx,core,mem,w,epoch);
+        RunSmoothQuantPipelineReceiver(ctx,core,mem,w,epoch);
     }
     epoch.Join();
     CopyOutGm(epochAddress,epoch.Values().ReinterpretCast<uint8_t>(),32U);
