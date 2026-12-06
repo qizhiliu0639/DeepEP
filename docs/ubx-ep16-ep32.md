@@ -104,11 +104,11 @@ requires job restart; use an external watchdog, with no in-session recovery.
 Packet publication drains payload-only writes before issuing epoch flags; the
 extra synchronization cost is part of the V0 baseline. CPU checks cover
 metadata/layout arithmetic, a scheduler model, and the production completion
-and publication functions with simulated transfers. They
-do not establish device API compatibility or remote payload/flag visibility.
-Target CANN compilation and hardware validation are still required; run
-`test_ep16_ubx_combine_device.py` with its documented 16-rank command. No latency
-or hardware correctness claim is made for this development branch.
+and publication functions with simulated transfers. Those CPU checks do not
+establish device API compatibility or remote payload/flag visibility; the
+Host81 hardware record below supplies the separate E2E evidence. Reproduce it
+with `test_ep16_ubx_combine_device.py` and its documented 16-rank command.
+No latency result is claimed.
 
 ### Host81 device evidence (2026-12-06)
 

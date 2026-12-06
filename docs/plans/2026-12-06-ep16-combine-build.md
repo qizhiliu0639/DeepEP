@@ -43,3 +43,18 @@ unavailable. No CANN toolkit/compiler or NPU status tool was discovered either.
 No wheel or device binary was built and no NPU correctness/performance result
 is claimed. The real-device E2E command is documented in
 `tests/elastic/test_ep16_ubx_combine_device.py`.
+
+## Green hardware follow-up
+
+Host81 built production 79daabf and passed the real 16-rank E2E with fixture
+fc18925. See `docs/ubx-ep16-ep32.md` for exact identities, wheel/log SHA256,
+coverage and the saved-output audit. All ranks passed, none skipped/failed,
+exit zero and post-run 16/16 idle. The original summary parser failure is
+retained alongside an audited result; no duplicate device run was used to
+recover that evidence.
+
+A later Python-only closed-buffer finalizer fix (014d02e) resolves the observed
+shutdown helper lookup; 12 focused CPU checks passed and 3 checks skipped
+locally (Torch/device unavailable). That Python fix has CPU regression proof;
+it was not part of the earlier hardware wheel. Performance, V2 and EP32 remain
+outside the evidence obtained in this run.
