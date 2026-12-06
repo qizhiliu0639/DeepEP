@@ -27,3 +27,15 @@ Use a fresh host81 build/root. Verify mask5 with4 smoke+21 protocol cases, then 
 Candidate072da73 built/imported on host81 (wheel ccca8a038f48e5f54940460808cbe1571a56761b442cd19253850fb889d3c48c). Mask5 smoke4 passed, but the next full process trapped during its firstBS32 Combine. No benchmark was launched. Preserved run: group4-pull-gate-1796593667755300478. Runtime returned507035; matching plog reported AIV trap286, not an MTE access error. The reported current PC did not directly identify a source assertion, so it does not establish the root cause.
 
 Source inspection found an actual ordering omission: PacketPipe::Init now clears the first480B of ready wires with Vector, and Scalar writes its header into the same bytes. V_MTE3 protects the DMA reader but does not establish V_S for those Scalar stores. Add one pull-only V_S after initialization. A delayed-zero CPU model requires that edge before any header write; compiling the same production pipeline with only this fence removed must fail that check. This is a confirmed source-level race; whether it explains the device trap requires the original hardware reproducer. Preserve the first build/run, validate a new immutable candidate in a fresh root, and start no performance benchmark until full protocol verification passes.
+
+## Host81 gate after the initialization fix
+
+Candidate81e0c86, CANN9.3.0, seed1,50 clock-aligned graph iterations. Mask5 passed4 smoke and21 full protocol cases; mask7 passed21 full cases. Both pre/post checks reported16healthy/idle. Wheel SHA256 da7ea2a9e405dc8efccce75e5c7a06710fd6fb045a45a0e505f8b06c47e2bbe4. Private run: /root/deepep-build-validation/ubx-ep16-combine-group4-pull-81e0c86-host81-v1/group4-pull-gate-1796594323511591852.
+
+| Mask | BS64 Mean/P99/tail10 (us) | BS128 Mean/P99/tail10 (us) |
+|---|---|---|
+|1 matched six-slot push|71.64/76.83/70.85|138.53/144.88/138.30|
+|5 staged six-slot pull|61.95/65.72/61.91|113.28/118.14/112.82|
+|7 pull + cached Final|62.02/66.89/62.40|110.37/117.39/112.11|
+
+The original full-process failure did not recur in this gate. This supports the initialization fix, without proving absence of other concurrency faults. Best Group4 still loses to startup Direct51.65/90.30us (24/28Send respectively, prior same-host run); keep Direct fallback and Group4 experimental. Model accuracy remains UNASSESSED. Next capture matched plain/diagnostic pull roles rather than attributing remaining time to bandwidth from these totals alone.
