@@ -73,6 +73,7 @@ def test_group4_production_packet_pipe_header_and_dma_lifetimes(tmp_path):
     source=(ROOT/'deep_ep/include/deep_ep/impls/ep/ubx_combine_ep16_group4.hpp').read_text()
     packet=source[source.index('class PacketPipe {'):source.index('__aicore__ inline void SendRows(')]
     code=stub+r'''
+#include <deep_ep/impls/ep/ubx_combine_ep16_group4_profile.hpp>
 namespace deep_ep::ubx_combine_ep16::group4 {
 using direct::Load;using direct::Store;
 namespace sync=deep_ep::ubx_combine_ep16::direct::sync;
@@ -118,5 +119,5 @@ int main(){
 }
 '''
     src=tmp_path/'packet.cpp';src.write_text(code);exe=tmp_path/'packet'
-    subprocess.run([compiler,'-std=c++17','-O2','-Wall','-Wextra','-Werror',str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

@@ -553,6 +553,12 @@ void bind_low_latency(py::module_& module)
         const uint32_t send_cores=deep_ep::combine_ep16_direct_send_cores();
         if(group4 && send_cores!=24U)throw std::invalid_argument("Group4 uses 24 send,16 group,16 final cores");
         void* source_routes=group4?get("source_routes",{b,k},"int32"):nullptr;
+        void* group4_profile=nullptr;
+        if(group4 && tensors.contains("group4_profile") && !tensors["group4_profile"].is_none()){
+            group4_profile=get("group4_profile",{64,56,64},"int64");
+            if(reinterpret_cast<uintptr_t>(group4_profile)%512U)
+                throw std::invalid_argument("Group4 profile requires 512-byte alignment");
+        }
         session.pin_combine_ep16_path(group4?2U:1U,send_cores);
         session.workspace();
         py::gil_scoped_release release;
@@ -560,7 +566,7 @@ void bind_low_latency(py::module_& module)
         if(group4){
             deep_ep::launch_combine_ep16_group4(expert_out,send_counts,ubx_row_meta,source_routes,
                 source_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
-                int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),reinterpret_cast<void*>(stream_address));
+                int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),group4_profile,reinterpret_cast<void*>(stream_address));
         }else deep_ep::launch_combine_ep16_direct(expert_out,send_counts,ubx_row_meta,ubx_source_plan,
             source_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
             int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),send_cores,

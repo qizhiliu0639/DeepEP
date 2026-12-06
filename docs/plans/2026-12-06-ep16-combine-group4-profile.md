@@ -1,0 +1,11 @@
+# Group4 diagnosis after the first hardware gate
+
+Production candidate a6706f3 compiled and passed4smoke+21protocol cases on host81 CANN9.3.0. Grouped-BF16 CPU reference matched. Seed1 clock-align graph50 Combine73.76/139.59us forBS64/128 is slower than optimized Direct51.65/90.30us. Do not select Group4 by default. Routing predictions reduce cross-group packets6130->2957 and12336->5901 across16ranks; these are not measured transport counters. Model error against original FP32 reference: maximum absolute0.0625, relative(nonzero reference)0.0078125, minimum cosine approximately0.999984, normalizedL2 approximately0.0021; no model acceptance threshold exists.
+
+This diagnostic branch appends an optional [64,56,64]int64 ring. New512BUB storage is at155136, ending155648, disjoint from all business data and immutable bank-release stamp. Tensor validation requires same device, shape and512Bpointer alignment, and records communication-stream lifetime. No profile allocation or export is activated when no profileTensor exists; no new business fence is added.
+
+Fields0..34: schema,generation,rank,core,BS,role,entry,prepared,roleBegin,roleEnd,stateEnd,exportBegin,creditTicks,metadataTicks,pipeInitTicks,inputWaitTicks,packTicks,slotWaitTicks,sendDrainTicks,probeTicks,emptyProbeTicks,readRawTicks,vectorTicks,partialTicks,clearTicks,firstReady,lastReady,firstSend,lastSend,tasks,packets,probes,emptyProbes,rawPackets,partials. Roles0/1/2 are24Send/16GroupReduce/16FinalReduce. The final10generations map to replay iterations40..49. Use same-iteration per-core extrema and common local entry origin; do not subtract medians from kernel max.
+
+All intervals are Scalar-observed wall time. Vector/pack/clear call issue intervals are not hardware pipe busy cycles. Finish/drain contains slot waits; PartialTicks contains pack/slot work, so these cannot be added. Cross-check diagnostic kernel duration against plain and a6706f3; report instrumentation overhead. Preserve raw per-core ring and per-rank profiler records. Read existing PipeUtilization before making any throughput claim.
+
+CPU PacketPipe/plan/Host/metadata checks and independent review cover layout/lifetime/no-fence intent, not hardware timing or profile correctness. Target build and fresh plain/diagnostic graph evidence are required. Model accuracy remains UNASSESSED.

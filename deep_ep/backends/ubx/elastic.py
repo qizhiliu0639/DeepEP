@@ -145,6 +145,9 @@ def combine(
                         tensors["source_weights"] = handle.ubx_direct_weights
                         if group4:
                             tensors["source_routes"] = handle.ubx_group4_routes
+                            profile = getattr(handle, "_ubx_group4_profile", None)
+                            if profile is not None:
+                                tensors["group4_profile"] = profile
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):
