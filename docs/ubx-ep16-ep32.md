@@ -109,3 +109,27 @@ do not establish device API compatibility or remote payload/flag visibility.
 Target CANN compilation and hardware validation are still required; run
 `test_ep16_ubx_combine_device.py` with its documented 16-rank command. No latency
 or hardware correctness claim is made for this development branch.
+
+### Host81 device evidence (2026-12-06)
+
+Production `79daabf033849b4ca06510b3cda36d8f2ccd51ec`, E2E fixture
+`fc18925cb62a58836a569fe28f895f94942a6a34`, CPython 3.11,
+Torch 2.11.0+cpu / TorchNPU 2.11.0.post2, host81 installed CANN 9.3 and
+read-only frozen A SHMEM SDK: wheel build and CPU binding import passed.
+Wheel SHA256: `0354186eea85fc6cced1e2bbd921e2d5399e5d44a7fedae718d6458f6e61c8df`.
+
+The real 16-rank E2E command exited zero: 16 pytest pass summaries, no failed or
+skipped summaries, and all 16 devices idle afterward. The test checks V0/V1,
+BS32/64/128, four route seeds including empty/concentrated routes, independent
+BF16 golden output, repeated handles with different input and older live handles.
+The original runner incorrectly marked this run failed because interleaved rank
+output defeated a word-boundary regex. Saved-output audit retained the original
+record and verified all 16 summaries without repeating the device command.
+Log SHA256: `79d3700c6364973f749815aa10e5d9adb275f0747d756db9aecc650a7c543d41`.
+
+This run reported 16 ignored destructor exceptions at Python shutdown after
+explicit buffer destruction. The closed-buffer finalizer now returns before
+accessing a cleared module helper; CPU tests cover this and preserve live-buffer
+warnings. This later Python fix is separate from the production revision tested
+above. No performance result, V2 device qualification, or EP32 regression is
+claimed by this E2E evidence.

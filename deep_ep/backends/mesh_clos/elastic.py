@@ -282,6 +282,10 @@ class ElasticBuffer:
         )
 
     def __del__(self):
+        # Closed buffers can outlive module globals during interpreter shutdown.
+        runtime = getattr(self, "_runtime", None)
+        if runtime is not None and runtime.closed:
+            return
         warn_unclosed(self)
 
     def destroy(self) -> None:

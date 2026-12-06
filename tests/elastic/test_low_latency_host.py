@@ -81,3 +81,19 @@ def test_gloo_counts_still_use_process_group(tmp_path):
         assert buffer._notify_low_latency(torch.tensor([[0, 1, -1, 2]]), 2) == 2
     finally:
         dist.destroy_process_group()
+
+
+def test_closed_buffer_finalizer_after_module_teardown(monkeypatch):
+    buffer = make_buffer()
+    monkeypatch.setattr(elastic, "warn_unclosed", None)
+    elastic.ElasticBuffer.__del__(buffer)
+
+
+def test_live_buffer_finalizer_still_warns(monkeypatch):
+    buffer = make_buffer()
+    buffer._runtime.closed = False
+    calls = []
+    monkeypatch.setattr(elastic, "warn_unclosed", calls.append)
+    elastic.ElasticBuffer.__del__(buffer)
+    assert calls == [buffer]
+    buffer._runtime.closed = True
