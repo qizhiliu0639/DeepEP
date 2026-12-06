@@ -227,7 +227,7 @@ for(unsigned bs:{32U,64U,128U})for(unsigned rank:{0U,7U,15U})for(unsigned mode=0
 ''')
 
 
-def test_resident_profiler_alias_does_not_mix_old_kernel(tmp_path):
+def test_resident_and_compact_profiler_aliases_do_not_mix(tmp_path):
     import importlib.util
     import pytest
     path = ROOT / 'tests/elastic/test_ep_low_latency.py'
@@ -235,16 +235,17 @@ def test_resident_profiler_alias_does_not_mix_old_kernel(tmp_path):
     st = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(st)
     csv = tmp_path / 'kernel_details.csv'
-    csv.write_text('Name,Duration(us),Start Time(us)\ndispatch_smooth_resident_jit,8.5,100\n'
-                   'dispatch_smooth_resident_jit_sk0,999,110\n')
-    assert st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 1) == [8.5]
-    with csv.open('a') as stream:
-        stream.write('dispatch_smooth_jit,9,130\n')
-    with pytest.raises(ValueError, match='Mixed dispatch profiler entries'):
-        st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 2)
+    for entry in ('dispatch_smooth_resident_jit', 'dispatch_smooth_compact_jit'):
+        csv.write_text(f'Name,Duration(us),Start Time(us)\n{entry},8.5,100\n'
+                       f'{entry}_sk0,999,110\n')
+        assert st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 1) == [8.5]
+        with csv.open('a') as stream:
+            stream.write('dispatch_smooth_jit,9,130\n')
+        with pytest.raises(ValueError, match='Mixed dispatch profiler entries'):
+            st.kernel_durations(tmp_path, st.DISPATCH_LOGICAL_NAME, 2)
 
 
-def test_actual_jit_entry_rewrite(tmp_path):
+def test_actual_compact_jit_entry_rewrite(tmp_path):
     text = (ROOT / 'csrc/kernels/ep/dispatch_smooth.hpp').read_text()
     block = text[text.index('    if (!sharedSmooth) {'):text.index('    deep_jit::ascend::CompilerOptions options;')]
     compile_run(tmp_path, 'jit_selection', '#include <string>\n#include <cassert>\nint main(){\n'
@@ -252,10 +253,10 @@ def test_actual_jit_entry_rewrite(tmp_path):
                 'std::string source="ubx_dispatch_ep16_smooth.hpp dispatch_smooth_body dispatch_smooth_jit '
                 'dispatch_smooth_jit_sk0 dispatch_smooth_jit_sk1 dispatch_smooth_jit_sk2 dispatch_smooth_jit_sk3";\n'
                 + block + r'''
- if(sharedSmooth){assert(source.find("resident")==std::string::npos);}
- else {assert(source.find("ubx_dispatch_ep16_smooth_resident.hpp")!=std::string::npos);
-  assert(source.find("dispatch_smooth_resident_body")!=std::string::npos);
+ if(sharedSmooth){assert(source.find("compact")==std::string::npos);}
+ else {assert(source.find("ubx_dispatch_ep16_smooth_compact.hpp")!=std::string::npos);
+  assert(source.find("dispatch_smooth_compact_body")!=std::string::npos);
   assert(source.find("dispatch_smooth_jit")==std::string::npos);
-  for(unsigned i=0;i<4;++i)assert(source.find("dispatch_smooth_resident_jit_sk"+std::to_string(i))!=std::string::npos);}
+  for(unsigned i=0;i<4;++i)assert(source.find("dispatch_smooth_compact_jit_sk"+std::to_string(i))!=std::string::npos);}
 }}
 ''')

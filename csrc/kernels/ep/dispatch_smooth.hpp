@@ -81,13 +81,13 @@ static void __instantiate_kernel() {{
             for (size_t pos = 0; (pos = source.find(from, pos)) != std::string::npos; pos += to.size())
                 source.replace(pos, from.size(), to);
         };
-        replace_all("ubx_dispatch_ep16_smooth.hpp", "ubx_dispatch_ep16_smooth_resident.hpp");
-        replace_all("dispatch_smooth_body", "dispatch_smooth_resident_body");
-        replace_all("dispatch_smooth_jit", "dispatch_smooth_resident_jit");
+        replace_all("ubx_dispatch_ep16_smooth.hpp", "ubx_dispatch_ep16_smooth_compact.hpp");
+        replace_all("dispatch_smooth_body", "dispatch_smooth_compact_body");
+        replace_all("dispatch_smooth_jit", "dispatch_smooth_compact_jit");
     }
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
-    const auto kernel = jit->compile(sharedSmooth ? "dispatch_smooth" : "dispatch_smooth_resident", source, options);
+    const auto kernel = jit->compile(sharedSmooth ? "dispatch_smooth" : "dispatch_smooth_compact", source, options);
 
     // Launch. One explicit parameter per kernel argument.
     deep_jit::ascend::LaunchOptions launch_options;
