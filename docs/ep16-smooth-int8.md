@@ -45,3 +45,5 @@ CPU 测试执行实际量化 helper、stable q/header/mirror 规划、完整 Sou
 两路线对照与实现边界见 [比较说明](ep16-smooth-route-comparison.md)。
 
 新版本的布局、完整 16 片探测及双输出槽依赖见 [紧凑槽规格](specs/2026-12-06-ep16-smooth-compact-receiver.md)。旧 R1/R2/分桶版的硬件结果不作为本版结果；本版必须独立构建、JIT 与实机验收。
+
+当前候选在紧凑槽基础上增加 Sender 两级预取，并仅初始化本核 Source 会使用的包槽。初始化后 BF16 包由 Scalar/MTE2 产生，保留 MTE2→MTE3 与 MTE3→Scalar 复用保护；不再逐 Token 建立 Vector→MTE3 就绪事件。具体依赖与测试顺序见 [Sender 融合规格](specs/2026-12-06-ep16-compact-sender-fusion.md)。这不代表已获得硬件流水收益。

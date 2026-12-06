@@ -34,18 +34,41 @@ def test_actual_compact_bf16_sender(tmp_path):
     harness = harness.replace('unsigned quant=0,', 'std::map<uint64_t,unsigned> writeCounts;\nunsigned quant=0,')
     harness = harness.replace('for(auto c:output)gm[c.address]=std::vector<uint8_t>(c.p,c.p+c.n);',
                               'for(auto c:output){++writeCounts[c.address];gm[c.address]=std::vector<uint8_t>(c.p,c.p+c.n);}')
-    old = (EP / 'ubx_dispatch_ep16_smooth_send.hpp').read_text()
-    io = old[old.index('struct SmoothSenderIo'):old.index('// 896 quantized')]
+    # MTE2 events fence the prefix submitted at SetFlag, not future loads.
+    harness = harness.replace('unsigned quant=0,', r'''
+unsigned completed=0,loadFence[8]{},overlapped=0,initialized=0;
+bool initReady=false,headerReady=false;
+std::map<uint8_t*,unsigned> pendingLoads;
+void Ready(uint8_t* p,unsigned n){for(auto entry:pendingLoads)assert(p+n<=entry.first||p>=entry.first+entry.second);}
+void LoadTo(unsigned fence){if(fence<=completed)return;assert(fence<=completed+input.size());
+ unsigned n=fence-completed;for(unsigned i=0;i<n;++i)input[i]();
+ input.erase(input.begin(),input.begin()+n);completed=fence;
+}
+unsigned quant=0,''')
+    harness = harness.replace('void Load(){for(auto& f:input)f();input.clear();}',
+                              'void Load(){LoadTo(completed+input.size());}')
+    harness = harness.replace('pipe.set[int(E)][id]=true;',
+        'pipe.set[int(E)][id]=true;if constexpr(E==HardEvent::MTE2_MTE3)model::loadFence[id]=model::completed+model::input.size();')
+    harness = harness.replace('if constexpr(E==HardEvent::MTE2_MTE3)model::Load();',
+        'if constexpr(E==HardEvent::MTE2_MTE3)model::LoadTo(model::loadFence[id]);')
+    harness = harness.replace('template<AscendC::HardEvent E>void Sync(){',
+        'template<AscendC::HardEvent E>void Sync(){\n if constexpr(E==AscendC::HardEvent::V_MTE3)model::initReady=true;\n if constexpr(E==AscendC::HardEvent::S_MTE3)model::headerReady=true;')
+    harness = harness.replace('model::input.push_back([=]{auto& b=model::gm.at(a);',
+        'assert(!model::pendingLoads.count(w.p));model::pendingLoads[w.p]=n;model::input.push_back([=]{model::pendingLoads.erase(w.p);auto& b=model::gm.at(a);')
+    harness = harness.replace('assert(model::input.empty());model::output.push_back',
+        'model::Ready(w.p,n);assert(model::initReady&&model::headerReady);model::overlapped+=!model::input.empty();model::output.push_back')
     new = (EP / 'ubx_dispatch_ep16_smooth_compact_send.hpp').read_text()
     production = new[new.index('struct Bf16CompactSenderUb'):new.rfind('\n}')]
-    compile_run(tmp_path, 'sender', harness + '\nnamespace deep_ep::ubx_dispatch_ep16 {\n' + io + r'''
+    compile_run(tmp_path, 'sender', harness + '\nnamespace deep_ep::ubx_dispatch_ep16 {\n' + r'''
 void InitializeBf16Slots(Bytes w,unsigned slots,u::VectorEpoch& epoch){
+ model::initialized=slots;model::initReady=false;
  for(unsigned s=0;s<slots;++s){auto packet=w[s*8192];AscendC::Duplicate(packet.ReinterpretCast<unsigned>(),0U,2048);
   for(unsigned f=0;f<16;++f)epoch.Copy(packet[f*512+480].ReinterpretCast<unsigned>(),8);}}
-void StoreBf16Header(Bytes packet,const unsigned* h){for(unsigned j=0;j<9;++j)packet[7680].ReinterpretCast<unsigned>().SetValue(j,h[j]);}
+void StoreBf16Header(Bytes packet,const unsigned* h){model::headerReady=false;for(unsigned j=0;j<9;++j)packet[7680].ReinterpretCast<unsigned>().SetValue(j,h[j]);}
 void ReadBf16Packet(const u::LocalSenderLaunchArgs&,unsigned token,Bytes packet){
  u::Sync<AscendC::HardEvent::S_MTE2>();unsigned rank=model::source;
- model::input.push_back([=]{for(unsigned b=0;b<7168;++b)packet[b/480*512+b%480].SetValue(0,model::Value(rank,token,0,b));
+ assert(!model::pendingLoads.count(packet.p));model::pendingLoads[packet.p]=8192;
+ model::input.push_back([=]{model::pendingLoads.erase(packet.p);for(unsigned b=0;b<7168;++b)packet[b/480*512+b%480].SetValue(0,model::Value(rank,token,0,b));
   for(unsigned b=0;b<32;++b)packet[7616+b].SetValue(0,model::Value(rank,token,1,b));});}
 ''' + production + r'''
 }
@@ -53,7 +76,7 @@ using namespace deep_ep::ubx_dispatch_ep16;
 bool Cross(unsigned s,unsigned d){return s/4!=d/4 && (s%4)/2!=(d%4)/2;}
 int main(){
 for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank)for(unsigned mode=0;mode<4;++mode)for(unsigned round=0;round<3;++round){
- model::gm.clear();model::writeCounts.clear();model::wraps=0;unsigned epoch=round+1;
+ model::gm.clear();model::writeCounts.clear();model::wraps=0;model::overlapped=0;unsigned epoch=round+1;
  u::smooth::CompactBf16BankLayout mem(bs,round%2);
  assert(mem.mirror==mem.recv+uint64_t(384)*bs*8192);
  assert(mem.countRecv==mem.mirror+uint64_t(bs)*8192);
@@ -65,7 +88,7 @@ for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank)for(unsigned m
  std::map<uint64_t,std::vector<uint8_t>> expected;
  std::set<uint64_t> sourceFinal;
  for(unsigned t=0;t<bs;++t)for(unsigned k=0;k<8;++k){
-  if(mode==0 || (mode==1&&k%3==0))continue;
+  if(mode==0 || (mode==1&&(k%3==0||t%3==1)))continue;
   routes[t*8+k]=mode==2?((rank+5)%16)*24+k:(t*17+k*43)%384;
  }
  // Two source ranks execute. The second also relays the first source, forcing
@@ -100,7 +123,8 @@ for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank)for(unsigned m
   model::vectorReuse=model::mteReuse=true;std::vector<uint8_t> ub(Bf16CompactSenderUb::bytes+64,0xa5);
   u::LocalSenderLaunchArgs a{};a.bs=bs;a.rank=r;a.recvBases=uint64_t(bases.data());a.expertIds=1;
   u::VectorEpoch ev{epoch};RunCompactBf16Sender(a,c,mem,{ub.data()},ev);
-  assert(model::output.empty()&&model::input.empty());
+  assert(model::output.empty()&&model::input.empty()&&model::pendingLoads.empty());
+  assert(model::initialized==u::Ep16TokenSegment(bs,c).count);
   for(unsigned i=Bf16CompactSenderUb::bytes;i<ub.size();++i)assert(ub[i]==0xa5);
   for(auto& d:AscendC::pipe.allocated)for(bool x:d)assert(!x);
  }};
@@ -111,6 +135,7 @@ for(unsigned bs:{32U,64U,128U})for(unsigned rank=0;rank<16;++rank)for(unsigned m
  if(mode==2)assert(sourceFinal.size()==bs*8); // Same-rank experts occupy distinct q slots.
  if(mode==0)assert(expected.empty());
  if(bs==128&&mode==3)assert(model::wraps>0);
+ if(bs>=64&&mode>=2)assert(model::overlapped>0);
 }
 }
 
