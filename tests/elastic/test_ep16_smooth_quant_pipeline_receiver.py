@@ -79,7 +79,7 @@ void FusedSmoothNarrow(AscendC::LocalTensor<uint8_t> q,AscendC::LocalTensor<uint
 }}
 namespace deep_ep::ubx_dispatch_ep16 {
 namespace u=deep_ep::ubx_ep16;
-struct CompactUb {static constexpr unsigned coeff=47104,work=61440,reduceScalar=90112,q=82944,scale=90144;};
+struct CompactUb {static constexpr unsigned raw=24576,fp32=32768,coeff=47104,work=61440,reduceScalar=90112,q=82944,scale=90144;};
 struct DispatchContext{uint8_t* expand_x;uint8_t* dynamic_scales;};
 struct SmoothCompactReceiverIo {
  AscendC::LocalTensor<uint8_t> w;AscendC::TPipe* pipe;DispatchContext& ctx;u::VectorEpoch& epoch;uint64_t recv;
