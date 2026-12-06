@@ -65,6 +65,7 @@ static void launch_combine_ep16(
     const int& num_ub_bytes,
     const int& combine_mode,
     uint32_t optimization_mask,
+    void* profile_out,
     void* stream) {
     EP_HOST_ASSERT(num_vec_cores == int(ubx_combine_ep16::kCores) && num_ub_bytes > 0);
     EP_HOST_ASSERT(combine_mode >= 0 && combine_mode <= int(ubx_combine_ep16::kModePairBf16));
@@ -91,11 +92,12 @@ extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_ep16
     int32_t capacity_rows,
     int32_t reserved0,
     int64_t peer_mem_bytes,
-    int64_t ffts_val)
+    int64_t ffts_val,
+    __gm__ uint8_t* profile_out)
 {{
     ubx_combine_ep16::combine_ep16_body<{}>(
         expert_out, send_counts, ubx_row_meta, ubx_source_plan, ubx_pair_plan, y_out, peer_ptrs,
-        rank_idx, num_tokens, capacity_rows, reserved0, peer_mem_bytes, ffts_val,
+        rank_idx, num_tokens, capacity_rows, reserved0, peer_mem_bytes, ffts_val, profile_out,
         OrdinaryCoreContext());
 }}
 static void __instantiate_kernel() {{
@@ -106,6 +108,7 @@ static void __instantiate_kernel() {{
 
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = combine_ep16_flags(optimization_mask);
+    if (profile_out) options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_COMBINE_PROFILE=1");
     const auto kernel = jit->compile("combine_ep16", source, options);
 
     deep_jit::ascend::LaunchOptions launch_options;
@@ -115,7 +118,7 @@ static void __instantiate_kernel() {{
     const int32_t reserved0 = 0;
     jit->launch(kernel, launch_options,
                 expert_out, send_counts, ubx_row_meta, ubx_source_plan, ubx_pair_plan, y_out, peer_ptrs,
-                rank_idx, num_tokens, capacity_rows, reserved0, peer_mem_bytes, ffts_val);
+                rank_idx, num_tokens, capacity_rows, reserved0, peer_mem_bytes, ffts_val, profile_out);
 }
 
 }  // namespace deep_ep

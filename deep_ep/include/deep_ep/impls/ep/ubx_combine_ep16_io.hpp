@@ -1,6 +1,7 @@
 // EP16 MTE Combine device IO, wire packing, exact flag probing, FP32 vector reduce, and exit barrier.
 #pragma once
 #include <kernel_operator.h>
+#include <deep_ep/impls/ep/ubx_combine_ep16_profile.hpp>
 #include <deep_ep/layout/ep/ubx_combine_ep16.hpp>
 #include <deep_ep/impls/ep/ubx_combine_ep16_pack.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/sync.hpp>
@@ -12,6 +13,7 @@ namespace u16 = deep_ep::ubx_ep16;
 static_assert(kCombineVectorEpochBytes == u16::kVectorEpochBytes, "VectorEpoch size match");
 
 struct CombineContext {
+    CombineProfile* profile = nullptr;
     const __gm__ uint64_t* peer_bases = nullptr;
     __gm__ uint8_t* expert_out = nullptr;
     __gm__ uint8_t* send_counts = nullptr;
@@ -299,6 +301,9 @@ __aicore__ inline void AcquireBankCredit(
             if (words.GetValue(0U) == UINT64_MAX && words.GetValue(1U) == UINT64_MAX) break;
         }
     }
+#ifdef DEEPEP_UBX_EP16_COMBINE_PROFILE
+    ctx.profile->Mark(PCreditPollEnd);
+#endif
     // Even the first two generations follow the same all-core entry protocol.
     AscendC::SyncAll<true>();
 }
@@ -313,6 +318,9 @@ __aicore__ inline void RankCompletionBarrier(
     u16::VectorEpoch& epoch) {
     // All 56 AIVs must reach SyncAll<true>() with all MTE2/MTE3/Vector operations drained.
     AscendC::SyncAll<true>();
+#ifdef DEEPEP_UBX_EP16_COMBINE_PROFILE
+    ctx.profile->Mark(PBarrierSyncEnd);
+#endif
     if constexpr (kDeferredCredit) {
         if (ctx.core < kRanks) {
             u16::Sync<AscendC::HardEvent::V_MTE3>();

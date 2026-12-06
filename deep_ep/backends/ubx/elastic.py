@@ -122,6 +122,9 @@ def combine(
                         "ubx_pair_plan": handle.ubx_pair_plan,
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    profile = getattr(handle, "_ubx_combine_profile", None)
+                    if profile is not None:
+                        tensors["ubx_profile"] = profile
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):

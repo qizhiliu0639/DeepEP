@@ -25,11 +25,13 @@ struct CombineEp16Args {
     int32_t reserved0;
     int64_t peer_mem_bytes;
     int64_t ffts_val;
+    __gm__ uint8_t* profile_out;
 };
-EP_STATIC_ASSERT(sizeof(CombineEp16Args) == 88U, "CombineEp16Args ABI size");
+EP_STATIC_ASSERT(sizeof(CombineEp16Args) == 96U, "CombineEp16Args ABI size");
 EP_STATIC_ASSERT(offsetof(CombineEp16Args, rank_idx) == 56U, "CombineEp16Args rank offset");
 EP_STATIC_ASSERT(offsetof(CombineEp16Args, peer_mem_bytes) == 72U, "CombineEp16Args peer_mem_bytes offset");
 EP_STATIC_ASSERT(offsetof(CombineEp16Args, ffts_val) == 80U, "CombineEp16Args ffts_val offset");
+EP_STATIC_ASSERT(offsetof(CombineEp16Args, profile_out) == 88U, "CombineEp16Args profile offset");
 
 template <uint32_t kMode, uint32_t kNumUbBytes>
 __aicore__ inline void combine_ep16_body(
@@ -46,11 +48,13 @@ __aicore__ inline void combine_ep16_body(
     const int32_t reserved0,
     const int64_t peer_mem_bytes,
     const int64_t ffts_val,
+    __gm__ uint8_t* profile_out,
     CoreContext core) {
+    const uint64_t profileEntry = CombineProfile::Clock();
     (void)reserved0;
     EP_STATIC_ASSERT(kMode <= kModePairBf16, "Unsupported EP16 Combine mode");
-    EP_STATIC_ASSERT(EndpointUbLayout::bytes + u16::kVectorEpochBytes <= kNumUbBytes, "Endpoint UB exceeds hardware");
-    EP_STATIC_ASSERT(TransitUbLayout::bytes + u16::kVectorEpochBytes <= kNumUbBytes, "Transit UB exceeds hardware");
+    EP_STATIC_ASSERT(EndpointUbLayout::bytes + u16::kVectorEpochBytes + kProfileBytes <= kNumUbBytes, "Endpoint UB exceeds hardware");
+    EP_STATIC_ASSERT(TransitUbLayout::bytes + u16::kVectorEpochBytes + kProfileBytes <= kNumUbBytes, "Transit UB exceeds hardware");
 
     EP_DEVICE_ASSERT(rank_idx >= 0 && uint32_t(rank_idx) < kRanks);
     EP_DEVICE_ASSERT(core.count == kCores && core.index < kCores);
@@ -63,7 +67,9 @@ __aicore__ inline void combine_ep16_body(
 
     util_set_ffts_config(uint64_t(ffts_val));
 
+    CombineProfile profile;
     CombineContext ctx{};
+    ctx.profile = &profile;
     ctx.peer_bases = reinterpret_cast<const __gm__ uint64_t*>(peer_ptrs);
     ctx.expert_out = expert_out;
     ctx.send_counts = send_counts;
@@ -82,9 +88,12 @@ __aicore__ inline void combine_ep16_body(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::QuePosition::VECCALC> buffer;
-    pipe.InitBuffer(buffer, ubBytes + u16::kVectorEpochBytes);
+    pipe.InitBuffer(buffer, ubBytes + u16::kVectorEpochBytes + kProfileBytes);
     const auto w = buffer.Get<uint8_t>();
 
+    profile.Init(w[ubBytes + u16::kVectorEpochBytes], profileEntry);
+    profile.Set(PRank,ctx.rank); profile.Set(PCore,ctx.core);
+    profile.Set(PBs,ctx.bs); profile.Set(PMode,kMode);
     u16::VectorEpoch epoch(w[ubBytes]);
     const uint64_t local = ctx.peer_bases[ctx.rank];
     const uint64_t stateAddr = local + CoreStateOffset(core.index);
@@ -92,32 +101,40 @@ __aicore__ inline void combine_ep16_body(
     epoch.Prepare();
     u16::Sync<AscendC::HardEvent::V_S>();
 
+    profile.Mark(PPrepared);
     const uint32_t prevGen = w[ubBytes].ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(prevGen != UINT32_MAX);
     const uint32_t nextGen = prevGen + 1U;
     const CombineBankLayout mem(nextGen & 1U);
 
+    profile.Set(PGeneration,nextGen);
+    profile.Mark(PCreditBegin);
     if constexpr (kDeferredCredit) {
         AcquireBankCredit(ctx, mem, nextGen,
             w[isEndpoint ? EndpointUbLayout::flagSample : TransitUbLayout::flagSample],
             w[isEndpoint ? EndpointUbLayout::flagMask : TransitUbLayout::flagMask]);
     }
+    profile.Mark(PCreditEnd);
     if (isEndpoint) {
         RunEndpoint<kMode>(ctx, mem, w, epoch);
     } else {
         RunTransit<kMode>(ctx, mem, w, epoch);
     }
     if constexpr (kDeferredCredit) epoch.Join();
+    profile.Mark(PBarrierBegin);
     RankCompletionBarrier(
         ctx, mem,
         w[isEndpoint ? EndpointUbLayout::flagSample : TransitUbLayout::flagSample],
         w[isEndpoint ? EndpointUbLayout::flagMask : TransitUbLayout::flagMask],
         epoch);
 
+    profile.Mark(PBarrierEnd);
     if constexpr (!kDeferredCredit) epoch.Join();
     CopyOutGm(stateAddr, epoch.Values().ReinterpretCast<uint8_t>(), 32U);
     u16::Sync<AscendC::HardEvent::MTE3_S>();
+    profile.Mark(PStateEnd);
     epoch.Release();
+    profile.Export(profile_out,nextGen,ctx.core);
 }
 
 }  // namespace deep_ep::ubx_combine_ep16

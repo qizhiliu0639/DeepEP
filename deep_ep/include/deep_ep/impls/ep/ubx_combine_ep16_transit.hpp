@@ -11,10 +11,12 @@ __aicore__ inline void RunTransit(
     const CombineBankLayout& mem,
     const AscendC::LocalTensor<uint8_t>& w,
     u16::VectorEpoch& epoch) {
+    auto& profile=*ctx.profile;
     using L = TransitUbLayout;
     const uint32_t tc = ctx.core - kEndpointCores;
     const WorkRange tokenRange = SplitRange(ctx.bs, tc, kTransitCores);
-    if (tokenRange.count == 0U) return;
+    profile.Set(PTokenCount,tokenRange.count);
+    if (tokenRange.count == 0U) {profile.Mark(PTransitInitEnd); profile.Mark(PTransitBegin); profile.Mark(PTransitEnd); return;}
 
     const uint32_t s = ctx.rank ^ u16::kRelayPairedRankBit;
     const uint64_t local = ctx.peer_bases[ctx.rank];
@@ -43,10 +45,13 @@ __aicore__ inline void RunTransit(
     const auto accFp32 = w[L::accFp32].ReinterpretCast<float>();
     const auto convFp32 = w[L::convFp32].ReinterpretCast<float>();
 
+    profile.Mark(PTransitInitEnd);
+    profile.Mark(PTransitBegin);
     for (uint32_t i = 0U; i < tokenRange.count; ++i) {
         const uint32_t t = tokenRange.begin + i;
         const uint32_t expected = uint32_t(w[L::planBuf].GetValue(t));
         if (expected == 0U) continue;
+        profile.TokenBegin(i,t,expected,0U);
 
         if (ShouldReducePair(kMode, expected)) {
             // Reduce and relay share receive UB; retire the other owner's sends.
@@ -55,8 +60,11 @@ __aicore__ inline void RunTransit(
             bool anyContrib = false;
             while (seen != expected) {
                 const uint32_t remaining = expected & ~seen;
+                const uint64_t probeBegin=profile.Clock();
                 const uint32_t ready = (kBatchProbe || kPipelined) ? ProbeTokenPacketsReady(local + mem.RelayRawOffset(t, 0U), remaining,
                     0U, 0U, w[L::batchFlagSample], w[L::batchFlagMask], epoch) : 0U;
+                profile.Probe(probeBegin,ready);
+                profile.TokenReady(i,expected,ready,false);
                 if constexpr (kPipelined) rawPipe.Begin(local + mem.RelayRawOffset(t, 0U), ready & remaining);
                 for (uint32_t ri = 0U; ri < (kPipelined ? rawPipe.Count() : kTopK); ++ri) {
                     const uint32_t k = kPipelined ? rawPipe.Key(ri) : ri;
@@ -78,16 +86,20 @@ __aicore__ inline void RunTransit(
 
                     AccumulateWeightedBf16(accFp32, convFp32, payload.ReinterpretCast<bfloat16_t>(), BitsToFloat(h.weight_bits), !anyContrib);
                     if constexpr (kPipelined) rawPipe.Retire(ri);
+                    profile.Raw();
                     seen |= (1U << k);
                     anyContrib = true;
                 }
             }
 
+            const uint64_t packBegin=profile.Clock();
             const auto partial = kPipelined ? partialPipe.Acquire(i) : w[L::partialWire];
             if constexpr (kMode == kModePairFp32) {
                 PackAccFp32IntoPartialWireSlot(accFp32, partial);
                 const WireHeader ph{kWireVersion, s, t, expected, kKindPartialFp32, 0U, 0U, 0U};
                 WriteWireHeader(partial[kPartialFp32HeaderPhysical], ph);
+                profile.Pack(packBegin);
+                const uint64_t sendBegin=profile.Clock();
                 if constexpr (kPipelined) partialPipe.Send(i, sourceBase + mem.FinalPartialOffset(t), kPartialFp32WireBytes);
                 else {
                     u16::Sync<AscendC::HardEvent::V_MTE3>();
@@ -96,6 +108,8 @@ __aicore__ inline void RunTransit(
                     u16::Sync<AscendC::HardEvent::MTE3_V>();
                     u16::Sync<AscendC::HardEvent::MTE3_S>();
                 }
+                profile.Send(sendBegin);
+                profile.Partial();
             } else if constexpr (kMode == kModePairBf16) {
                 const auto bf16Tmp = w[L::convFp32].ReinterpretCast<bfloat16_t>();
                 AscendC::Cast(bf16Tmp, accFp32, AscendC::RoundMode::CAST_RINT, kHidden);
@@ -118,6 +132,8 @@ __aicore__ inline void RunTransit(
                 }
                 const WireHeader ph{kWireVersion, s, t, expected, kKindPartialBf16, 0U, 0U, 0U};
                 WriteWireHeader(partial[kRawHeaderPhysical], ph);
+                profile.Pack(packBegin);
+                const uint64_t sendBegin=profile.Clock();
                 if constexpr (kPipelined) partialPipe.Send(i, sourceBase + mem.FinalPartialOffset(t), kRawWireBytes);
                 else {
                     u16::Sync<AscendC::HardEvent::V_MTE3>();
@@ -126,6 +142,8 @@ __aicore__ inline void RunTransit(
                     u16::Sync<AscendC::HardEvent::MTE3_V>();
                     u16::Sync<AscendC::HardEvent::MTE3_S>();
                 }
+                profile.Send(sendBegin);
+                profile.Partial();
             }
         } else {
             // V0 or below threshold; shared slots must be free of Vector consumers.
@@ -133,8 +151,11 @@ __aicore__ inline void RunTransit(
             uint32_t seen = 0U;
             while (seen != expected) {
                 const uint32_t remaining = expected & ~seen;
+                const uint64_t probeBegin=profile.Clock();
                 const uint32_t ready = (kBatchProbe || kPipelined) ? ProbeTokenPacketsReady(local + mem.RelayRawOffset(t, 0U), remaining,
                     0U, 0U, w[L::batchFlagSample], w[L::batchFlagMask], epoch) : 0U;
+                profile.Probe(probeBegin,ready);
+                profile.TokenReady(i,expected,ready,false);
                 if constexpr (kPipelined) relayPipe.Begin(local + mem.RelayRawOffset(t, 0U), ready & remaining);
                 for (uint32_t ri = 0U; ri < (kPipelined ? relayPipe.Count() : kTopK); ++ri) {
                     const uint32_t k = kPipelined ? relayPipe.Key(ri) : ri;
@@ -150,14 +171,19 @@ __aicore__ inline void RunTransit(
                     EP_DEVICE_ASSERT(ValidWireHeader(h, s, t, (1U << k), kKindRawBf16));
                     if constexpr (kPipelined) relayPipe.Forward(ri, sourceBase + mem.FinalRawOffset(t, k));
                     else WriteGmSync(sourceBase + mem.FinalRawOffset(t, k), payload, kRawWireBytes);
+                    profile.Raw();
                     seen |= (1U << k);
                 }
             }
         }
+        profile.TokenEnd(i);
     }
 
+    const uint64_t drainBegin=profile.Clock();
     if constexpr (kPipelined) { rawPipe.Finish(); relayPipe.Finish(); partialPipe.Finish(); }
     u16::Sync<AscendC::HardEvent::MTE3_S>();
+    profile.Set(PDrainTicks,profile.Clock()-drainBegin);
+    profile.Mark(PTransitEnd);
 }
 
 }  // namespace deep_ep::ubx_combine_ep16
