@@ -11,3 +11,15 @@ CPU evidence:Host/protocol/wire23checks passed. Initial Receiver fixture compila
 Fresh .81 private build and cache;filtered1 smoke4/full17 exact checks before same-build full0/filtered1 seed1 BS32 clock-align graph50samples. Keep current qualified startup settings. Return slow Mean/P99/tail10 and16healthyidle pre/post. No other batch,seed,posting or Group4 variant in this gate. Stop on first failed check;preserve logs and receipts rather than replaying.
 
 User instruction2026-12-07:do not kill occupying processes;wait until idle. This gate imports only read-only health queries for admission,does not upload/call the old occupancy cleanup helper,and has no process-signalling call. Busy admission waits in15second intervals within the execution budget. On wait exhaustion,preserve WAITING_FOR_IDLE;on worker timeout,preserve RUNNING_AFTER_TIMEOUT without signalling. Continuation first inspects saved state and never reruns completed stages blindly. These statuses do not mean correctness or performance passed.
+
+## Saved hardware result and final admission failure
+
+Candidate af2a7aabe9a99bc79d21cf40674427ece32c5c01 built/imported successfully. Saved evidence shows filtered smoke4/full17 EXACT_PASS and both timing workers exited0. Same-build full0 Mean/P99/tail10(us)=28.49/30.29/28.18;filtered1=28.45/30.67/28.30. Mean difference0.04us is negligible;P99 andtail10 worsened. Do not adopt or repeat just to chase that difference.
+
+Original gate status remains FAIL:after phase complete,the last occupancy snapshot was ok16,busy1,idle16false. A prior post-correctness wait also recordedbusy1. Do not rewrite the original receipt toPASS or claim a fully qualified clean gate. Correctness/worker completion are established;final idle admission was not. Diagnostic verified the active clock_filtered PID no longer exists and a complete root-specific process scan found0processes. No process was signalled;no test was reexecuted. The first diagnostic failed because of nested backslash escaping;compiled read-only scripts then retrieved the evidence.
+
+Root /root/deepep-build-validation/ubx-ep16-combine-bs32-probe-filter-af2a7aa-host81-v1
+Run bs32-probe-filter-gate-1796607522531495868
+Read-only recovery scripts CrossZoneScript46e2e4ec894731f147f9da6b9c10506bee128d96.
+
+The gate's final occupancy check queried again after its successful post-phase wait,allowing a new occupant to turn complete results into an outerFAIL. Future harnesses should wait for the final read-only idle snapshot before marking completion,and preserve it without immediately replacing it with a racing extra query. This changes status handling only;it does not retroactively change this run's status or justify a performance gain.
