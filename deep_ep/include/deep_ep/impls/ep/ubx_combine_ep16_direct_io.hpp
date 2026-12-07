@@ -1,5 +1,6 @@
 #pragma once
 #include <kernel_operator.h>
+#include <deep_ep/impls/ep/ubx_combine_ep16_direct_profile.hpp>
 #include <deep_ep/common/exception.hpp>
 #include <deep_ep/layout/ep/ubx_combine_ep16_direct.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/sync.hpp>
@@ -9,6 +10,7 @@ struct Context {
     const __gm__ uint64_t* peer_bases;
     __gm__ uint8_t *expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*y_out;
     uint32_t rank,bs,capacity_rows,core,send_cores,recv_cores,generation;
+    DirectProfile* profile=nullptr;
 };
 __aicore__ inline AscendC::GlobalTensor<uint8_t> Input(uint64_t address){
     AscendC::GlobalTensor<uint8_t> gm;gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(address));
@@ -74,7 +76,9 @@ __aicore__ inline bool PrefetchBankCredits(const Context& ctx,const Bank& bank,A
 // probe. GE accepts a faster empty peer's newer completion without epoch wrap.
 __aicore__ inline void AcquireBankCredits(const Context& ctx,const Bank& bank,uint32_t targets,AscendC::LocalTensor<uint8_t> w,bool prefetched=false){
     if(ctx.generation<3U || !targets)return;
+    const uint64_t start=DirectProfile::Clock();uint32_t probes=0U;
     for(;;){
+        ++probes;
         if(!prefetched){
             sync::Sync<AscendC::HardEvent::V_MTE2>();
             Load(ctx.peer_bases[ctx.rank]+bank.BankReady(0U),w[SendLayout::creditFrame],512U);
@@ -87,7 +91,10 @@ __aicore__ inline void AcquireBankCredits(const Context& ctx,const Bank& bank,ui
         uint32_t ready=0U;
         for(uint32_t source=0U;source<16U;++source)
             if(w[SendLayout::creditMask].GetValue(source)==0xffU)ready|=1U<<source;
-        if((ready&targets)==targets)return;
+        if((ready&targets)==targets){
+            if(ctx.profile){ctx.profile->Add(CreditTicks,DirectProfile::Clock()-start);ctx.profile->Add(CreditCalls,probes);}
+            return;
+        }
     }
 }
 } // namespace deep_ep::ubx_combine_ep16::direct

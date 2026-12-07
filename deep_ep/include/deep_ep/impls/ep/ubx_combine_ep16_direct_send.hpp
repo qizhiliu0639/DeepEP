@@ -4,8 +4,9 @@
 namespace deep_ep::ubx_combine_ep16::direct {
 class SendPipeline {
 public:
-    __aicore__ inline explicit SendPipeline(AscendC::LocalTensor<uint8_t> w):w_(w){}
+    __aicore__ inline explicit SendPipeline(AscendC::LocalTensor<uint8_t> w,DirectProfile* profile=nullptr):w_(w),profile_(profile){}
     __aicore__ inline void Init(){
+        const uint64_t start=DirectProfile::Clock();
         uint64_t mask[2]={0xffU,0U};
         for(uint32_t s=0;s<kSendInputs;++s){
             freeInput_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
@@ -22,10 +23,12 @@ public:
             if(s<kPackedEvents)packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
             AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
         }
+        if(profile_)profile_->Add(SenderInitTicks,DirectProfile::Clock()-start);
         // Per-input release orders padding before MTE2; per-wire packed orders
         // flag initialization and Copy before MTE3. No global initialization drain.
     }
     __aicore__ inline void Queue(uint64_t input,uint64_t destination){
+        const uint64_t start=DirectProfile::Clock();
         const uint32_t lane=queued_++%kSendInputs;
         destinations_[lane]=destination;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
@@ -33,9 +36,11 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
         // Two prefetched inputs; wire slots retire independently of input reuse.
         if(queued_-sent_>=2U)SendOldest();
+        if(profile_)profile_->Add(QueueTicks,DirectProfile::Clock()-start);
     }
     __aicore__ inline void Flush(){while(sent_!=queued_)SendOldest();}
     __aicore__ inline void Finish(){
+        const uint64_t start=DirectProfile::Clock();
         Flush();
         // A short tail may have filled only the first wire of a retirement pair.
         if(sent_%kWireRetireWidth)
@@ -52,15 +57,21 @@ public:
         for(uint32_t s=0;s<kPackedEvents;++s)
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE3>(packed_[s]);
         sync::Sync<AscendC::HardEvent::MTE3_S>();
+        if(profile_)profile_->Add(SendDrainTicks,DirectProfile::Clock()-start);
     }
 private:
     __aicore__ inline void SendOldest(){
+        const uint64_t input_start=DirectProfile::Clock();
         const uint32_t member=sent_++;
         const uint32_t lane=member%kSendInputs,wireLane=member%kSendWires;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
+        if(profile_)profile_->Add(InputWaitTicks,DirectProfile::Clock()-input_start);
         const uint32_t group=wireLane/kWireRetireWidth;
-        if(wireLane%kWireRetireWidth==0U)
+        if(wireLane%kWireRetireWidth==0U){
+            const uint64_t wire_start=DirectProfile::Clock();
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+            if(profile_)profile_->Add(WireWaitTicks,DirectProfile::Clock()-wire_start);
+        }
         const auto src=w_[SendLayout::input+lane*kInputStride].ReinterpretCast<int32_t>();
         const auto dst=w_[SendLayout::wire+wireLane*kPacketBytes].ReinterpretCast<int32_t>();
         AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
@@ -72,6 +83,7 @@ private:
         }else{
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+            if(profile_)profile_->SendIssue();
             Store(destinations_[lane],w_[SendLayout::wire+wireLane*kPacketBytes],kPacketBytes);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
         }
@@ -82,11 +94,15 @@ private:
         // unacknowledged Set on the same event ID.
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+        if(profile_)profile_->SendIssue();
         Store(pairDestination_,w_[SendLayout::wire+group*2U*kPacketBytes],kPacketBytes);
-        if(hasSecond)Store(second,w_[SendLayout::wire+(group*2U+1U)*kPacketBytes],kPacketBytes);
+        if(hasSecond){
+            if(profile_)profile_->SendIssue();
+            Store(second,w_[SendLayout::wire+(group*2U+1U)*kPacketBytes],kPacketBytes);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
     }
-    AscendC::LocalTensor<uint8_t>w_;
+    AscendC::LocalTensor<uint8_t>w_;DirectProfile* profile_;
     int32_t freeInput_[kSendInputs],loaded_[kSendInputs],freeWire_[kWireRetireGroups],packed_[kPackedEvents];
     uint64_t destinations_[kSendInputs],pairDestination_=0U;uint32_t queued_=0U,sent_=0U;
 };
@@ -105,22 +121,28 @@ __aicore__ inline uint32_t ValidateSendRow(const Context& ctx,AscendC::LocalTens
 }
 
 __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t>w){
+    const uint64_t count_start=DirectProfile::Clock();
     if constexpr(!kBatchEntry)Read(uint64_t(ctx.send_counts)+383U*4U,w[SendLayout::scratch],4U);
     const uint32_t rows=w[SendLayout::scratch].ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(rows<=ctx.capacity_rows && rows<=kMaxLocalRows);
     const WorkRange range=SplitRange(rows,ctx.core,ctx.send_cores);
+    if(ctx.profile)ctx.profile->Add(RowCountTicks,DirectProfile::Clock()-count_start);
     if(!range.count)return;
     EP_DEVICE_ASSERT(ctx.expert_out!=nullptr && range.count<=kMaxRowsPerSender);
+    const uint64_t prefetch_start=DirectProfile::Clock();
     const bool creditPrefetched=PrefetchBankCredits(ctx,bank,w);
+    if(ctx.profile)ctx.profile->Add(CreditPrefetchTicks,DirectProfile::Clock()-prefetch_start);
     // Initialize disjoint input/wire buffers before the metadata DMA.
     // Vector initialization can overlap MTE2 and Scalar bucket construction.
-    SendPipeline pipe(w);pipe.Init();
+    SendPipeline pipe(w,ctx.profile);pipe.Init();
+    const uint64_t meta_start=DirectProfile::Clock();
     Read(uint64_t(ctx.row_meta)+uint64_t(range.begin)*32U,w[SendLayout::metadata],range.count*32U);
     const auto meta=w[SendLayout::metadata].ReinterpretCast<uint32_t>();
     if constexpr(kFlatSend){
         EP_DEVICE_ASSERT(ctx.bs==32U);
         uint32_t targets=0U;
         for(uint32_t i=0U;i<range.count;++i)targets|=1U<<ValidateSendRow(ctx,meta,i);
+        if(ctx.profile)ctx.profile->Add(MetadataTicks,DirectProfile::Clock()-meta_start);
         AcquireBankCredits(ctx,bank,targets,w,creditPrefetched);
         // No UB linked list: a rank/core rotation spreads the first row, while
         // every immutable local row is still sent exactly once.
@@ -144,6 +166,7 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     }
     uint32_t targets=0U;
     for(uint32_t source=0U;source<16U;++source)if(head[source]!=kNoToken)targets|=1U<<source;
+    if(ctx.profile)ctx.profile->Add(MetadataTicks,DirectProfile::Clock()-meta_start);
     AcquireBankCredits(ctx,bank,targets,w,creditPrefetched);
     for(uint32_t step=0U;step<16U;++step){
         const uint32_t source=Target(ctx.rank,ctx.core,step);
