@@ -101,14 +101,18 @@ __aicore__ inline void IssueChunkAndSignal(
     uint64_t sig_off, uint64_t local_epoch_off, uint64_t epoch, uint32_t peer, uint32_t qp,
     __ubuf__ uint8_t* wqe_ub, AscendC::LocalTensor<uint8_t> stage_ub, AscendC::LocalTensor<uint64_t> sig_ub) {
     if constexpr (kTransport == BenchTransport::Urma) {
+        // SDK immediate NBI requires CQE. Stage the no-CQE RO payload and
+        // submit it with one SO completion checkpoint using the same batch,
+        // peer/physical QP and UB base. Two WQEs occupy128B of256B scratch.
+        aclshmemx_submit_state_t batch{};
         if (bytes != 0U) {
             aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, kUrmaRo>(
-                sym_base + dst_off, sym_base + src_off, wqe_ub, bytes, peer, qp, EVENT_ID0);
+                sym_base + dst_off, sym_base + src_off, wqe_ub, bytes, peer, qp, EVENT_ID0, aclshmemx_defer_t{batch});
         }
         aclshmemx_udma_qp_put_nbi<uint64_t, PIPE_MTE3, kUrmaSo>(
             reinterpret_cast<__gm__ uint64_t*>(sym_base + sig_off),
             reinterpret_cast<__gm__ uint64_t*>(sym_base + local_epoch_off),
-            reinterpret_cast<__ubuf__ uint64_t*>(wqe_ub), 1U, peer, qp, EVENT_ID0);
+            reinterpret_cast<__ubuf__ uint64_t*>(wqe_ub), 1U, peer, qp, EVENT_ID0, aclshmemx_submit_t{batch});
     } else {
         MtePutBytes(sym_base, dst_off, src_off, bytes, peer, stage_ub);
         MtePublishEpoch(sym_base, sig_off, epoch, peer, sig_ub);

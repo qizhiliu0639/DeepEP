@@ -207,8 +207,15 @@ template <class T> inline void DataCopy(GlobalTensor<T>, LocalTensor<T>, uint32_
 #define ACLSHMEMX_UDMA_ODR_SO 1U
 struct aclshmemx_udma_op_config_t { uint32_t cqe, pad1, pad2, odr; };
 inline void* aclshmem_ptr(void* p, int) { return p; }
+struct aclshmemx_submit_state_t{uint32_t pending_count=0,reserved=0;};
+struct aclshmemx_defer_t{aclshmemx_submit_state_t& state;};
+struct aclshmemx_submit_t{aclshmemx_submit_state_t& state;};
 template <class T, int Pipe, const aclshmemx_udma_op_config_t& Cfg>
-inline void aclshmemx_udma_qp_put_nbi(T*, T*, T*, uint32_t, uint32_t, uint32_t, int32_t) {}
+inline void aclshmemx_udma_qp_put_nbi(T*, T*, T*, uint32_t, uint32_t, uint32_t, int32_t) {static_assert(Cfg.cqe==1,"Immediate NBI requires CQE");}
+template <class T, int Pipe, const aclshmemx_udma_op_config_t& Cfg>
+inline void aclshmemx_udma_qp_put_nbi(T*, T*, T*, uint32_t, uint32_t, uint32_t, int32_t,aclshmemx_defer_t a) {static_assert(Pipe==PIPE_MTE3&&Cfg.cqe==0,"Defer requires MTE3/noCQE");++a.state.pending_count;}
+template <class T, int Pipe, const aclshmemx_udma_op_config_t& Cfg>
+inline void aclshmemx_udma_qp_put_nbi(T*, T*, T*, uint32_t, uint32_t, uint32_t, int32_t,aclshmemx_submit_t a) {static_assert(Pipe==PIPE_MTE3&&Cfg.cqe==1,"Submit requires MTE3/CQE");a.state.pending_count=0;}
 inline void aclshmemx_udma_qp_quiet(uint32_t, uint32_t) {}
 struct aclshmemi_udma_wq_ctx_t{uint64_t state_addr=1,buf_addr=2;};
 struct aclshmemi_udma_cq_ctx_t{uint64_t state_addr=3,buf_addr=4;};

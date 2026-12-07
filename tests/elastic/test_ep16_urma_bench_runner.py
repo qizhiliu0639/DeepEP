@@ -160,3 +160,11 @@ def test_actual_main_untimed_gate_before_events_and_failure_checkpoint(tmp_path,
         RUNNER.main()
     failed=json.loads(output.read_text())
     assert failed['status']=='FAILED' and failed['validation_failure']['failed_ranks']==16
+
+
+def test_shmem_endpoint_has_explicit_tcp_scheme():
+    assert RUNNER.normalize_endpoint("", "127.0.0.1") == "tcp://127.0.0.1:29600"
+    assert RUNNER.normalize_endpoint("127.0.0.1:32002", "ignored") == "tcp://127.0.0.1:32002"
+    assert RUNNER.normalize_endpoint("tcp://127.0.0.1:32002", "ignored") == "tcp://127.0.0.1:32002"
+    with pytest.raises(ValueError):
+        RUNNER.normalize_endpoint("udp://127.0.0.1:32002", "ignored")

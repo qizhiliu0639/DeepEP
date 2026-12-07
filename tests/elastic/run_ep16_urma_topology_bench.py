@@ -213,6 +213,15 @@ def inspect_ownership(rows: list) -> dict:
             "owners": len(owners), "invalid": invalid, "aliases": aliases}
 
 
+def normalize_endpoint(value: str, master: str) -> str:
+    value = value or f"tcp://{master}:29600"
+    if "://" not in value:
+        value = "tcp://" + value
+    if not value.startswith("tcp://"):
+        raise ValueError("SHMEM topology benchmark requires a tcp:// bootstrap endpoint")
+    return value
+
+
 def validate_args(args: argparse.Namespace) -> argparse.Namespace:
     args.mode_list = [x.strip() for x in args.modes.split(",") if x.strip()] if args.modes else list(SUITES[args.suite])
     try:
@@ -262,7 +271,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--workspace-mib", type=int, default=256)
     p.add_argument("--use-1g-huge-pages", action="store_true")
-    p.add_argument("--endpoint", default="", help="SHMEM bootstrap ip:port (defaults to MASTER_ADDR:29600)")
+    p.add_argument("--endpoint", default="", help="SHMEM bootstrap tcp://ip:port (defaults to tcp://MASTER_ADDR:29600)")
     p.add_argument("--output", default="", help="Optional JSON output path (rank 0)")
     return validate_args(p.parse_args())
 
@@ -291,7 +300,7 @@ def main() -> None:
     if not math.isfinite(frequency) or frequency <= 0:
         raise RuntimeError("Invalid native system counter frequency")
     cycles_per_us = frequency / 1e6
-    endpoint = args.endpoint or f"{os.environ.get('MASTER_ADDR', '127.0.0.1')}:29600"
+    endpoint = normalize_endpoint(args.endpoint, os.environ.get("MASTER_ADDR", "127.0.0.1"))
     runtime = None
     current_case = None
     report = {

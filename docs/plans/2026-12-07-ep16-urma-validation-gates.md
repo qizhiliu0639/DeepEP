@@ -22,3 +22,9 @@
 4. QP2、大页与bytes_override扫频只在主矩阵结果支持时另行安排，不能混入QP1主表。
 
 主表记录cycle全rank slowMean/median/P99/spread和流量字节；不把缺少数值归约的T2/T3称为模型精度或完整Combine验收。源码Runtime保持exclusive SDK UDMA，显式DEEPEP_LL_BACKEND=mte，避免和生产DeepEP-owned RDMA QP混用。
+
+## 实机初始化与接口校准
+
+`.81` 最初缺少 `/etc/hccl_rootinfo.json`，且未安装 topologyd。经用户授权，通过已安装 SDK 的只读 `topo_addr_info_get_all` 查询真实硬件，生成覆盖16卡、128个EID的17157B配置，验证每卡8个EID和驱动 `atlas_850_3.json` 引用后，以不覆盖已有文件的方式原子安装。配置SHA256为 `9a10a1f5cf5fbcf300b7b09824dff6e832f8b8443e3422802ab071c718176fe1`。未编造地址，未修改NIC、驱动或系统服务。安装后Runtime及首个mode的QP inspector已成功；不能据此声称传输成功。
+
+SHMEM bootstrap需要带 `tcp://` 协议；runner默认与显式裸ip:port现统一补齐。frozen-A SDK普通即时NBI要求CQE开启，因此payload CQE=0须使用公开defer action暂存，之后由SO CQE=1的submit action发布同一数据/信号对。每对使用一个独立零初始化submit state、同一PE/QP/scratch与sync_id；最多两条64B WQE，256B scratch足够。最终Quiet和物理owner不变。此修正待新轮CANN编译和硬件验证，不能把原普通NBI配置当作已支持。

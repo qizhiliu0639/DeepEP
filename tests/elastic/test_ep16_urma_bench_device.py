@@ -35,7 +35,22 @@ def sdk_stubs(tmp_path):
 struct aclshmemx_udma_op_config_t{uint32_t cqe,se,fence,odr;};
 inline void*aclshmem_ptr(void*p,int){return p;}
 struct Call{unsigned peer,qp,kind;};inline std::vector<Call>calls;
-template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*,T*,T*,uint32_t,unsigned peer,unsigned qp,int32_t){calls.push_back({peer,qp,Cfg.odr});}
+struct aclshmemx_submit_state_t{uint32_t pending_count=0,reserved=0;};
+struct aclshmemx_defer_t{aclshmemx_submit_state_t&state;};struct aclshmemx_submit_t{aclshmemx_submit_state_t&state;};
+struct Aggregate{aclshmemx_submit_state_t*state=nullptr;uint8_t*base=nullptr;unsigned peer=0,qp=0;int sync=0;};
+inline Aggregate aggregate;inline unsigned submits=0,resets=0,zeroPayloadSubmits=0;
+template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*,T*,T*,uint32_t,unsigned peer,unsigned qp,int32_t){static_assert(Cfg.cqe==1,"Immediate NBI requires CQE");calls.push_back({peer,qp,Cfg.odr});}
+template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*,T*,T*buf,uint32_t,unsigned peer,unsigned qp,int32_t sync,aclshmemx_defer_t a){
+ static_assert(Pipe==PIPE_MTE3&&Cfg.cqe==0,"Defer requires MTE3/noCQE");
+ assert(!aggregate.state&&a.state.pending_count==0&&a.state.reserved==0);
+ aggregate={&a.state,reinterpret_cast<uint8_t*>(buf),peer,qp,sync};++a.state.pending_count;calls.push_back({peer,qp,Cfg.odr});
+}
+template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*,T*,T*buf,uint32_t,unsigned peer,unsigned qp,int32_t sync,aclshmemx_submit_t a){
+ static_assert(Pipe==PIPE_MTE3&&Cfg.cqe==1,"Submit requires MTE3/CQE");
+ if(a.state.pending_count){assert(a.state.pending_count==1&&aggregate.state==&a.state&&aggregate.base==reinterpret_cast<uint8_t*>(buf)&&aggregate.peer==peer&&aggregate.qp==qp&&aggregate.sync==sync);}
+ else {assert(!aggregate.state);++zeroPayloadSubmits;}
+ calls.push_back({peer,qp,Cfg.odr});++submits;a.state.pending_count=0;++resets;aggregate={};
+}
 inline std::vector<unsigned>quiet;
 inline void aclshmemx_udma_qp_quiet(unsigned,unsigned qp){quiet.push_back(qp);}
 struct aclshmemi_udma_wq_ctx_t{uint64_t state_addr,buf_addr;};
@@ -133,5 +148,28 @@ int main(){for(unsigned mode=0;mode<12;++mode){
  bool rejected=false;try{deep_ep::Check(reinterpret_cast<void*>(1),nullptr,mode,0,0,512,16,2,bound+1,1,56,192*1024,reinterpret_cast<void*>(1));}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
 }
 '''+asserts+r'''
+}
+''')
+
+
+def test_actual_chunk_aggregate_one_publish_and_empty_payload(tmp_path):
+ sdk_stubs(tmp_path)
+ compile_run(tmp_path,r'''
+#define __CCE_AICORE__ 1
+#include <deep_ep/impls/ep/ubx_ep16_urma_bench.hpp>
+using namespace deep_ep::ubx_ep16_urma_bench;
+int main(){
+ std::array<uint8_t,4096>sym{};std::array<uint8_t,256>wqe{};std::array<uint8_t,128*1024>stage{};std::array<uint64_t,4>signal{};
+ for(unsigned owner:{0U,1U,17U,29U})for(unsigned size:{32U,0U,64U,0U,128U}){
+  unsigned callBegin=calls.size(),before=submits,emptyBefore=zeroPayloadSubmits;
+  IssueChunkAndSignal<BenchTransport::Urma>(sym.data(),256,0,size,1024,2048,7,12,PhysicalQp(owner),wqe.data(),{stage.data()},{reinterpret_cast<uint8_t*>(signal.data())});
+  assert(!aggregate.state&&submits==before+1&&resets==submits);
+  assert(zeroPayloadSubmits==emptyBefore+(size==0));
+  assert(calls.size()==callBegin+(size?2U:1U));
+  for(unsigned i=callBegin;i<calls.size();++i)assert(calls[i].peer==12&&calls[i].qp==owner);
+  if(size)assert(calls[callBegin].kind==ACLSHMEMX_UDMA_ODR_RO);
+  assert(calls.back().kind==ACLSHMEMX_UDMA_ODR_SO);
+ }
+ assert(submits==20&&zeroPayloadSubmits==8&&quiet.empty());
 }
 ''')
