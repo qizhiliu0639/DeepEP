@@ -68,10 +68,13 @@ namespace deep_ep::ubx_combine_ep16::direct {
 #ifndef DEEPEP_UBX_EP16_DIRECT_FLAT_SEND
 #define DEEPEP_UBX_EP16_DIRECT_FLAT_SEND 0
 #endif
+constexpr bool kBatchEntry=DEEPEP_UBX_EP16_DIRECT_ENTRY_READ!=0;
+constexpr unsigned kPostMode=DEEPEP_UBX_EP16_DIRECT_POST_MODE;
 constexpr bool kRemoteFirst=DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST!=0;
 constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;
 constexpr unsigned kSendInputs=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?2:6;
 constexpr unsigned kSendWires=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES?DEEPEP_UBX_EP16_DIRECT_SEND_WIRES:6;
+constexpr unsigned kActiveSendWires=kPostMode==1?15:kSendWires;
 constexpr unsigned kWireRetireWidth=kSendWires>8?2:1,kWireRetireGroups=kSendWires/kWireRetireWidth,kPackedEvents=kWireRetireGroups;
 constexpr unsigned kLanes=6,kRawDataBytes=7168,kInputStride=7424,kPacketBytes=7680,kMaxRowsPerSender=683,kMaxLocalRows=16384,kNoToken=UINT32_MAX;
 struct SendLayout{static constexpr unsigned metadata=0,input=22016,wire=input+kSendInputs*7424,creditFrame=wire+kSendWires*7680,creditMask=creditFrame+4096,scratch=creditMask+128,bytes=scratch+512;};
@@ -103,7 +106,7 @@ namespace sync{template<AscendC::HardEvent E>void Sync(){AscendC::SetFlag<E>(7);
 using namespace deep_ep::ubx_combine_ep16::direct;
 int main(){
  std::array<uint64_t,16>bases{};for(unsigned i=0;i<16;++i)bases[i]=(uint64_t(i)+1)<<32;
- for(unsigned count:{0U,1U,5U,6U,7U,31U,128U,683U})for(unsigned gen:{1U,3U}){
+ for(unsigned count:{0U,1U,5U,6U,7U,8U,9U,14U,15U,16U,17U,31U,128U,683U})for(unsigned gen:{1U,3U}){
   packets.clear();destinations.clear();countReads=creditReads=0;
   std::vector<uint8_t> ub(SendLayout::bytes+64,0xA5),expert((count+1)*7168,0xFE);
   std::vector<uint32_t>meta(count*8+8,0);std::array<uint32_t,384>prefix{};prefix[383]=count;
@@ -116,8 +119,9 @@ int main(){
   Context c{bases.data(),expert.data(),reinterpret_cast<uint8_t*>(prefix.data()),reinterpret_cast<uint8_t*>(meta.data()),nullptr,nullptr,nullptr,3,32,count,0,1,55,gen};
   // One synthetic sender owns this bounded range; production host admits24/28.
   auto beforeLoads=inputLoads;storeLoadCounts.clear();
+  if(kBatchEntry)Read(uint64_t(c.send_counts)+383U*4U,{ub.data()+32+SendLayout::scratch},4U);
   RunSend(c,Bank{}, {ub.data()+32});
-  if(count)assert(!storeLoadCounts.empty() && storeLoadCounts.front()-beforeLoads==(count<kWireRetireWidth+1?count:kWireRetireWidth+1));
+  if(count)assert(!storeLoadCounts.empty() && storeLoadCounts.front()-beforeLoads==(kPostMode?1U:(count<kWireRetireWidth+1?count:kWireRetireWidth+1)));
   else assert(storeLoadCounts.empty());
   assert(countReads==1&&packets.size()==count&&meta==original);
   if(gen==3&&count>=16&&!kRemoteFirst)assert((destinations.front()>>32)!=1);
@@ -132,9 +136,11 @@ int main(){
   for(unsigned j=0;j<32;++j)assert(ub[j]==0xA5&&ub[ub.size()-1-j]==0xA5);
   for(unsigned e=0;e<5;++e)for(unsigned i=0;i<8;++i)assert(!AscendC::flags[e][i]&&!AscendC::allocated[e][i]);
  }
- assert(AscendC::maxLoads==2&&AscendC::loads.empty()&&AscendC::stores.empty()&&AscendC::vectors.empty());
+ assert(AscendC::maxLoads==(kPostMode?1U:2U)&&AscendC::loads.empty()&&AscendC::stores.empty()&&AscendC::vectors.empty());
 }
 '''
     src=tmp_path/'send.cpp';src.write_text(code);exe=tmp_path/'send'
-    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT='+str(early_credit),'-DDEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST='+str(remote_first),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
-    subprocess.run([str(exe)],check=True)
+    for post_mode in ([0,1,2] if (wire_option,flat_send,early_credit,remote_first)==(16,0,1,0) else [0]):
+        for entry_read in ([0,1] if (wire_option,flat_send,early_credit,remote_first)==(16,0,1,0) else [0]):
+            subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES='+str(wire_option),'-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND='+str(flat_send),'-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT='+str(early_credit),'-DDEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST='+str(remote_first),'-DDEEPEP_UBX_EP16_DIRECT_POST_MODE='+str(post_mode),'-DDEEPEP_UBX_EP16_DIRECT_ENTRY_READ='+str(entry_read),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)

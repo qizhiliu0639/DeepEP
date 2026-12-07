@@ -18,7 +18,17 @@
 #ifndef DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST
 #define DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST 0
 #endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_POST_MODE
+#define DEEPEP_UBX_EP16_DIRECT_POST_MODE 0
+#endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_ENTRY_READ
+#define DEEPEP_UBX_EP16_DIRECT_ENTRY_READ 0
+#endif
 namespace deep_ep::ubx_combine_ep16::direct {
+static_assert(DEEPEP_UBX_EP16_DIRECT_ENTRY_READ==0 || DEEPEP_UBX_EP16_DIRECT_ENTRY_READ==1);
+constexpr bool kBatchEntry=DEEPEP_UBX_EP16_DIRECT_ENTRY_READ!=0;
+constexpr uint32_t kPostMode=DEEPEP_UBX_EP16_DIRECT_POST_MODE;
+static_assert(kPostMode<=2U);
 static_assert(DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT==0 || DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT==1);
 static_assert(DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST==0 || DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST==1);
 constexpr bool kEarlyCredit=DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT!=0;
@@ -30,6 +40,8 @@ constexpr uint32_t kSendWireOption=DEEPEP_UBX_EP16_DIRECT_SEND_WIRES;
 static_assert(kSendWireOption==0U || kSendWireOption==6U || kSendWireOption==8U || kSendWireOption==12U || kSendWireOption==16U);
 constexpr uint32_t kSendInputs=kSendWireOption?2U:kLanes;
 constexpr uint32_t kSendWires=kSendWireOption?kSendWireOption:kLanes;
+static_assert(kPostMode==0U || kSendWires==16U,"Posting experiments require sixteen wire slots");
+constexpr uint32_t kActiveSendWires=kPostMode==1U?15U:kSendWires;
 // Deep rings retire two consecutive packets with one MTE3 completion event.
 constexpr uint32_t kWireRetireWidth=kSendWires>8U?2U:1U;
 constexpr uint32_t kWireRetireGroups=kSendWires/kWireRetireWidth;

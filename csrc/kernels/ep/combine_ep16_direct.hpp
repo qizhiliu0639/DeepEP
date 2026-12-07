@@ -26,12 +26,21 @@ static bool combine_ep16_direct_startup_option(const char* name){
     if(value!="0" && value!="1")throw std::invalid_argument(std::string(name)+" must be 0 or 1");
     return value=="1";
 }
+static uint32_t combine_ep16_direct_post_mode(){
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_DIRECT_POST_MODE");const std::string value=raw?raw:"0";
+    if(value!="0" && value!="1" && value!="2")throw std::invalid_argument("Direct post mode must be 0, 1 or 2");
+    return uint32_t(std::stoul(value));
+}
 static void launch_combine_ep16_direct(void* expert_out,void* send_counts,void* row_meta,
     void* source_plan,void* source_weights,void* y_out,void* peer_ptrs,
     int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t send_cores,void* stream) {
+    const uint32_t post_mode=combine_ep16_direct_post_mode();
+    if(post_mode && (bs!=32 || send_cores!=24U || combine_ep16_direct_send_wires()!=16U))
+        throw std::invalid_argument("Direct post experiments require BS32, 24 Send cores and sixteen wires");
+    const bool entry_read=combine_ep16_direct_startup_option("DEEPEP_UBX_EP16_DIRECT_ENTRY_READ");
     const bool early_credit=combine_ep16_direct_startup_option("DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT");
     const bool remote_first=combine_ep16_direct_startup_option("DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST");
-    if((early_credit || remote_first) && (bs!=32 || send_cores!=24U))
+    if((entry_read || early_credit || remote_first) && (bs!=32 || send_cores!=24U))
         throw std::invalid_argument("Direct startup experiments require BS32 and 24 Send cores");
     const bool flat_send=combine_ep16_direct_flat_send();
     if(flat_send && bs!=32)throw std::invalid_argument("Direct flat-send experiment is BS32-only");
@@ -53,6 +62,8 @@ static void __instantiate_kernel() {{ auto p=reinterpret_cast<void*>(&combine_ep
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_FLAT_SEND="+std::to_string(flat_send?1U:0U));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT="+std::to_string(early_credit?1U:0U));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST="+std::to_string(remote_first?1U:0U));
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_POST_MODE="+std::to_string(post_mode));
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_ENTRY_READ="+std::to_string(entry_read?1U:0U));
     const char* validate=std::getenv("DEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA");
     if(validate && std::string(validate)=="1")
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_VALIDATE_METADATA=1");

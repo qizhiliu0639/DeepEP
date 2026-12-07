@@ -18,6 +18,7 @@ public:
                 const uint32_t group=s/kWireRetireWidth;
                 freeWire_[group]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+                if constexpr(kPostMode==2U)retirementPending_[group]=true;
             }
             if(s<kPackedEvents)packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
             AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
@@ -31,14 +32,20 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
         Load(input,w_[SendLayout::input+lane*kInputStride],kRawDataBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
-        // Two prefetched inputs; wire slots retire independently of input reuse.
-        if(queued_-sent_>=2U)SendOldest();
+        // Control keeps two input loads queued; posting experiments start at one.
+        // Wire slots retire independently of input reuse.
+        if(queued_-sent_>=(kPostMode?1U:2U))SendOldest();
     }
     __aicore__ inline void Flush(){while(sent_!=queued_)SendOldest();}
     __aicore__ inline void Finish(){
         Flush();
         // A short tail may have filled only the first wire of a retirement pair.
-        if(sent_%kWireRetireWidth)
+        if constexpr(kPostMode==2U){
+            if(sent_%2U)PublishRetirement(((sent_-1U)%kSendWires)/2U);
+        }else if constexpr(kPostMode==1U){
+            if(sent_ && ((sent_-1U)%kActiveSendWires)%2U)
+                PostPair((((sent_-1U)%kActiveSendWires)+1U)/2U,0U,false);
+        }else if(sent_%kWireRetireWidth)
             PostPair(((sent_-1U)%kSendWires)/kWireRetireWidth,0U,false);
         for(uint32_t s=0;s<kSendInputs;++s){
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
@@ -46,7 +53,8 @@ public:
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_V>(loaded_[s]);
         }
         for(uint32_t s=0;s<kWireRetireGroups;++s){
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
+            if constexpr(kPostMode==2U)Retire(s);
+            else AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
         }
         for(uint32_t s=0;s<kPackedEvents;++s)
@@ -56,18 +64,37 @@ public:
 private:
     __aicore__ inline void SendOldest(){
         const uint32_t member=sent_++;
-        const uint32_t lane=member%kSendInputs,wireLane=member%kSendWires;
+        const uint32_t lane=member%kSendInputs,wireLane=member%kActiveSendWires;
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
-        const uint32_t group=wireLane/kWireRetireWidth;
-        if(wireLane%kWireRetireWidth==0U)
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+        const uint32_t group=kPostMode==1U?(wireLane+1U)/2U:wireLane/kWireRetireWidth;
+        const bool first=kPostMode==1U?(wireLane==0U || wireLane%2U==1U):wireLane%kWireRetireWidth==0U;
+        if constexpr(kPostMode==2U){
+            if(member%2U==0U){
+                if(member<kSendWires)Retire(group); // Consume this group's initial seed once.
+                // Packed IDs0..7 repeat after eight packets. Pair completion
+                // acknowledges both old waits before either ID is published again.
+                if(member>=8U)Retire(((member-8U)%kSendWires)/2U);
+            }
+        }else if(first)AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
         const auto src=w_[SendLayout::input+lane*kInputStride].ReinterpretCast<int32_t>();
         const auto dst=w_[SendLayout::wire+wireLane*kPacketBytes].ReinterpretCast<int32_t>();
         AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
         AscendC::Copy(dst[64U],src[64U],uint64_t(56U),uint8_t(15U),{1U,1U,16U,15U});
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
+        if constexpr(kPostMode==2U){
+            PostOne(member%8U,destinations_[lane],wireLane);
+            if(member%2U)PublishRetirement(group);
+            return;
+        }
+        if constexpr(kPostMode==1U){
+            if(wireLane==0U){
+                PostOne(0U,destinations_[lane],wireLane);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[0U]);
+                return;
+            }
+        }
         if constexpr(kWireRetireWidth==2U){
-            if(wireLane%2U==0U)pairDestination_=destinations_[lane];
+            if(first)pairDestination_=destinations_[lane];
             else PostPair(group,destinations_[lane],true);
         }else{
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
@@ -82,10 +109,27 @@ private:
         // unacknowledged Set on the same event ID.
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
-        Store(pairDestination_,w_[SendLayout::wire+group*2U*kPacketBytes],kPacketBytes);
-        if(hasSecond)Store(second,w_[SendLayout::wire+(group*2U+1U)*kPacketBytes],kPacketBytes);
+        const uint32_t first=kPostMode==1U?group*2U-1U:group*2U;
+        Store(pairDestination_,w_[SendLayout::wire+first*kPacketBytes],kPacketBytes);
+        if(hasSecond)Store(second,w_[SendLayout::wire+(first+1U)*kPacketBytes],kPacketBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
     }
+    __aicore__ inline void PostOne(uint32_t event,uint64_t destination,uint32_t wire){
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[event]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[event]);
+        Store(destination,w_[SendLayout::wire+wire*kPacketBytes],kPacketBytes);
+    }
+    __aicore__ inline void Retire(uint32_t group){
+        if(retirementPending_[group]){
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+            retirementPending_[group]=false;
+        }
+    }
+    __aicore__ inline void PublishRetirement(uint32_t group){
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+        retirementPending_[group]=true;
+    }
+    bool retirementPending_[kWireRetireGroups];
     AscendC::LocalTensor<uint8_t>w_;
     int32_t freeInput_[kSendInputs],loaded_[kSendInputs],freeWire_[kWireRetireGroups],packed_[kPackedEvents];
     uint64_t destinations_[kSendInputs],pairDestination_=0U;uint32_t queued_=0U,sent_=0U;
@@ -105,7 +149,7 @@ __aicore__ inline uint32_t ValidateSendRow(const Context& ctx,AscendC::LocalTens
 }
 
 __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t>w){
-    Read(uint64_t(ctx.send_counts)+383U*4U,w[SendLayout::scratch],4U);
+    if constexpr(!kBatchEntry)Read(uint64_t(ctx.send_counts)+383U*4U,w[SendLayout::scratch],4U);
     const uint32_t rows=w[SendLayout::scratch].ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(rows<=ctx.capacity_rows && rows<=kMaxLocalRows);
     const WorkRange range=SplitRange(rows,ctx.core,ctx.send_cores);

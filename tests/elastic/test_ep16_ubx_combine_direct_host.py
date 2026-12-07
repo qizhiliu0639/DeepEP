@@ -23,11 +23,14 @@ def test_direct_host_options_pin(tmp_path):
 struct Session{uint32_t combine_ep16_path_=UINT32_MAX;void check_context(){}
 '''+method+'''};
 int main(){
- for(const char* name:{"DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT","DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST"}){
+ for(const char* name:{"DEEPEP_UBX_EP16_DIRECT_EARLY_CREDIT","DEEPEP_UBX_EP16_DIRECT_REMOTE_FIRST","DEEPEP_UBX_EP16_DIRECT_ENTRY_READ"}){
   unsetenv(name);assert(!combine_ep16_direct_startup_option(name));
   for(const char* v:{"0","1"}){setenv(name,v,1);assert(combine_ep16_direct_startup_option(name)==(std::string(v)=="1"));}
   for(const char* v:{"","2"," 1","1x","-1"}){setenv(name,v,1);bool bad=false;try{combine_ep16_direct_startup_option(name);}catch(const std::invalid_argument&){bad=true;}assert(bad);}
  }
+ unsetenv("DEEPEP_UBX_EP16_DIRECT_POST_MODE");assert(combine_ep16_direct_post_mode()==0);
+ for(const char* v:{"0","1","2"}){setenv("DEEPEP_UBX_EP16_DIRECT_POST_MODE",v,1);assert(combine_ep16_direct_post_mode()==std::stoul(v));}
+ for(const char* v:{"","3"," 1","1x","-1"}){setenv("DEEPEP_UBX_EP16_DIRECT_POST_MODE",v,1);bool bad=false;try{combine_ep16_direct_post_mode();}catch(const std::invalid_argument&){bad=true;}assert(bad);}
  unsetenv("DEEPEP_UBX_EP16_DIRECT_FLAT_SEND");assert(!combine_ep16_direct_flat_send());
  for(const char* v:{"0","1"}){setenv("DEEPEP_UBX_EP16_DIRECT_FLAT_SEND",v,1);assert(combine_ep16_direct_flat_send()==(std::string(v)=="1"));}
  for(const char* v:{"","2"," 1","1x","-1"}){
