@@ -30,13 +30,13 @@ int main(){
   assert(c::CombineBankLayout(g&1).end<=b.raw);
  }
  assert(d::State(55)+512<=d::Request(0));
- for(unsigned h=0;h<28;++h){
+ for(unsigned h=0;h<32;++h){
   assert(d::Request(h)+32==d::Response(h));
   assert(d::Response(h)+32==d::Assignment(h));
   assert(d::Assignment(h)+32<=d::Request(h)+512);
  }
- assert(d::Assignment(27)+32<d::kControlBase+65536);
- for(unsigned rank=0;rank<16;++rank)for(unsigned core=0;core<28;++core){
+ assert(d::Assignment(31)+32<d::kControlBase+65536);
+ for(unsigned rank=0;rank<16;++rank)for(unsigned core=0;core<32;++core){
   std::set<unsigned> targets;
   for(unsigned step=0;step<16;++step)targets.insert(d::Target(rank,core,step));
   assert(targets.size()==16);

@@ -67,7 +67,7 @@ public:
     void pin_combine_ep16_path(uint32_t path, uint32_t send_cores) {
         check_context();
         if(path>1U || (path==0U && send_cores!=0U) ||
-           (path==1U && send_cores!=24U && send_cores!=28U))
+           (path==1U && send_cores!=24U && send_cores!=28U && send_cores!=32U))
             throw std::invalid_argument("Invalid EP16 Combine path/core configuration");
         const uint32_t config=path==0U?0U:send_cores;
         if(combine_ep16_path_!=UINT32_MAX && combine_ep16_path_!=config)

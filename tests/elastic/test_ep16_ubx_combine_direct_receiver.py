@@ -124,6 +124,12 @@ int main(){
  // Small-BS helper returns without handshake, even if a stale assignment exists.
  for(unsigned j=0;j<8;++j){uint32_t old=1;std::memcpy(base+Response(0)+j*4,&old,4);}
  before=publications.size();RunHelp(ctx,bank,{ub.data()+32});assert(publications.size()==before);
+ // BS32 28/32 Send splits never request help, including send cores without an owner.
+ for(unsigned send:{28U,32U}){
+  ctx.send_cores=send;ctx.recv_cores=56-send;
+  for(unsigned core=0;core<send;++core){ctx.core=core;before=publications.size();RunHelp(ctx,bank,{ub.data()+32});assert(publications.size()==before);}
+ }
+ ctx.send_cores=24;ctx.recv_cores=32;
  // Large BS can delegate only when owner has more than one pending token.
  ctx.bs=64;
  // Requested helper gets exactly one token; owner removes it before starting.
@@ -155,6 +161,20 @@ int main(){
  auto five=std::find(publications.begin()+publicationStart,publications.end(),uint64_t(out.data())+5*7168);
  auto four=std::find(publications.begin()+publicationStart,publications.end(),uint64_t(out.data())+4*7168);
  assert(five<four && four!=publications.end() && flagReads>=2);
+ // Execute all owners of each actual BS32 split: every token is stored exactly once,
+ // empty routes produce zero without any helper Request/Response publication.
+ plans.fill(0);ctx.bs=32;
+ for(unsigned send:{24U,28U,32U}){
+  ctx.send_cores=send;ctx.recv_cores=56-send;std::fill(out.begin(),out.end(),0xA5);
+  const auto start=publications.size();
+  for(unsigned owner=0;owner<ctx.recv_cores;++owner){ctx.core=send+owner;RunReceive(ctx,bank,{ub.data()+32},owner);}
+  for(unsigned token=0;token<32;++token){
+   assert(std::count(publications.begin()+start,publications.end(),uint64_t(out.data())+token*7168)==1);
+   for(unsigned j=0;j<7168;++j)assert(out[token*7168+j]==0);
+  }
+  for(auto it=publications.begin()+start;it!=publications.end();++it)
+   assert(*it<uint64_t(base)+Request(0) || *it>=uint64_t(base)+Request(32));
+ }
  for(unsigned j=0;j<32;++j)assert(ub[j]==0xA5&&ub[ub.size()-1-j]==0xA5);
  assert(m2.tasks.empty()&&m3.tasks.empty()&&vec.tasks.empty());
  for(unsigned e=0;e<10;++e)for(unsigned i=0;i<8;++i)assert(!AscendC::flags[e][i]&&!AscendC::allocated[e][i]);

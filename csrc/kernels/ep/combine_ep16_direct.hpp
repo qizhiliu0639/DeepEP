@@ -5,8 +5,8 @@ namespace deep_ep {
 static uint32_t combine_ep16_direct_send_cores() {
     const char* raw=std::getenv("DEEPEP_UBX_EP16_DIRECT_SEND_CORES");
     const std::string value=raw?raw:"24";
-    if(value!="24" && value!="28")throw std::invalid_argument("Direct send cores must be 24 or 28");
-    return value=="24"?24U:28U;
+    if(value!="24" && value!="28" && value!="32")throw std::invalid_argument("Direct send cores must be 24, 28 or 32");
+    return uint32_t(std::stoul(value));
 }
 static uint32_t combine_ep16_direct_send_wires(){
     const char* raw=std::getenv("DEEPEP_UBX_EP16_DIRECT_SEND_WIRES");
@@ -24,6 +24,7 @@ static bool combine_ep16_direct_flat_send(){
 static void launch_combine_ep16_direct(void* expert_out,void* send_counts,void* row_meta,
     void* source_plan,void* source_weights,void* y_out,void* peer_ptrs,
     int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t send_cores,void* stream) {
+    if(send_cores==32U && bs!=32)throw std::invalid_argument("Direct 32-send experiment is BS32-only");
     const bool flat_send=combine_ep16_direct_flat_send();
     if(flat_send && bs!=32)throw std::invalid_argument("Direct flat-send experiment is BS32-only");
     const auto source=std::format(R"(

@@ -142,7 +142,8 @@ __aicore__ inline void RunReceive(const Context& ctx,const Bank& bank,AscendC::L
     auto pending=w[RecvLayout::pending].ReinterpretCast<uint32_t>();
     for(uint32_t i=0U;i<range.count;++i)pending.SetValue(i,range.begin+i);
     uint32_t left=range.count,scan=0U,polls=0U;
-    const bool allow_help=ctx.bs>ctx.recv_cores;
+    // BS32 split ablation keeps token ownership static, including two-token cores.
+    const bool allow_help=ctx.bs>32U && ctx.bs>ctx.recv_cores;
     bool responded=false;
     while(left){
         // A ready token can still be delegated before it is started. Removing
@@ -167,7 +168,7 @@ __aicore__ inline void RunReceive(const Context& ctx,const Bank& bank,AscendC::L
 }
 
 __aicore__ inline void RunHelp(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t> w){
-    if(ctx.bs<=ctx.recv_cores)return;
+    if(ctx.bs<=32U || ctx.bs<=ctx.recv_cores || ctx.core>=ctx.recv_cores)return;
     const uint64_t local=ctx.peer_bases[ctx.rank];
     auto scratch=w[SendLayout::scratch];
     Read(local+Response(ctx.core),scratch,32U);

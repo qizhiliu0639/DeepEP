@@ -9,10 +9,11 @@ __aicore__ inline void RunDirect(
     __gm__ uint8_t* source_plan,__gm__ uint8_t* source_weights,__gm__ uint8_t* y_out,
     __gm__ uint8_t* peer_ptrs,int32_t rank_idx,int32_t bs,int32_t capacity_rows,int64_t peer_mem_bytes,
     CoreContext core){
-    EP_STATIC_ASSERT(kSendCores==24U || kSendCores==28U,"Qualified Direct core splits");
+    EP_STATIC_ASSERT(kSendCores==24U || kSendCores==28U || kSendCores==32U,"Supported Direct core splits");
     EP_STATIC_ASSERT(kUbBytes<=kNumUbBytes,"Direct UB exceeds SDK-reported capacity");
     EP_DEVICE_ASSERT(core.count==56U && core.index<56U);
     EP_DEVICE_ASSERT(rank_idx>=0 && rank_idx<16 && (bs==32 || bs==64 || bs==128));
+    EP_DEVICE_ASSERT(kSendCores!=32U || bs==32);
     EP_DEVICE_ASSERT(capacity_rows>=0 && uint64_t(peer_mem_bytes)>=2U*ubx::kWindowBytes);
     EP_DEVICE_ASSERT(send_counts && row_meta && source_plan && source_weights && y_out && peer_ptrs);
     Context ctx{reinterpret_cast<const __gm__ uint64_t*>(peer_ptrs),expert_out,send_counts,row_meta,

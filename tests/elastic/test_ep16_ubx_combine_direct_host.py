@@ -38,23 +38,23 @@ int main(){
   try{combine_ep16_direct_send_wires();}catch(const std::invalid_argument&){bad=true;}assert(bad);
  }
  unsetenv("DEEPEP_UBX_EP16_DIRECT_SEND_CORES");assert(combine_ep16_direct_send_cores()==24);
- for(const char* s:{"24","28"}){
+ for(const char* s:{"24","28","32"}){
   setenv("DEEPEP_UBX_EP16_DIRECT_SEND_CORES",s,1);assert(combine_ep16_direct_send_cores()==std::stoul(s));
  }
  for(const char* s:{"","0","56"," 24","24x","-1"}){
   setenv("DEEPEP_UBX_EP16_DIRECT_SEND_CORES",s,1);bool bad=false;
   try{combine_ep16_direct_send_cores();}catch(const std::invalid_argument&){bad=true;}assert(bad);
  }
- for(uint32_t c:{24U,28U}){
+ for(uint32_t c:{24U,28U,32U}){
   Session s;s.pin_combine_ep16_path(1,c);s.pin_combine_ep16_path(1,c);
-  for(uint32_t next:{0U,24U,28U})if(next!=c){
+  for(uint32_t next:{0U,24U,28U,32U})if(next!=c){
    bool bad=false;try{s.pin_combine_ep16_path(next?1:0,next);}catch(const std::runtime_error&){bad=true;}assert(bad);
   }
  }
  Session p;p.pin_combine_ep16_path(0,0);bool bad=false;
  try{p.pin_combine_ep16_path(1,24);}catch(const std::runtime_error&){bad=true;}assert(bad);
- for(auto path:{0U,1U,2U})for(auto cores:{0U,24U,28U,56U}){
-  if((path==0&&cores==0)||(path==1&&(cores==24||cores==28)))continue;
+ for(auto path:{0U,1U,2U})for(auto cores:{0U,24U,28U,32U,56U}){
+  if((path==0&&cores==0)||(path==1&&(cores==24||cores==28||cores==32)))continue;
   Session s;bool invalid=false;try{s.pin_combine_ep16_path(path,cores);}catch(const std::invalid_argument&){invalid=true;}assert(invalid);
  }
 }
