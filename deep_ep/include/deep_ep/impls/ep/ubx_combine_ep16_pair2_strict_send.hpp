@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_ep/impls/ep/ubx_ep16/pair2_strict_control_config.h>
 #include <deep_ep/impls/ep/ubx_combine_ep16_pair2_strict_io.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/pair2_strict_profile.h>
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_send.hpp>
@@ -9,6 +10,40 @@ __aicore__ inline void PublishControls(const Context&ctx,const Bank&bank,AscendC
     const uint32_t target=plan::EgressRank(ctx.core,ctx.rank);
     EP_DEVICE_ASSERT(plan::ValidEgress(ctx.rank,target));
     const Bank remote(ctx.generation,target);
+    if constexpr(kBulkPublish){
+        // Disjoint live regions inside the qualified wire arena. Publish retires
+        // before RunSend initializes or reuses any wire slot.
+        constexpr uint32_t masksOffset=8192U,weightsOffset=12288U;
+        static_assert(d::kSendWires==16U && weightsOffset+4096U<=d::kSendWires*d::kPacketBytes);
+        const auto frames=w[d::SendLayout::wire];
+        const auto masks=w[d::SendLayout::wire+masksOffset];
+        const auto weights=w[d::SendLayout::wire+weightsOffset];
+        sync::Sync<AscendC::HardEvent::S_MTE2>();
+        Load(uint64_t(ctx.masks),masks,ctx.bs*6U*4U);
+        Load(uint64_t(ctx.source_weights),weights,ctx.bs*32U);
+        AscendC::Duplicate(frames.ReinterpretCast<uint32_t>(),uint32_t(0),ctx.bs/8U*128U);
+        // Both GM loads and the Vector initializer finish before Scalar fill.
+        sync::Sync<AscendC::HardEvent::MTE2_S>();
+        sync::Sync<AscendC::HardEvent::V_S>();
+        const auto maskWords=masks.ReinterpretCast<uint32_t>();
+        const auto weightWords=weights.ReinterpretCast<uint32_t>();
+        for(uint32_t block=0U;block<ctx.bs/8U;++block){
+            const auto words=frames[block*512U].ReinterpretCast<uint32_t>();
+            words.SetValue(0U,plan::ControlLayout::version);words.SetValue(1U,ctx.rank);
+            words.SetValue(2U,ctx.bs);words.SetValue(3U,block);words.SetValue(4U,plan::ControlLayout::mode);
+            for(uint32_t t=0U;t<8U;++t){
+                words.SetValue(8U+t,maskWords.GetValue((block*8U+t)*6U+ctx.core));
+                for(uint32_t k=0U;k<8U;++k)words.SetValue(16U+t*8U+k,weightWords.GetValue((block*8U+t)*8U+k));
+                words.SetValue(120U+t,ctx.generation);
+            }
+        }
+        sync::Sync<AscendC::HardEvent::S_MTE3>();
+        for(uint32_t block=0U;block<ctx.bs/8U;++block){
+            Store(ctx.peer_bases[target]+remote.Control(ctx.rank,block*8U),frames[block*512U],512U);
+            P2_COUNT(ctx,ControlFrames,1U);
+        }
+        sync::Sync<AscendC::HardEvent::MTE3_S>();
+    }else{
     const auto frame=w[kControlFrame];const auto words=frame.ReinterpretCast<uint32_t>();
     for(uint32_t block=0U;block<ctx.bs/8U;++block){
         // One independent frame source, retired completely before reuse.
@@ -23,6 +58,7 @@ __aicore__ inline void PublishControls(const Context&ctx,const Bank&bank,AscendC
         for(uint32_t i=120U;i<128U;++i)words.SetValue(i,ctx.generation);
         Write(ctx.peer_bases[target]+remote.Control(ctx.rank,block*8U),frame,512U);
         P2_COUNT(ctx,ControlFrames,1U);
+    }
     }
     P2_MARK(ctx,ControlEnd);
     (void)bank;

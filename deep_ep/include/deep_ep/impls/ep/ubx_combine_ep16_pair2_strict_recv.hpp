@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_ep/impls/ep/ubx_ep16/pair2_strict_control_config.h>
 #include <deep_ep/impls/ep/ubx_combine_ep16_pair2_strict_io.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/pair2_strict_profile.h>
 #include <deep_ep/impls/ep/ubx_ep16/pair2_strict_receiver_plan.h>
@@ -49,6 +50,7 @@ public:
         P2_MARK(ctx_,PartialBegin);const uint64_t metadataBegin=P2_CLOCK(ctx_);
         using L=RecvLayout;
         AscendC::Duplicate(w_[L::rows].ReinterpretCast<uint32_t>(),kNoRow,kTaskSlots*8U);
+        if constexpr(kCacheControl)AscendC::Duplicate(w_[L::owners].ReinterpretCast<uint32_t>(),UINT32_MAX,kTaskSlots);
         sync::Sync<AscendC::HardEvent::V_S>();
         const auto table=w_[L::rows].ReinterpretCast<uint32_t>();
         for(uint32_t begin=0U;begin<ctx_.local_rows;begin+=kMetadataBatch){
@@ -68,7 +70,7 @@ public:
             const uint32_t slot=pending.GetValue(scan),task=ordinal+slot*28U;
             const uint32_t source=plan::TaskSource(task/ctx_.bs,ctx_.rank),token=task%ctx_.bs;
             uint32_t word=0U;
-            if(!Control(source,token,word)){if(++scan>=left)scan=0U;continue;}
+            if(!(kCacheControl?CachedControl(source,token,slot,word):Control(source,token,word))){if(++scan>=left)scan=0U;continue;}
             const uint32_t mask=word&255U,fm=(word>>8U)&255U;
             EP_DEVICE_ASSERT((word&0xffff0000U)==0U && (fm&~mask)==0U);
             bool done=!fm;
@@ -89,9 +91,11 @@ public:
                 else {
                     w_[L::words].ReinterpretCast<uint32_t>().SetValue(slot,plan::Anchor(mask)<<8U);
                     // Control weights were acquired in this successful iteration.
-                    const uint64_t weightsBegin=P2_CLOCK(ctx_);
-                    Read(ctx_.peer_bases[ctx_.rank]+bank_.Control(source,token)+plan::ControlLayout::Weight(token),w_[L::ownerWeights+slot*32U],32U);
-                    P2_ADD(ctx_,OwnerPrefetchTicks,weightsBegin);P2_COUNT(ctx_,WeightTasks,1U);
+                    if constexpr(!kCacheControl){
+                        const uint64_t weightsBegin=P2_CLOCK(ctx_);
+                        Read(ctx_.peer_bases[ctx_.rank]+bank_.Control(source,token)+plan::ControlLayout::Weight(token),w_[L::ownerWeights+slot*32U],32U);
+                        P2_ADD(ctx_,OwnerPrefetchTicks,weightsBegin);P2_COUNT(ctx_,WeightTasks,1U);
+                    }
                     Reduce(source,token,mask,slot,true);
                 }
                 P2_ADD(ctx_,PartialReduceTicks,reduceBegin);P2_COUNT(ctx_,PartialTasks,1U);
@@ -140,6 +144,22 @@ public:
         sync::Sync<AscendC::HardEvent::MTE3_S>();
     }
 private:
+    __aicore__ inline bool CachedControl(uint32_t source,uint32_t token,uint32_t slot,uint32_t& word){
+        const auto cache=w_[RecvLayout::owners].ReinterpretCast<uint32_t>();
+        word=cache.GetValue(slot);
+        if(word!=UINT32_MAX)return true;
+        if(!Control(source,token,word))return false;
+        const uint32_t mask=word&255U,fm=(word>>8U)&255U;
+        EP_DEVICE_ASSERT((word&0xffff0000U)==0U && (fm&~mask)==0U);
+        if(fm && (mask&(mask-1U))){
+            const uint64_t begin=P2_CLOCK(ctx_);
+            const auto weights=w_[kControlFrame+plan::ControlLayout::Weight(token)].ReinterpretCast<uint32_t>();
+            const auto dst=w_[RecvLayout::ownerWeights+slot*32U].ReinterpretCast<uint32_t>();
+            for(uint32_t k=0U;k<8U;++k)dst.SetValue(k,weights.GetValue(k));
+            P2_ADD(ctx_,OwnerPrefetchTicks,begin);P2_COUNT(ctx_,WeightTasks,1U);
+        }
+        cache.SetValue(slot,word);return true;
+    }
     __aicore__ inline bool Control(uint32_t source,uint32_t token,uint32_t& word){
         const uint64_t begin=P2_CLOCK(ctx_);P2_COUNT(ctx_,ControlPollCalls,1U);
         const uint64_t address=ctx_.peer_bases[ctx_.rank]+bank_.Control(source,token);

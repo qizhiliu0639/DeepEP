@@ -2,6 +2,13 @@
 #include "combine_ep16.hpp"
 namespace deep_ep {
 static uint32_t combine_ep16_pair2_strict_fm_cores(){return 16U;}
+static inline uint32_t combine_ep16_pair2_strict_control_mask(){
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_PAIR2_STRICT_CONTROL_MASK");
+    const std::string value=raw?raw:"0";
+    if(value!="0" && value!="1" && value!="2" && value!="3")
+        throw std::invalid_argument("Pair2 control mask must be 0, 1, 2 or 3");
+    return uint32_t(std::stoul(value));
+}
 static void launch_combine_ep16_pair2_strict(void* expert_out,void* send_counts,void* row_meta,
     void* pair2_strict_source_plan,void* masks,void* source_weights,void* y_out,void* peer_ptrs,void* profile_out,
     int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t fm_cores,void* stream) {
@@ -20,6 +27,7 @@ static void __instantiate_kernel() {{auto p=reinterpret_cast<void*>(&combine_ep1
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags=combine_ep16_flags(0U);
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES=16");
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_PAIR2_STRICT_CONTROL_MASK="+std::to_string(combine_ep16_pair2_strict_control_mask()));
     if(profile_out)options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_PAIR2_STRICT_PROFILE=1");
     const auto kernel=jit->compile("combine_ep16_pair2_strict",source,options);
     deep_jit::ascend::LaunchOptions launch;

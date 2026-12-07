@@ -30,20 +30,24 @@ def test_production_pair2_strict_sender_roles_chunks_and_targets(tmp_path):
 #define __aicore__
 #define EP_DEVICE_ASSERT(x) assert(x)
 namespace AscendC{
-enum class HardEvent{S_MTE3,MTE3_S};
-inline bool pending[2][8]{};
-inline std::vector<std::function<void()>>outputQueue;
+enum class HardEvent{S_MTE3,MTE3_S,S_MTE2,MTE2_S,V_S};
+inline bool pending[5][8]{};
+inline std::vector<std::function<void()>>outputQueue,inputQueue,vectorQueue;
+inline unsigned loadCalls=0,outputDrains=0;
 template<HardEvent E>void SetFlag(int id){assert(!pending[int(E)][id]);pending[int(E)][id]=true;}
-template<HardEvent E>void WaitFlag(int id){assert(pending[int(E)][id]);pending[int(E)][id]=false;if constexpr(E==HardEvent::MTE3_S){for(auto&f:outputQueue)f();outputQueue.clear();}}
+template<HardEvent E>void WaitFlag(int id){assert(pending[int(E)][id]);pending[int(E)][id]=false;if constexpr(E==HardEvent::MTE3_S){++outputDrains;for(auto&f:outputQueue)f();outputQueue.clear();}
+ if constexpr(E==HardEvent::MTE2_S){for(auto&f:inputQueue)f();inputQueue.clear();}
+ if constexpr(E==HardEvent::V_S){for(auto&f:vectorQueue)f();vectorQueue.clear();}}
 template<class T>struct LocalTensor{uint8_t*p;LocalTensor operator[](unsigned i)const{return{p+i*sizeof(T)};}template<class U>LocalTensor<U>ReinterpretCast()const{return{p};}T GetValue(unsigned i)const{T x;std::memcpy(&x,p+i*sizeof(T),sizeof(T));return x;}void SetValue(unsigned i,T x)const{std::memcpy(p+i*sizeof(T),&x,sizeof(T));}};
 }
+namespace AscendC {template<class T>void Duplicate(LocalTensor<T>d,T v,unsigned n){vectorQueue.push_back([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,v);});}}
 namespace deep_ep::ubx_combine_ep16{
 constexpr unsigned kRawDataBytes=7168;
 struct WorkRange{unsigned begin,count;};
 inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return{n*c/p,n*(c+1)/p-n*c/p};}
 inline unsigned Popcount8(unsigned x){return __builtin_popcount(x&255);}
 namespace direct{
-constexpr unsigned kMaxLocalRows=16384,kSendWires=16;
+constexpr unsigned kMaxLocalRows=16384,kSendWires=16,kPacketBytes=7680;
 struct SendLayout{static constexpr unsigned metadata=0,input=22016,wire=36864,scratch=180000;};
 inline unsigned Target(unsigned r,unsigned c,unsigned s){return(r+c+s)&15;}
 inline bool open=false;
@@ -76,6 +80,7 @@ inline void Store(uint64_t addr,AscendC::LocalTensor<uint8_t>u,unsigned n){
 namespace sync{template<AscendC::HardEvent E>void Sync(){AscendC::SetFlag<E>(7);AscendC::WaitFlag<E>(7);}}
 WRITE_IMPLEMENTATION
 inline uint64_t metaBase=0;inline std::vector<unsigned> metaReads;
+inline void Load(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){++AscendC::loadCalls;AscendC::inputQueue.push_back([=]{std::memcpy(u.p,reinterpret_cast<void*>(a),n);});}
 inline void Read(uint64_t a,AscendC::LocalTensor<uint8_t>u,unsigned n){if(n!=4&&a>=metaBase&&a+n<=metaBase+metaReads.size()*32){++reads;if(n>maxMetadataRead)maxMetadataRead=n;assert(n<=512*32);assert(a>=metaBase&&(a-metaBase)%32==0);for(unsigned j=0;j<n/32;++j)++metaReads.at((a-metaBase)/32+j);}std::memcpy(u.p,reinterpret_cast<void*>(a),n);}
 }
 }
@@ -134,13 +139,16 @@ int main(){
   for(unsigned i=0;i<masks.size();++i)masks[i]=i*17;
   for(unsigned i=0;i<weights.size();++i)weights[i]=float(i)/64;
   std::array<uint64_t,16>peers{};for(unsigned r=0;r<16;++r)peers[r]=(uint64_t(r)+1)<<40;
-  controls.clear();controlAddresses.clear();
+  controls.clear();controlAddresses.clear();AscendC::loadCalls=AscendC::outputDrains=0;
   for(unsigned core=0;core<28;++core){
    Context ctx{peers.data(),nullptr,nullptr,nullptr,nullptr,reinterpret_cast<uint8_t*>(weights.data()),reinterpret_cast<uint8_t*>(masks.data()),nullptr,6,bs,0,core,16,3,0};
    PublishControls(ctx,Bank(3,6),{ub.data()});
   }
   assert(controls.size()==6*bs/8&&AscendC::outputQueue.empty());
-  for(unsigned e=0;e<2;++e)for(unsigned i=0;i<8;++i)assert(!AscendC::pending[e][i]);
+  assert(AscendC::inputQueue.empty()&&AscendC::vectorQueue.empty());
+  assert(AscendC::loadCalls==(kBulkPublish?12U:0U));
+  assert(AscendC::outputDrains==(kBulkPublish?6U:6U*bs/8U));
+  for(unsigned e=0;e<5;++e)for(unsigned i=0;i<8;++i)assert(!AscendC::pending[e][i]);
   for(unsigned j=0;j<6;++j)for(unsigned block=0;block<bs/8;++block){
    auto&frame=controls[j*(bs/8)+block];auto word=[&](unsigned k){uint32_t v;std::memcpy(&v,frame.data()+k*4,4);return v;};
    assert(word(0)==1&&word(1)==6&&word(2)==bs&&word(3)==block&&word(4)==2);
