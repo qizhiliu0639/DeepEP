@@ -47,7 +47,7 @@ def sample_aligned(native, runtime, stream, mode, transport, bs, chunks, qps,
     root = Path(__file__).resolve().parents[2]
     cm = load_module(root / 'deep_ep/utils/ll_clock_model.py', 'bench_clock_model')
     n = args.iters
-    directory = Path(args.output).parent / 'clock' / f'mode{mode}-bs{bs}-t{transport}-qp{qps}'
+    directory = Path(args.output).parent / 'clock' / f'mode{mode}-bs{bs}-t{transport}-qp{qps}-packet{getattr(args,"packet_bytes",0)}'
     directory.mkdir(parents=True, exist_ok=True)
     saved = dict(rank=rank,phase="capture")
     def save(**values):
@@ -61,11 +61,12 @@ def sample_aligned(native, runtime, stream, mode, transport, bs, chunks, qps,
     native.ep16_urma_bench_clock_wait(runtime,deadlines,n,0,records,1,stream.npu_stream)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
+    extra = [args.packet_bytes] if getattr(args,"packet_bytes",0) else []
     with torch.npu.graph(graph,stream=stream):
         for i in range(n):
             native.ep16_urma_bench_clock_wait(runtime,deadlines,n,i,records,1,stream.npu_stream)
             native.run_ep16_urma_bench(runtime,timings[i],mode,transport,bs,chunks,
-                qps,override,epoch+i,stream.npu_stream)
+                qps,override,epoch+i,stream.npu_stream,*extra)
     torch.npu.synchronize()
     comm = torch.tensor(list(native.ep16_urma_bench_clock_args(runtime)),
                         dtype=torch.uint8,device=f'npu:{rank}')
@@ -133,3 +134,23 @@ def sample_aligned(native, runtime, stream, mode, transport, bs, chunks, qps,
                   deadlines=table, wait_records=wait_rows, evidence=evidence, errors=errors)
     save(phase="complete" if not any(errors) else "failed",errors=errors,evidence=evidence)
     return raw, result, epoch+n
+
+
+def fanout_metrics(cycles, raw, alignment, byte_info, peer_bytes):
+    root=Path(__file__).resolve().parents[2]
+    cm=load_module(root/'deep_ep/utils/ll_clock_model.py','fanout_clock_model')
+    runner=load_module(Path(__file__).with_name('run_ep16_urma_topology_bench.py'),'fanout_metrics_runner')
+    receiver_ranks=[rank for rank in range(1,16) if cycles[rank]]
+    end_to_end=[]
+    for index in range(len(raw[0])):
+        start=cm.forward_reference(alignment[0]['model'],raw[0][index][0])
+        finish=max(cm.forward_reference(alignment[r]['model'],raw[r][index][2])
+                   for r in [0]+receiver_ranks)
+        if finish<=start:raise RuntimeError('Invalid calibrated fanout completion envelope')
+        end_to_end.append((finish-start)/1000.0)
+    return dict(sender_metrics=runner.summarize_ranks([cycles[0]],byte_info),
+                receiver_metrics=runner.summarize_ranks([cycles[r] for r in receiver_ranks],
+                    dict(total_bytes=peer_bytes,fm_bytes=0,clos_bytes=peer_bytes,bottleneck_fm_bytes=0)),
+                end_to_end_metrics=runner.summarize_ranks([end_to_end],byte_info),
+                end_to_end_samples_us=end_to_end,receiver_ranks=receiver_ranks,
+                sender_rank=0,peer_payload_bytes=peer_bytes)

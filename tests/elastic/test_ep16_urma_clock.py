@@ -58,3 +58,32 @@ def test_alltoall_is_not_clos_only_and_has_exact_peer_bytes():
         assert traffic['total_bytes']==(n-1)*458752
         assert traffic['fm_bytes']==3*458752
         assert traffic['clos_bytes']==(n-4)*458752
+
+
+def test_directional_fanout_activity_packet_counts_and_completion_envelope():
+    runner=load(HERE/'run_ep16_urma_topology_bench.py','fanout_runner')
+    for lanes in (1,2,3,4):
+        mode=f'fanout_{lanes}'
+        assert runner.expected_owner_count(mode,0,1)==3*lanes
+        targets=[r for r in range(1,16) if runner.expected_rank_active(mode,r,1)]
+        assert targets==[4*g+l for g in (1,2,3) for l in range(lanes)]
+        assert not runner.expects_payload(mode,0,1)
+        assert all(runner.expects_payload(mode,r,1) for r in targets)
+        assert all(runner.expected_owner_count(mode,r,1)==0 for r in targets)
+        for tokens in (8,16,32,64,128,256,512):
+            for packet in (4096,8192,16384):
+                count=runner.choose_chunks(mode,tokens,32,packet)
+                assert 1<=count<=1024
+                assert (count-1)*packet<tokens*7168<=count*packet
+    assert runner.choose_chunks('fanout_4',512,32,4096)==896
+    models,targets,table,records,starts=fixture()
+    cycles=[[] for _ in range(16)];raw=[[[0,0,0,0]]*2 for _ in range(16)]
+    for rank,duration in ((0,1000),(4,2000),(8,3000),(12,4000)):
+        cycles[rank]=[duration/1000]*2
+        raw[rank]=[[start,start+duration,start+duration,1] for start in starts[rank]]
+    info=runner.mode_bytes_per_rank('fanout_1',8)
+    result=CLOCK.fanout_metrics(cycles,raw,[dict(model=m) for m in models],info,8*7168)
+    assert result['sender_metrics']['slowest_mean_us']==1
+    assert result['receiver_metrics']['slowest_mean_us']==4
+    assert result['end_to_end_samples_us']==[4,4]
+    assert result['receiver_ranks']==[4,8,12]

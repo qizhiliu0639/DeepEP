@@ -34,22 +34,22 @@ def sdk_stubs(tmp_path):
 #define ACLSHMEMX_UDMA_ODR_SO 1U
 struct aclshmemx_udma_op_config_t{uint32_t cqe,se,fence,odr;};
 inline void*aclshmem_ptr(void*p,int){return p;}
-struct Call{unsigned peer,qp,kind;};inline std::vector<Call>calls;
+struct Call{unsigned peer,qp,kind;uint32_t bytes=0;uint64_t dst=0,src=0;};inline std::vector<Call>calls;
 struct aclshmemx_submit_state_t{uint32_t pending_count=0,reserved=0;};
 struct aclshmemx_defer_t{aclshmemx_submit_state_t&state;};struct aclshmemx_submit_t{aclshmemx_submit_state_t&state;};
 struct Aggregate{aclshmemx_submit_state_t*state=nullptr;uint8_t*base=nullptr;unsigned peer=0,qp=0;int sync=0;};
 inline Aggregate aggregate;inline unsigned submits=0,resets=0,zeroPayloadSubmits=0;
 template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*,T*,T*,uint32_t,unsigned peer,unsigned qp,int32_t){static_assert(Cfg.cqe==1,"Immediate NBI requires CQE");calls.push_back({peer,qp,Cfg.odr});}
-template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*,T*,T*buf,uint32_t,unsigned peer,unsigned qp,int32_t sync,aclshmemx_defer_t a){
+template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*dst,T*src,T*buf,uint32_t count,unsigned peer,unsigned qp,int32_t sync,aclshmemx_defer_t a){
  static_assert(Pipe==PIPE_MTE3&&Cfg.cqe==0,"Defer requires MTE3/noCQE");
  assert(!aggregate.state&&a.state.pending_count==0&&a.state.reserved==0);
- aggregate={&a.state,reinterpret_cast<uint8_t*>(buf),peer,qp,sync};++a.state.pending_count;calls.push_back({peer,qp,Cfg.odr});
+ aggregate={&a.state,reinterpret_cast<uint8_t*>(buf),peer,qp,sync};++a.state.pending_count;calls.push_back({peer,qp,Cfg.odr,count*uint32_t(sizeof(T)),uint64_t(dst),uint64_t(src)});
 }
-template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*,T*,T*buf,uint32_t,unsigned peer,unsigned qp,int32_t sync,aclshmemx_submit_t a){
+template<class T,int Pipe,const aclshmemx_udma_op_config_t&Cfg>inline void aclshmemx_udma_qp_put_nbi(T*dst,T*src,T*buf,uint32_t count,unsigned peer,unsigned qp,int32_t sync,aclshmemx_submit_t a){
  static_assert(Pipe==PIPE_MTE3&&Cfg.cqe==1,"Submit requires MTE3/CQE");
  if(a.state.pending_count){assert(a.state.pending_count==1&&aggregate.state==&a.state&&aggregate.base==reinterpret_cast<uint8_t*>(buf)&&aggregate.peer==peer&&aggregate.qp==qp&&aggregate.sync==sync);}
  else {assert(!aggregate.state);++zeroPayloadSubmits;}
- calls.push_back({peer,qp,Cfg.odr});++submits;a.state.pending_count=0;++resets;aggregate={};
+ calls.push_back({peer,qp,Cfg.odr,count*uint32_t(sizeof(T)),uint64_t(dst),uint64_t(src)});++submits;a.state.pending_count=0;++resets;aggregate={};
 }
 inline std::vector<unsigned>quiet;
 inline void aclshmemx_udma_qp_quiet(unsigned,unsigned qp){quiet.push_back(qp);}
@@ -171,5 +171,36 @@ int main(){
   assert(calls.back().kind==ACLSHMEMX_UDMA_ODR_SO);
  }
  assert(submits==20&&zeroPayloadSubmits==8&&quiet.empty());
+}
+''')
+
+
+def test_actual_fanout_packet_sizes_tail_signals_and_receive_only(tmp_path):
+ sdk_stubs(tmp_path)
+ compile_run(tmp_path,r'''
+#define __CCE_AICORE__ 1
+#include <deep_ep/impls/ep/ubx_ep16_urma_bench.hpp>
+using namespace deep_ep::ubx_ep16_urma_bench;
+int main(){
+ std::vector<uint8_t>sym(Workspace::kTotalBytes);uint64_t timing[4]{};
+ for(unsigned bs:{8U,512U})for(unsigned packet:{4096U,8192U,16384U}){
+  calls.clear();quiet.clear();AscendC::testCore=11;
+  unsigned total=bs*kRowBytes,chunks=(total+packet-1)/packet;
+  RunEp16UrmaBench<BenchMode::Fanout4,BenchTransport::Urma,192*1024>(sym.data(),timing,0,bs,chunks,1,0,1,packet);
+  assert(calls.size()==chunks*2U && quiet.size()==1 && quiet[0]==11);
+  unsigned covered=0;
+  for(unsigned c=0;c<chunks;++c){auto data=calls[c*2],signal=calls[c*2+1];
+   unsigned n=total-covered<packet?total-covered:packet;
+   assert(data.peer==15 && data.qp==11 && data.bytes==n);
+   assert(data.src==uint64_t(sym.data())+covered && data.dst==uint64_t(sym.data())+Workspace::ClosDst(0,covered));
+   assert(signal.bytes==8 && signal.dst==uint64_t(sym.data())+Workspace::FanoutSig(c,0));covered+=n;
+  }assert(covered==total);
+ }
+ calls.clear();quiet.clear();AscendC::testCore=0;uint64_t epoch=3;
+ std::memcpy(sym.data()+Workspace::FanoutSig(13,0),&epoch,8);
+ RunEp16UrmaBench<BenchMode::Fanout1,BenchTransport::Urma,192*1024>(sym.data(),timing,4,8,14,1,0,epoch,4096);
+ assert(calls.empty() && quiet.empty() && timing[3]==1);
+ RunEp16UrmaBench<BenchMode::Fanout1,BenchTransport::Urma,192*1024>(sym.data(),timing,5,8,14,1,0,epoch,4096);
+ assert(timing[3]==0);
 }
 ''')

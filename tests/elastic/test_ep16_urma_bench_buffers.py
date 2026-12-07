@@ -41,6 +41,16 @@ int main(){
   memory[base+17]^=1;memory[base+96]=0;
   bad=CheckBuffers(mode,rank,32,96,seed,read);assert(!bad.mismatched_bytes && bad.guard_mismatches==1);
  }
+ // Directional fanout: rank0 sends only; each selected target receives exactly
+ // one sender0 stream. Unselected ranks must retain poisoned buffers.
+ for(auto mode:{BenchMode::Fanout1,BenchMode::Fanout2,BenchMode::Fanout3,BenchMode::Fanout4})
+  for(unsigned receiver:{0U,1U,4U,5U,6U,7U,8U,12U,15U}){
+   fill(Workspace::kFmDstBase,Workspace::kHop1SigBase-Workspace::kFmDstBase,kReceivePoison);
+   const auto incoming=IncomingPeers(mode,receiver);
+   if(incoming.count)copy_pattern(Workspace::ClosDst(0,0),8*kRowBytes,0);
+   auto checked=CheckBuffers(mode,receiver,8,0,seed,read);
+   assert(checked.checked_bytes==incoming.count*8*kRowBytes && !checked.mismatched_bytes && !checked.guard_mismatches);
+  }
  // All inactive rank slots remain poisoned and no payload is expected.
  fill(Workspace::kFmDstBase,Workspace::kHop1SigBase-Workspace::kFmDstBase,kReceivePoison);
  auto inactive=CheckBuffers(BenchMode::Clos4,1,512,0,seed,read);

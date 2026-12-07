@@ -41,7 +41,7 @@ inline BufferCheck CheckBuffers(BenchMode mode,uint32_t rank,uint32_t bs,uint32_
     uint32_t fm_lengths[3]{},fm_senders[3]{},clos_lengths[16]{};
     const bool fm=mode==BenchMode::FmSingle || mode==BenchMode::FmAll3 ||
                   mode==BenchMode::Combine4x4 || mode==BenchMode::Combine8x2;
-    const auto primary=PrimaryPeers(mode,rank);
+    const auto primary=IncomingPeers(mode,rank);
     if(fm) {
         for(uint32_t i=0U;i<primary.count;++i) {
             const uint32_t sender=primary.peers[i],slot=Workspace::FmSlotIndex(rank,sender);

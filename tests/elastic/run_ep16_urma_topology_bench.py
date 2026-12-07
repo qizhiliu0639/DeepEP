@@ -45,9 +45,14 @@ MODE_SPECS = {
     "alltoall_8": (13, "A2A8", "Ranks0..7, all7 peers including FM+Clos"),
     "alltoall_12": (14, "A2A12", "Ranks0..11, all11 peers including FM+Clos"),
     "alltoall_16": (15, "A2A16", "Ranks0..15, all15 peers including FM+Clos"),
+    "fanout_1": (16, "Fanout1", "Rank0 to4,8,12"),
+    "fanout_2": (17, "Fanout2", "Rank0 to4,5,8,9,12,13"),
+    "fanout_3": (18, "Fanout3", "Rank0 to4,5,6,8,9,10,12,13,14"),
+    "fanout_4": (19, "Fanout4", "Rank0 to4..15"),
 }
 
 SUITES = {
+    "fanout": ["fanout_1", "fanout_2", "fanout_3", "fanout_4"],
     "alltoall": ["alltoall_4", "alltoall_8", "alltoall_12", "alltoall_16"],
     "t0": ["fm_single", "fm_all3"],
     "t1": [
@@ -87,6 +92,9 @@ def align32(n: int) -> int:
 
 def mode_bytes_per_rank(mode_name: str, bs: int, bytes_override: int = 0) -> dict[str, int]:
     """Return per-active-rank TX bytes (fm_bytes, clos_bytes, total_bytes, bottleneck_fm_bytes)."""
+    if mode_name.startswith("fanout_"):
+        total = (align32(bytes_override) if bytes_override else bs*ROW_BYTES)*3*int(mode_name[-1])
+        return {"fm_bytes":0,"clos_bytes":total,"total_bytes":total,"bottleneck_fm_bytes":0}
     if mode_name == "fm_single":
         link = align32(bytes_override) if bytes_override else align32((bs * 8 * ROW_BYTES) // 5)
         return {"fm_bytes": link, "clos_bytes": 0, "total_bytes": link, "bottleneck_fm_bytes": link}
@@ -132,7 +140,9 @@ def mode_bytes_per_rank(mode_name: str, bs: int, bytes_override: int = 0) -> dic
     return {"fm_bytes": 0, "clos_bytes": peers * link, "total_bytes": peers * link, "bottleneck_fm_bytes": 0}
 
 
-def choose_chunks(mode_name: str, bs: int, chunk_tokens: int) -> int:
+def choose_chunks(mode_name: str, bs: int, chunk_tokens: int, packet_bytes: int = 0, bytes_override: int = 0) -> int:
+    if mode_name.startswith("fanout_"):
+        return math.ceil((bytes_override or bs*ROW_BYTES)/packet_bytes)
     if mode_name in ("combine_4x4", "combine_8x2"):
         return max(1, min(16, math.ceil(bs / max(1, chunk_tokens))))
     return 1
@@ -175,7 +185,19 @@ def summarize_ranks(per_rank_samples_us: list[list[float]], byte_info: dict[str,
     }
 
 
+def expected_rank_active(mode_name: str, rank: int, qps: int) -> bool:
+    if mode_name.startswith("fanout_"):
+        return rank == 0 or (rank >= 4 and rank % 4 < int(mode_name[-1]))
+    return expected_owner_count(mode_name,rank,qps) > 0
+
+
+def expects_payload(mode_name: str, rank: int, qps: int) -> bool:
+    return expected_rank_active(mode_name,rank,qps) and not (mode_name.startswith("fanout_") and rank == 0)
+
+
 def expected_owner_count(mode_name: str, rank: int, qps: int) -> int:
+    if mode_name.startswith("fanout_"):
+        return 3*int(mode_name[-1])*qps if rank == 0 else 0
     if mode_name.startswith("alltoall_"):
         n = int(mode_name.rsplit("_", 1)[1])
         return (n - 1) * qps if rank < n else 0
@@ -245,8 +267,8 @@ def validate_args(args: argparse.Namespace) -> argparse.Namespace:
     args.transport_list = [x.strip().lower() for x in args.transports.split(",") if x.strip()]
     if not args.mode_list or any(x not in MODE_SPECS for x in args.mode_list):
         raise ValueError("Unknown or empty mode list")
-    if not args.bs_list or any(x not in (32, 64, 128, 256, 512) for x in args.bs_list):
-        raise ValueError("BS must be 32, 64, 128, 256 or 512")
+    if not args.bs_list or any(x not in (8,16,32,64,128,256,512) for x in args.bs_list):
+        raise ValueError("BS must be8,16,32,64,128,256 or512")
     if not args.qps_list or any(x not in (1, 2) for x in args.qps_list):
         raise ValueError("QP split lanes must be 1 or 2")
     if not args.transport_list or any(x not in TRANSPORT_IDS for x in args.transport_list):
@@ -258,6 +280,9 @@ def validate_args(args: argparse.Namespace) -> argparse.Namespace:
     limit = (16 if all(m in ("fm_single", "fm_all3") for m in args.mode_list) else 4) << 20
     if args.bytes_override < 0 or align32(args.bytes_override) > limit:
         raise ValueError("bytes_override exceeds a selected mode's receive slot")
+    if any(m.startswith("fanout_") for m in args.mode_list):
+        if not getattr(args,"clock_align",False) or getattr(args,"packet_bytes",0) not in (4096,8192,16384) or args.qps_list != [1]:
+            raise ValueError("Fanout requires clock-align, QP1 and4/8/16KiB packets")
     if getattr(args,"clock_align",False) and (
             args.clock_align_lead_us < 100000 or args.clock_align_interval_us < 100 or
             args.clock_align_max_pair_error_ns <= 0 or args.clock_align_max_start_skew_ns <= 0):
@@ -283,6 +308,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--transports", default="urma,mte", help="Comma-separated transports: urma,mte")
     p.add_argument("--qps", default="1", help="Comma-separated qps_per_peer values: 1,2")
     p.add_argument("--chunk-tokens", type=int, default=32, help="Tokens per pipeline chunk for T2/T3")
+    p.add_argument("--packet-bytes",type=int,default=0,help="Fanout transfer chunk size:4096/8192/16384B")
     p.add_argument("--bytes-override", type=int, default=0, help="Optional fixed bytes/peer override (0=Combine model)")
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--iters", type=int, default=50)
@@ -356,8 +382,8 @@ def main() -> None:
                      ("checked_bytes", "mismatched_bytes", "guard_mismatches", "active")}
         results = gather(sanitized)
         bad = sum(v["mismatched_bytes"] != 0 or v["guard_mismatches"] != 0 or
-                  v["active"] != int(expected_owner_count(mode_name, r, qps) > 0) or
-                  v["checked_bytes"] < int(v["active"] == 1)
+                  v["active"] != int(expected_rank_active(mode_name,r,qps)) or
+                  v["checked_bytes"] < int(expects_payload(mode_name,r,qps))
                   for r, v in enumerate(results))
         if bad:
             if rank == 0:
@@ -377,14 +403,14 @@ def main() -> None:
         for mode_name in args.mode_list:
             mode_id, group_tag, description = MODE_SPECS[mode_name]
             for bs in args.bs_list:
-                num_chunks = choose_chunks(mode_name, bs, args.chunk_tokens)
+                num_chunks = choose_chunks(mode_name,bs,args.chunk_tokens,getattr(args,"packet_bytes",0),args.bytes_override)
                 byte_info = mode_bytes_per_rank(mode_name, bs, args.bytes_override)
                 for qps in args.qps_list:
                     for transport in args.transport_list:
                         case_number += 1
                         case_seed = 1009 + case_number
                         tid = TRANSPORT_IDS[transport]
-                        current_case = dict(mode=mode_name, bs=bs, qps_per_peer=qps, transport=transport)
+                        current_case = dict(mode=mode_name,bs=bs,qps_per_peer=qps,transport=transport,packet_bytes=getattr(args,"packet_bytes",0))
                         report["current_case"] = current_case
                         save()
                         torch.npu.synchronize()
@@ -410,8 +436,9 @@ def main() -> None:
 
                         def run():
                             nonlocal epoch
-                            native.run_ep16_urma_bench(runtime, timing, mode_id, tid, bs, num_chunks,
-                                qps, args.bytes_override, epoch, stream.npu_stream)
+                            extra = [args.packet_bytes] if getattr(args,"packet_bytes",0) else []
+                            native.run_ep16_urma_bench(runtime,timing,mode_id,tid,bs,num_chunks,
+                                qps,args.bytes_override,epoch,stream.npu_stream,*extra)
                             epoch += 1
 
                         # Compile and payload-check before any timing, even with --warmup=0.
@@ -456,8 +483,8 @@ def main() -> None:
                         all_raw, all_active = gather(raw_cycles), gather(active_flags)
                         bad_timing = sum(
                             len(flags) != args.iters or
-                            any(v != int(expected_owner_count(mode_name, r, qps) > 0) for v in flags) or
-                            len(cyc) != (args.iters if expected_owner_count(mode_name, r, qps) else 0) or
+                            any(v != int(expected_rank_active(mode_name,r,qps)) for v in flags) or
+                            len(cyc) != (args.iters if expected_rank_active(mode_name,r,qps) else 0) or
                             any(not math.isfinite(x) or x <= 0 for x in cyc)
                             for r, (cyc, flags) in enumerate(zip(all_cycles, all_active)))
                         if bad_timing:
@@ -474,6 +501,10 @@ def main() -> None:
                                 per_rank_raw_cycles=all_raw, per_rank_active=all_active,
                                 ownership_ranks=ownership, first_validation_ranks=first_validation,
                                 final_validation_ranks=last_validation)
+                            if mode_name.startswith("fanout_"):
+                                from ep16_urma_clock import fanout_metrics
+                                row.update(fanout_metrics(all_cycles,all_raw,all_alignment,byte_info,
+                                    args.bytes_override or bs*ROW_BYTES))
                             report["results"].append(row)
                             save()
                             print(f"{mode_name} {transport} BS{bs} qp{qps}: "

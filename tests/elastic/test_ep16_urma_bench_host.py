@@ -49,9 +49,9 @@ int main() {
     }
 
     // 2. Verify active-rank counts, zero FM leakage in Clos modes, symmetry, and One-Owner QPs.
-    const uint32_t expected_active[kNumModes] = {16, 16, 4, 8, 8, 12, 16, 16, 16, 16, 16, 16, 4, 8, 12, 16};
-    const uint32_t expected_primary[kNumModes] = {1, 3, 3, 6, 4, 8, 6, 6, 12, 12, 3, 3, 3, 7, 11, 15};
-    const uint32_t expected_hop2[kNumModes] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 6, 0, 0, 0, 0};
+    const uint32_t expected_active[kNumModes] = {16, 16, 4, 8, 8, 12, 16, 16, 16, 16, 16, 16, 4, 8, 12, 16, 4, 7, 10, 13};
+    const uint32_t expected_primary[kNumModes] = {1, 3, 3, 6, 4, 8, 6, 6, 12, 12, 3, 3, 3, 7, 11, 15, 3, 6, 9, 12};
+    const uint32_t expected_hop2[kNumModes] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 6, 0, 0, 0, 0, 0, 0, 0, 0};
 
     for (uint32_t m = 0U; m < kNumModes; ++m) {
         const auto mode = static_cast<BenchMode>(m);
@@ -63,7 +63,7 @@ int main() {
             }
             ++active_cnt;
             const auto p1 = PrimaryPeers(mode, r);
-            assert(p1.count == expected_primary[m]);
+            assert(p1.count == (IsFanout(mode) && r!=0U ? 0U : expected_primary[m]));
             std::set<uint32_t> uniq;
             for (uint32_t i = 0U; i < p1.count; ++i) {
                 const uint32_t peer = p1.peers[i];
@@ -78,7 +78,8 @@ int main() {
                 const auto rev = PrimaryPeers(mode, peer);
                 bool found = false;
                 for (uint32_t j = 0U; j < rev.count; ++j) if (rev.peers[j] == r) found = true;
-                assert(found);
+                if (IsFanout(mode)) {assert(!found);const auto incoming=IncomingPeers(mode,peer);assert(r==0U && incoming.count==1U && incoming.peers[0]==0U);}
+                else assert(found);
             }
             const auto p2 = Hop2Peers(mode, r);
             assert(p2.count == expected_hop2[m]);
@@ -250,8 +251,8 @@ def test_python_runner_byte_model_and_stats():
     sys.path.insert(0, str(ROOT / "tests/elastic"))
     import run_ep16_urma_topology_bench as runner
 
-    assert len(runner.MODE_SPECS) == 16
-    assert set(runner.SUITES["all"] + runner.SUITES["alltoall"]) == set(runner.MODE_SPECS.keys())
+    assert len(runner.MODE_SPECS) == 20
+    assert set(runner.SUITES["all"] + runner.SUITES["alltoall"] + runner.SUITES["fanout"]) == set(runner.MODE_SPECS.keys())
 
     # Check BS512 Combine 4x4 vs 8x2 byte math matches the test plan.
     b4 = runner.mode_bytes_per_rank("combine_4x4", 512)

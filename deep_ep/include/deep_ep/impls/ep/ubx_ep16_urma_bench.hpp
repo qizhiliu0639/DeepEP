@@ -123,11 +123,13 @@ template <BenchMode kMode, BenchTransport kTransport, uint32_t kUbBytes>
 __aicore__ inline void RunEp16UrmaBench(
     __gm__ uint8_t* sym_base, __gm__ uint64_t* timing_out,
     uint32_t rank, uint32_t bs, uint32_t num_chunks, uint32_t qps_per_peer,
-    uint32_t bytes_override, uint64_t epoch) {
+    uint32_t bytes_override, uint64_t epoch, uint32_t packet_bytes = 0U) {
     static_assert(BenchUb::kTotalBytes <= kUbBytes, "Bench UB exceeds core budget");
     const uint32_t core = AscendC::GetBlockIdx();
     EP_DEVICE_ASSERT(rank < kWorld && core < kCores && bs > 0U && bs <= kMaxBs);
-    EP_DEVICE_ASSERT(num_chunks >= 1U && num_chunks <= kMaxChunks);
+    EP_DEVICE_ASSERT(num_chunks >= 1U && num_chunks <= (IsFanout(kMode) ? kMaxFanoutChunks : kMaxChunks));
+    EP_DEVICE_ASSERT(!IsFanout(kMode) || (qps_per_peer == 1U &&
+        (packet_bytes == 4096U || packet_bytes == 8192U || packet_bytes == 16384U)));
     EP_DEVICE_ASSERT(qps_per_peer >= 1U && qps_per_peer <= kMaxQpsPerPeer);
 
     AscendC::TPipe pipe;
@@ -259,12 +261,15 @@ __aicore__ inline void RunEp16UrmaBench(
             const uint32_t total = PrimaryLinkBytes(kMode, bs, rank, task.peer, bytes_override);
             const ChunkRange qp_slice = SplitBytes(total, task.qp, qps_per_peer);
             for (uint32_t c = 0U; c < num_chunks; ++c) {
-                const ChunkRange cs = SplitBytes(qp_slice.bytes, c, num_chunks);
+                const uint32_t packet_off = c * packet_bytes;
+                const ChunkRange cs = IsFanout(kMode)
+                    ? ChunkRange{packet_off, (qp_slice.bytes-packet_off)<packet_bytes ? qp_slice.bytes-packet_off : packet_bytes}
+                    : SplitBytes(qp_slice.bytes, c, num_chunks);
                 const uint32_t off = qp_slice.offset + cs.offset;
                 const uint64_t dst = is_fm ? Workspace::FmDst(task.peer, rank, off)
                                            : Workspace::ClosDst(rank, off);
                 const uint64_t src = Workspace::kSrcPool + off;
-                const uint64_t sig = Workspace::Hop1Sig(rank, c, task.qp);
+                const uint64_t sig = IsFanout(kMode) ? Workspace::FanoutSig(c,task.qp) : Workspace::Hop1Sig(rank,c,task.qp);
                 IssueChunkAndSignal<kTransport>(
                     sym_base, dst, src, cs.bytes, sig, local_epoch_off, epoch,
                     task.peer, physical_qp, wqe_ub, stage_ub, sig_ub);
@@ -274,10 +279,11 @@ __aicore__ inline void RunEp16UrmaBench(
             }
         }
         if (core == 0U) {
-            const PeerList incoming = PrimaryPeers(kMode, rank);
+            const PeerList incoming = IncomingPeers(kMode, rank);
             for (uint32_t i = 0U; i < incoming.count; ++i) {
                 for (uint32_t qp = 0U; qp < qps_per_peer; ++qp) {
-                    WaitLocalEpoch(sym_base, Workspace::Hop1Sig(incoming.peers[i], num_chunks - 1U, qp), epoch, sig_ub);
+                    WaitLocalEpoch(sym_base, IsFanout(kMode) ? Workspace::FanoutSig(num_chunks-1U,qp) :
+                        Workspace::Hop1Sig(incoming.peers[i],num_chunks-1U,qp),epoch,sig_ub);
                 }
             }
             t_hop1_done = static_cast<uint64_t>(AscendC::GetSystemCycle());

@@ -18,6 +18,7 @@ constexpr uint32_t kHidden = 3584U;
 constexpr uint32_t kRowBytes = kHidden * 2U;  // BF16 = 7168 B (no 32B flag overhead in URMA)
 constexpr uint32_t kMaxBs = 512U;
 constexpr uint32_t kMaxChunks = 16U;
+constexpr uint32_t kMaxFanoutChunks = 1024U;
 constexpr uint32_t kMaxQpsPerPeer = 2U;
 constexpr uint32_t kSignalStride = 128U;  // Cache-line isolated 128B per signal slot
 
@@ -38,9 +39,13 @@ enum class BenchMode : uint32_t {
     AllToAll8 = 13U,
     AllToAll12 = 14U,
     AllToAll16 = 15U,
+    Fanout1 = 16U,
+    Fanout2 = 17U,
+    Fanout3 = 18U,
+    Fanout4 = 19U,
 };
 
-constexpr uint32_t kNumModes = 16U;
+constexpr uint32_t kNumModes = 20U;
 
 enum class BenchTransport : uint32_t {
     Urma = 0U,
@@ -82,8 +87,16 @@ UBX_URMA_BENCH_INLINE constexpr uint32_t ClosStaggerSource(uint32_t rank, uint32
     return ((((rank >> 2U) + 3U - gStep) & 3U) << 2U) | ((rank + 4U - tStep) & 3U);
 }
 
+UBX_URMA_BENCH_INLINE constexpr bool IsFanout(BenchMode mode) {
+    return uint32_t(mode) >= uint32_t(BenchMode::Fanout1) && uint32_t(mode) <= uint32_t(BenchMode::Fanout4);
+}
+UBX_URMA_BENCH_INLINE constexpr uint32_t FanoutLanes(BenchMode mode) {
+    return IsFanout(mode) ? uint32_t(mode) - uint32_t(BenchMode::Fanout1) + 1U : 0U;
+}
+
 UBX_URMA_BENCH_INLINE constexpr bool RankActive(BenchMode mode, uint32_t rank) {
     if (rank >= kWorld) return false;
+    if (IsFanout(mode)) return rank == 0U || (rank >= 4U && (rank & 3U) < FanoutLanes(mode));
     switch (mode) {
         case BenchMode::AllToAll4:
             return rank < 4U;
@@ -115,7 +128,19 @@ struct PeerList {
 UBX_URMA_BENCH_INLINE constexpr PeerList PrimaryPeers(BenchMode mode, uint32_t rank) {
     PeerList list{};
     if (!RankActive(mode, rank)) return list;
+    if (IsFanout(mode)) {
+        if (rank == 0U)
+            for (uint32_t group = 1U; group < 4U; ++group)
+                for (uint32_t lane = 0U; lane < FanoutLanes(mode); ++lane)
+                    list.peers[list.count++] = group * 4U + lane;
+        return list;
+    }
     switch (mode) {
+        case BenchMode::Fanout1:
+        case BenchMode::Fanout2:
+        case BenchMode::Fanout3:
+        case BenchMode::Fanout4:
+            return list;
         case BenchMode::AllToAll4:
         case BenchMode::AllToAll8:
         case BenchMode::AllToAll12:
@@ -182,6 +207,14 @@ UBX_URMA_BENCH_INLINE constexpr PeerList PrimaryPeers(BenchMode mode, uint32_t r
     return list;
 }
 
+// Directional fanout has source-only and receive-only ranks.
+UBX_URMA_BENCH_INLINE constexpr PeerList IncomingPeers(BenchMode mode, uint32_t rank) {
+    if (!IsFanout(mode)) return PrimaryPeers(mode, rank);
+    PeerList list{};
+    if (rank != 0U && RankActive(mode, rank)) list.peers[list.count++] = 0U;
+    return list;
+}
+
 // Hop-2 (Clos) peers for 2-hop Combine models (T2 4x4 and T3 8x2).
 UBX_URMA_BENCH_INLINE constexpr PeerList Hop2Peers(BenchMode mode, uint32_t rank) {
     PeerList list{};
@@ -207,6 +240,7 @@ UBX_URMA_BENCH_INLINE constexpr PeerList Hop2Peers(BenchMode mode, uint32_t rank
 UBX_URMA_BENCH_INLINE constexpr uint32_t PrimaryLinkBytes(
     BenchMode mode, uint32_t bs, uint32_t rank, uint32_t peer, uint32_t bytes_override = 0U) {
     if (bytes_override != 0U) return AlignUp32(bytes_override);
+    if (IsFanout(mode)) return bs * kRowBytes;
     switch (mode) {
         case BenchMode::FmSingle:
         case BenchMode::FmAll3:
@@ -297,6 +331,12 @@ struct Workspace {
         return kEpochSrcBase + uint64_t(core) * kSignalStride;
     }
 
+    // Fanout always has sender0: one1024-slot packet signal bank per lane
+    // fits in unused wave space, disjoint from waves and per-core completion.
+    UBX_URMA_BENCH_INLINE static constexpr uint64_t FanoutSig(uint32_t chunk,uint32_t qp) {
+        return kWaveSigBase + 131072U + (uint64_t(chunk)*kMaxQpsPerPeer+qp)*kSignalStride;
+    }
+
     UBX_URMA_BENCH_INLINE static constexpr uint64_t CoreDone(uint32_t core){
         return kWaveSigBase+65536U+uint64_t(core)*kSignalStride;
     }
@@ -308,6 +348,8 @@ struct Workspace {
 
 static_assert(Workspace::CoreDone(kCores-1U)+32U<=Workspace::kTotalBytes);
 static_assert(Workspace::WaveSig(11U,1U)+32U<=Workspace::CoreDone(0U));
+static_assert(Workspace::FanoutSig(kMaxFanoutChunks-1U,1U)+32U <= Workspace::kTotalBytes);
+static_assert(Workspace::CoreDone(kCores-1U)+32U <= Workspace::FanoutSig(0U,0U));
 static_assert(Workspace::kTotalBytes <= (192ULL << 20U), "Bench workspace fits comfortably within 256 MiB");
 static_assert(PrimaryLinkBytes(BenchMode::Combine8x2, 512U, 0U, 2U) <= Workspace::kMaxFmLinkBytes);
 static_assert(PrimaryLinkBytes(BenchMode::Clos16AllConcurrent, 512U, 0U, 4U) <= Workspace::kMaxClosLinkBytes);

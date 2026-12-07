@@ -890,7 +890,7 @@ void bind_low_latency(py::module_& module)
     module.def(
         "run_ep16_urma_bench",
         [require_urma_bench](Session& session, py::object timing_tensor, int mode, int transport, int bs, int num_chunks,
-           int qps_per_peer, int bytes_override, uint64_t epoch, uintptr_t stream_address) {
+           int qps_per_peer, int bytes_override, uint64_t epoch, uintptr_t stream_address, uint32_t packet_bytes) {
             require_urma_bench(session);
             namespace b = deep_ep::ubx_ep16_urma_bench;
             if (session.world() != int(b::kWorld))
@@ -915,10 +915,10 @@ void bind_low_latency(py::module_& module)
             deep_ep::launch_ep16_urma_bench(
                 sym_base, timing_ptr, uint32_t(mode), uint32_t(transport), uint32_t(session.rank()),
                 uint32_t(bs), uint32_t(num_chunks), uint32_t(qps_per_peer), uint32_t(bytes_override),
-                epoch, cores, ub_bytes, reinterpret_cast<void*>(stream_address));
+                epoch, cores, ub_bytes, reinterpret_cast<void*>(stream_address),packet_bytes);
         },
         py::arg("session"), py::arg("timing_out"), py::arg("mode"), py::arg("transport"), py::arg("bs"),
         py::arg("num_chunks"), py::arg("qps_per_peer"), py::arg("bytes_override"), py::arg("epoch"),
-        py::arg("stream"));
+        py::arg("stream"),py::arg("packet_bytes")=0U);
 }
 }  // namespace deepep
