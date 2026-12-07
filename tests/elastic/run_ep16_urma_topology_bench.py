@@ -41,9 +41,14 @@ MODE_SPECS = {
     "clos_16_staggered": (9, "T1h", "Clos 16-card all-12 staggered (1-to-1 waves)"),
     "combine_4x4": (10, "T2", "Combine 4x4 2-hop chunk-pipelined (FM 3-link -> Clos 12)"),
     "combine_8x2": (11, "T3", "Combine 8x2 A/B-plane 2-hop chunk-pipelined (FM xor2 -> Clos 6)"),
+    "alltoall_4": (12, "A2A4", "Ranks0..3, all3 peers including FM"),
+    "alltoall_8": (13, "A2A8", "Ranks0..7, all7 peers including FM+Clos"),
+    "alltoall_12": (14, "A2A12", "Ranks0..11, all11 peers including FM+Clos"),
+    "alltoall_16": (15, "A2A16", "Ranks0..15, all15 peers including FM+Clos"),
 }
 
 SUITES = {
+    "alltoall": ["alltoall_4", "alltoall_8", "alltoall_12", "alltoall_16"],
     "t0": ["fm_single", "fm_all3"],
     "t1": [
         "clos_4",
@@ -107,6 +112,11 @@ def mode_bytes_per_rank(mode_name: str, bs: int, bytes_override: int = 0) -> dic
             "total_bytes": xor2 + 2 * other + 6 * clos_link,
             "bottleneck_fm_bytes": xor2,
         }
+    if mode_name.startswith("alltoall_"):
+        n = int(mode_name.rsplit("_", 1)[1])
+        link = align32(bytes_override) if bytes_override else align32((bs * ROW_BYTES) // 2)
+        return {"fm_bytes": 3 * link, "clos_bytes": (n - 4) * link,
+                "total_bytes": (n - 1) * link, "bottleneck_fm_bytes": link}
     peer_counts = {
         "clos_4": 3,
         "clos_8_sameplane": 6,
@@ -166,6 +176,9 @@ def summarize_ranks(per_rank_samples_us: list[list[float]], byte_info: dict[str,
 
 
 def expected_owner_count(mode_name: str, rank: int, qps: int) -> int:
+    if mode_name.startswith("alltoall_"):
+        n = int(mode_name.rsplit("_", 1)[1])
+        return (n - 1) * qps if rank < n else 0
     if mode_name == "clos_4" and rank % 4 != 0:
         return 0
     if mode_name == "clos_8_sameplane" and rank & 2:
@@ -245,6 +258,10 @@ def validate_args(args: argparse.Namespace) -> argparse.Namespace:
     limit = (16 if all(m in ("fm_single", "fm_all3") for m in args.mode_list) else 4) << 20
     if args.bytes_override < 0 or align32(args.bytes_override) > limit:
         raise ValueError("bytes_override exceeds a selected mode's receive slot")
+    if getattr(args,"clock_align",False) and (
+            args.clock_align_lead_us < 100000 or args.clock_align_interval_us < 100 or
+            args.clock_align_max_pair_error_ns <= 0 or args.clock_align_max_start_skew_ns <= 0):
+        raise ValueError("Invalid clock alignment lead/interval/error limit")
     return args
 
 
@@ -271,6 +288,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--workspace-mib", type=int, default=256)
     p.add_argument("--use-1g-huge-pages", action="store_true")
+    p.add_argument("--clock-align", action="store_true", help="Reuse repository clock model and graph wait table")
+    p.add_argument("--clock-align-lead-us", type=int, default=2000000)
+    p.add_argument("--clock-align-interval-us", type=int, default=2000)
+    p.add_argument("--clock-align-max-pair-error-ns", type=int, default=5000)
+    p.add_argument("--clock-align-max-start-skew-ns", type=int, default=10000)
     p.add_argument("--endpoint", default="", help="SHMEM bootstrap tcp://ip:port (defaults to tcp://MASTER_ADDR:29600)")
     p.add_argument("--output", default="", help="Optional JSON output path (rank 0)")
     return validate_args(p.parse_args())
@@ -310,6 +332,7 @@ def main() -> None:
         "warmup": args.warmup, "iters": args.iters, "cycles_per_us": cycles_per_us,
         "cycle_frequency_source": "native.low_latency_clock_cycles_per_second",
         "timing_scope": "traffic_dependency_model_not_numeric_combine",
+        "alignment_protocol": "repository-clock-model-graph-wait" if getattr(args,"clock_align",False) else "host_barrier_only",
         "event_scope": "diagnostic_launch_envelope_not_isolated_kernel",
         "results": [],
     }
@@ -400,18 +423,34 @@ def main() -> None:
                             run()
                             torch.npu.synchronize()
                         samples, envelopes, raw_cycles, active_flags = [], [], [], []
-                        for _ in range(args.iters):
-                            runtime.barrier()
-                            ev_s.record(stream)
-                            run()
-                            ev_e.record(stream)
-                            torch.npu.synchronize()
-                            vals = [int(v) for v in timing.cpu().tolist()]
-                            raw_cycles.append(vals)
-                            active_flags.append(vals[3])
-                            if vals[3] == 1:
-                                samples.append((vals[2] - vals[0]) / cycles_per_us)
-                                envelopes.append(ev_s.elapsed_time(ev_e) * 1000.0)
+                        alignment = None
+                        if getattr(args, "clock_align", False):
+                            from ep16_urma_clock import sample_aligned
+                            raw_cycles, alignment, epoch = sample_aligned(native,runtime,stream,
+                                mode_id,tid,bs,num_chunks,qps,args.bytes_override,epoch,args,rank,gather)
+                            all_alignment = gather(alignment)
+                            if any(alignment["errors"]):
+                                if rank == 0:
+                                    report["alignment_failure"] = dict(case=current_case,ranks=all_alignment)
+                                    save()
+                                raise RuntimeError("Clock alignment failed; inspect saved per-rank evidence")
+                            for vals in raw_cycles:
+                                active_flags.append(vals[3])
+                                if vals[3] == 1:
+                                    samples.append((vals[2]-vals[0])/cycles_per_us)
+                        else:
+                            for _ in range(args.iters):
+                                runtime.barrier()
+                                ev_s.record(stream)
+                                run()
+                                ev_e.record(stream)
+                                torch.npu.synchronize()
+                                vals = [int(v) for v in timing.cpu().tolist()]
+                                raw_cycles.append(vals)
+                                active_flags.append(vals[3])
+                                if vals[3] == 1:
+                                    samples.append((vals[2] - vals[0]) / cycles_per_us)
+                                    envelopes.append(ev_s.elapsed_time(ev_e) * 1000.0)
                         last_validation = checked_payload("after_samples")
                         all_cycles, all_events = gather(samples), gather(envelopes)
                         all_raw, all_active = gather(raw_cycles), gather(active_flags)
@@ -429,7 +468,8 @@ def main() -> None:
                                 bytes_override=args.bytes_override,
                                 timing_scope=report["timing_scope"], event_scope=report["event_scope"],
                                 cycle_metrics=summarize_ranks(all_cycles, byte_info),
-                                event_metrics=summarize_ranks(all_events, byte_info),
+                                event_metrics=None if alignment is not None else summarize_ranks(all_events, byte_info),
+                                clock_alignment_ranks=all_alignment if alignment is not None else None,
                                 per_rank_cycles_us=all_cycles, per_rank_event_us=all_events,
                                 per_rank_raw_cycles=all_raw, per_rank_active=all_active,
                                 ownership_ranks=ownership, first_validation_ranks=first_validation,

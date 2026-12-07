@@ -49,9 +49,9 @@ int main() {
     }
 
     // 2. Verify active-rank counts, zero FM leakage in Clos modes, symmetry, and One-Owner QPs.
-    const uint32_t expected_active[kNumModes] = {16, 16, 4, 8, 8, 12, 16, 16, 16, 16, 16, 16};
-    const uint32_t expected_primary[kNumModes] = {1, 3, 3, 6, 4, 8, 6, 6, 12, 12, 3, 3};
-    const uint32_t expected_hop2[kNumModes] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 6};
+    const uint32_t expected_active[kNumModes] = {16, 16, 4, 8, 8, 12, 16, 16, 16, 16, 16, 16, 4, 8, 12, 16};
+    const uint32_t expected_primary[kNumModes] = {1, 3, 3, 6, 4, 8, 6, 6, 12, 12, 3, 3, 3, 7, 11, 15};
+    const uint32_t expected_hop2[kNumModes] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 6, 0, 0, 0, 0};
 
     for (uint32_t m = 0U; m < kNumModes; ++m) {
         const auto mode = static_cast<BenchMode>(m);
@@ -234,6 +234,8 @@ int main() {
     uint8_t sym[64]{};
     uint64_t timing[4]{};
     // Instantiate representative 1-hop FM, Clos, Staggered, and 2-hop Combine modes for URMA & MTE.
+    RunEp16UrmaBench<BenchMode::AllToAll12, BenchTransport::Urma, 192U * 1024U>(sym, timing, 0U, 128U, 1U, 1U, 0U, 1ULL);
+    RunEp16UrmaBench<BenchMode::AllToAll16, BenchTransport::Mte, 192U * 1024U>(sym, timing, 0U, 128U, 1U, 1U, 0U, 1ULL);
     RunEp16UrmaBench<BenchMode::FmAll3, BenchTransport::Urma, 192U * 1024U>(sym, timing, 0U, 128U, 1U, 1U, 0U, 1ULL);
     RunEp16UrmaBench<BenchMode::Clos16AllConcurrent, BenchTransport::Mte, 192U * 1024U>(sym, timing, 0U, 128U, 1U, 1U, 0U, 1ULL);
     RunEp16UrmaBench<BenchMode::Clos16AllStaggered, BenchTransport::Urma, 192U * 1024U>(sym, timing, 0U, 128U, 1U, 2U, 0U, 1ULL);
@@ -248,8 +250,8 @@ def test_python_runner_byte_model_and_stats():
     sys.path.insert(0, str(ROOT / "tests/elastic"))
     import run_ep16_urma_topology_bench as runner
 
-    assert len(runner.MODE_SPECS) == 12
-    assert set(runner.SUITES["all"]) == set(runner.MODE_SPECS.keys())
+    assert len(runner.MODE_SPECS) == 16
+    assert set(runner.SUITES["all"] + runner.SUITES["alltoall"]) == set(runner.MODE_SPECS.keys())
 
     # Check BS512 Combine 4x4 vs 8x2 byte math matches the test plan.
     b4 = runner.mode_bytes_per_rank("combine_4x4", 512)

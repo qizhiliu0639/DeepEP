@@ -772,6 +772,51 @@ void bind_low_latency(py::module_& module)
            session.capacity()<b::Workspace::kTotalBytes)
             throw std::invalid_argument("EP16 benchmark requires an isolated UDMA Runtime and >=132 MiB workspace");
     };
+    // Benchmark-only adapters reuse the existing MTE four-timestamp kernel
+    // and graph wait launcher. No LL/RDMA queue is created or borrowed.
+    module.def("ep16_urma_bench_clock_args", [require_urma_bench](Session& session) {
+        require_urma_bench(session);
+        constexpr uint64_t bias = deep_ep::ubx_ep16_urma_bench::Workspace::kTotalBytes;
+        if (session.capacity() < bias + deepep::clock_alignment::kRegionEnd)
+            throw std::invalid_argument("Benchmark clock controls require workspace beyond payload regions");
+        deep_ep::CommArgs args{};
+        args.rank = session.rank(); args.rankSize = session.world();
+        args.localRank = session.rank(); args.localRankSize = session.world();
+        args.reserved0 = deep_ep::ubx_ep16_urma_bench::kWorld;
+        args.peerMemBytes = session.capacity() - bias;
+        args.fftsVal = shmemx_get_ffts_config();
+        for (int peer = 0; peer < session.world(); ++peer)
+            args.peerMems[peer] = peer_buffer_base(session, peer) + bias;
+        return bytes(args);
+    });
+    module.def("ep16_urma_bench_clock_sync", [require_urma_bench](Session& session,
+        py::object comm_args, py::object samples, uint32_t count, uint32_t warmup,
+        uint64_t magic, uint64_t timeout, uintptr_t stream) {
+        require_urma_bench(session);
+        if (!stream || !magic || !timeout || count < 8U || count > clock_alignment::kMaxSamples ||
+            warmup > clock_alignment::kMaxWarmupSamples)
+            throw std::invalid_argument("Invalid benchmark clock calibration dimensions");
+        require_npu(comm_args, "comm_args"); require_npu(samples, "clock_samples");
+        auto* comm = tensor(comm_args, {sizeof(deep_ep::CommArgs)}, "uint8");
+        auto* out = tensor(samples, {count, clock_alignment::kSampleWords}, "int64");
+        py::gil_scoped_release release;
+        deepep_clock_sync_kernel_do(reinterpret_cast<void*>(stream),comm,out,count,warmup,magic,timeout);
+    });
+    module.def("ep16_urma_bench_clock_wait", [require_urma_bench](Session& session,
+        py::object deadlines, int64_t count, int64_t index, py::object records,
+        int64_t batch, uintptr_t stream) {
+        require_urma_bench(session);
+        if (!stream || count <= 0 || count > INT32_MAX || index < 0 || index >= count)
+            throw std::invalid_argument("Invalid benchmark clock wait dimensions");
+        const auto cores = pin_session_cores(session);
+        require_npu(deadlines,"deadlines"); require_npu(records,"wait_records");
+        auto* table = tensor(deadlines,{count},"int64");
+        auto* out = tensor(records,{count,int64_t(cores),int64_t(deep_ep::kClockWaitRecordStrideWords)},"int64");
+        if (reinterpret_cast<uintptr_t>(out) % deep_ep::kClockWaitRecordAlignmentBytes)
+            throw std::invalid_argument("Benchmark clock records require128B alignment");
+        py::gil_scoped_release release;
+        deep_ep::launch_clock_wait_table(cores,reinterpret_cast<void*>(stream),table,index,out,batch,true);
+    });
     module.def("prepare_ep16_urma_bench_buffers",[require_urma_bench](Session& session,uint32_t seed) {
         require_urma_bench(session);
         auto* base=static_cast<uint8_t*>(session.workspace());

@@ -34,9 +34,13 @@ enum class BenchMode : uint32_t {
     Clos16AllStaggered = 9U,   // T1h: {0..15} -> 12 Clos peers in 1-to-1 (gStep,tStep) bijection waves
     Combine4x4 = 10U,          // T2:  2-hop chunk-pipelined 4x4 Combine (FM 3-link -> Clos 12-peer)
     Combine8x2 = 11U,          // T3:  2-hop chunk-pipelined 8x2 A/B-plane Combine (FM xor2 -> Clos 6-peer)
+    AllToAll4 = 12U,
+    AllToAll8 = 13U,
+    AllToAll12 = 14U,
+    AllToAll16 = 15U,
 };
 
-constexpr uint32_t kNumModes = 12U;
+constexpr uint32_t kNumModes = 16U;
 
 enum class BenchTransport : uint32_t {
     Urma = 0U,
@@ -81,6 +85,14 @@ UBX_URMA_BENCH_INLINE constexpr uint32_t ClosStaggerSource(uint32_t rank, uint32
 UBX_URMA_BENCH_INLINE constexpr bool RankActive(BenchMode mode, uint32_t rank) {
     if (rank >= kWorld) return false;
     switch (mode) {
+        case BenchMode::AllToAll4:
+            return rank < 4U;
+        case BenchMode::AllToAll8:
+            return rank < 8U;
+        case BenchMode::AllToAll12:
+            return rank < 12U;
+        case BenchMode::AllToAll16:
+            return true;
         case BenchMode::Clos4:
             return (rank & 3U) == 0U;  // {0, 4, 8, 12}
         case BenchMode::Clos8SamePlane:
@@ -96,7 +108,7 @@ UBX_URMA_BENCH_INLINE constexpr bool RankActive(BenchMode mode, uint32_t rank) {
 
 struct PeerList {
     uint32_t count = 0U;
-    uint32_t peers[12] = {};
+    uint32_t peers[15] = {};
 };
 
 // Hop-1 (or single-hop) peers sent by `rank`.
@@ -104,6 +116,17 @@ UBX_URMA_BENCH_INLINE constexpr PeerList PrimaryPeers(BenchMode mode, uint32_t r
     PeerList list{};
     if (!RankActive(mode, rank)) return list;
     switch (mode) {
+        case BenchMode::AllToAll4:
+        case BenchMode::AllToAll8:
+        case BenchMode::AllToAll12:
+        case BenchMode::AllToAll16: {
+            const uint32_t n = mode == BenchMode::AllToAll4 ? 4U :
+                               mode == BenchMode::AllToAll8 ? 8U :
+                               mode == BenchMode::AllToAll12 ? 12U : 16U;
+            for (uint32_t peer = 0U; peer < n; ++peer)
+                if (peer != rank) list.peers[list.count++] = peer;
+            return list;
+        }
         case BenchMode::FmSingle:
             list.peers[list.count++] = rank ^ 2U;
             return list;

@@ -26,7 +26,7 @@ int main(){
  assert(memory[Workspace::kSrcPool+100]==PatternByte(seed,rank,100));
  assert(memory[Workspace::kEpochSrcBase]==0 && memory[Workspace::kFmDstBase]==kReceivePoison);
  auto copy_pattern=[&](uint64_t base,uint32_t bytes,uint32_t sender){for(uint32_t i=0;i<bytes;++i)memory[base+i]=PatternByte(seed,sender,i);};
- for(auto mode:{BenchMode::FmSingle,BenchMode::FmAll3,BenchMode::Clos4,BenchMode::Combine4x4,BenchMode::Combine8x2}){
+ for(auto mode:{BenchMode::FmSingle,BenchMode::FmAll3,BenchMode::Clos4,BenchMode::Combine4x4,BenchMode::Combine8x2,BenchMode::AllToAll4,BenchMode::AllToAll8,BenchMode::AllToAll12,BenchMode::AllToAll16}){
   fill(Workspace::kFmDstBase,Workspace::kHop1SigBase-Workspace::kFmDstBase,kReceivePoison);
   const auto p=PrimaryPeers(mode,rank),h=Hop2Peers(mode,rank);
   const bool fm=mode==BenchMode::FmSingle || mode==BenchMode::FmAll3 || mode==BenchMode::Combine4x4 || mode==BenchMode::Combine8x2;

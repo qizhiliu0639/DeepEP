@@ -32,7 +32,7 @@ inline void launch_ep16_urma_bench(
     if (sym_base == nullptr || stream == nullptr)
         throw std::invalid_argument("EP16 URMA bench requires valid symmetric workspace and stream");
     if (mode >= b::kNumModes)
-        throw std::invalid_argument("EP16 URMA bench mode must be 0..11");
+        throw std::invalid_argument("EP16 URMA bench mode must be 0..15");
     if (transport > 1U)
         throw std::invalid_argument("EP16 URMA bench transport must be 0 (URMA) or 1 (MTE)");
     if (rank >= b::kWorld || cores != b::kCores)

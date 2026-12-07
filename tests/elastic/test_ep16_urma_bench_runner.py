@@ -68,6 +68,7 @@ def test_mode_activity_counts_and_statistics():
         assert max(counts)<=30
         if mode=='clos_4':assert sum(x>0 for x in counts)==4
         elif mode.startswith('clos_8'):assert sum(x>0 for x in counts)==8
+        elif mode.startswith('alltoall_'):assert sum(x>0 for x in counts)==int(mode.rsplit('_',1)[1])
         elif mode=='clos_12':assert sum(x>0 for x in counts)==12
         else:assert all(x>0 for x in counts)
     samples=[[float(r+1)]*50 for r in range(16)]
