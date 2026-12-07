@@ -5,7 +5,9 @@ import subprocess
 import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
-def test_receiver_flag_credit_weights_and_helpers(tmp_path):
+@pytest.mark.parametrize("early_clear",[0,1])
+@pytest.mark.parametrize("clear_first",[0,1])
+def test_receiver_flag_credit_weights_and_helpers(tmp_path,early_clear,clear_first):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
@@ -53,7 +55,14 @@ template<int P>void PipeBarrier(){vec.drain(vec.issued);}
 template<class T>void Duplicate(LocalTensor<T>d,T v,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,v);});}
 inline unsigned payloadLoads=0,maxPendingLoads=0;
 inline std::function<void(uint8_t*)> afterFlagRead;
-inline void DataCopy(LocalTensor<uint8_t>d,GlobalTensor s,DataCopyParams p){if(p.len==15)++payloadLoads;m2.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);if(p.n==120 && afterFlagRead)afterFlagRead(s.p);});if(m2.issued-m2.done>maxPendingLoads)maxPendingLoads=m2.issued-m2.done;}
+inline void DataCopy(LocalTensor<uint8_t>d,GlobalTensor s,DataCopyParams p){if(p.len==15){
+ ++payloadLoads;
+ if(DEEPEP_TEST_CLEAR_FIRST){
+  m3.drain(m3.issued);
+  if(DEEPEP_UBX_EP16_DIRECT_EARLY_CLEAR)
+   for(unsigned f=0;f<15;++f)for(unsigned j=0;j<32;++j)assert(s.p[f*512+480+j]==0);
+ }
+}m2.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);if(p.n==120 && afterFlagRead)afterFlagRead(s.p);});if(m2.issued-m2.done>maxPendingLoads)maxPendingLoads=m2.issued-m2.done;}
 inline void DataCopy(GlobalTensor d,LocalTensor<uint8_t>s,DataCopyParams p){m3.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);});}
 inline void ReduceSum(LocalTensor<float>d,LocalTensor<float>s,LocalTensor<float>,unsigned mask,unsigned repeat,unsigned stride){assert(mask==64&&repeat==15&&stride==8);vec.add([=]{float v=0;for(unsigned i=0;i<960;++i)v+=s.GetValue(i);d.SetValue(0,v);});}
 inline void Cast(LocalTensor<float>d,LocalTensor<bfloat16_t>s,RoundMode,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,fp(s.GetValue(i)));});}
@@ -64,6 +73,7 @@ inline void Add(LocalTensor<float>d,LocalTensor<float>a,LocalTensor<float>b,unsi
 struct Pipe{template<AscendC::HardEvent E>int AllocEventID(){for(int i=0;i<7;++i)if(!AscendC::allocated[int(E)][i]){AscendC::allocated[int(E)][i]=true;return i;}assert(false);return -1;}template<AscendC::HardEvent E>void ReleaseEventID(int i){assert(AscendC::allocated[int(E)][i]&&!AscendC::flags[int(E)][i]);AscendC::allocated[int(E)][i]=false;}};
 inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
 namespace deep_ep::ubx_combine_ep16::direct {
+constexpr bool kEarlyClear=DEEPEP_UBX_EP16_DIRECT_EARLY_CLEAR!=0;
 constexpr unsigned kMaxBs=128,kLanes=6,kTopK=8,kHidden=3584,kRawDataBytes=7168,kInputStride=7424,kFlagBlocks=120,kFlagWords=960,kNoToken=UINT32_MAX;
 struct RecvLayout{static constexpr unsigned plans=0,weights=512,pending=4608,flags=5120,sum=9216,work=9472,zero=11520,acc=15360,cast=29696,product=44032,input=58368,output=input+6*7424,readyFrame=output+2*7168,scratch=readyFrame+4096,bytes=scratch+512;};
 struct SendLayout{static constexpr unsigned scratch=130000;};
@@ -161,5 +171,5 @@ int main(){
 }
 '''
     src=tmp_path/'recv.cpp';src.write_text(code);exe=tmp_path/'recv'
-    subprocess.run([compiler,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_EARLY_CLEAR='+str(early_clear),'-DDEEPEP_TEST_CLEAR_FIRST='+str(clear_first),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

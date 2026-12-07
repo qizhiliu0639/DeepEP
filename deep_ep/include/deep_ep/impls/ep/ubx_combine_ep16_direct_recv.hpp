@@ -53,6 +53,10 @@ public:
         return w_[RecvLayout::sum].ReinterpretCast<float>().GetValue(0U)==float(Popcount8(valid)*120U);
     }
     __aicore__ inline void Reduce(uint32_t token){
+        // Caller has observed all flags and retired this token from pending.
+        // Clear touches only the 32-byte trailers; Issue reads payload blocks.
+        // Bank credit is still withheld until the next local kernel entry.
+        if constexpr(kEarlyClear)Clear(token);
         using L=RecvLayout;
         const uint32_t valid=Valid(token);
         uint32_t keys[kTopK],count=0U;
@@ -88,7 +92,7 @@ public:
         sync::Sync<AscendC::HardEvent::V_MTE3>();
         Store(uint64_t(ctx_.y_out)+uint64_t(token)*kRawDataBytes,output,kRawDataBytes);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[out]);
-        Clear(token);
+        if constexpr(!kEarlyClear)Clear(token);
     }
     __aicore__ inline void Respond(uint32_t helper,uint32_t token){
         using L=RecvLayout;
@@ -155,8 +159,13 @@ __aicore__ inline void RunReceive(const Context& ctx,const Bank& bank,AscendC::L
         }
         const uint32_t token=pending.GetValue(scan);
         if(recv.Ready(token)){
+            if constexpr(kEarlyClear){
+                pending.SetValue(scan,pending.GetValue(left-1U));--left;
+            }
             recv.Reduce(token);
-            pending.SetValue(scan,pending.GetValue(left-1U));--left;
+            if constexpr(!kEarlyClear){
+                pending.SetValue(scan,pending.GetValue(left-1U));--left;
+            }
         }else ++scan;
         if(scan>=left)scan=0U;
     }
