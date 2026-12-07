@@ -5,7 +5,8 @@ import subprocess
 import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
-def test_receiver_flag_credit_weights_and_helpers(tmp_path):
+@pytest.mark.parametrize("fused_exit",[0,1])
+def test_receiver_flag_credit_weights_and_helpers(tmp_path,fused_exit):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
@@ -64,6 +65,7 @@ inline void Add(LocalTensor<float>d,LocalTensor<float>a,LocalTensor<float>b,unsi
 struct Pipe{template<AscendC::HardEvent E>int AllocEventID(){for(int i=0;i<7;++i)if(!AscendC::allocated[int(E)][i]){AscendC::allocated[int(E)][i]=true;return i;}assert(false);return -1;}template<AscendC::HardEvent E>void ReleaseEventID(int i){assert(AscendC::allocated[int(E)][i]&&!AscendC::flags[int(E)][i]);AscendC::allocated[int(E)][i]=false;}};
 inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
 namespace deep_ep::ubx_combine_ep16::direct {
+constexpr bool kFusedExit=DEEPEP_UBX_EP16_DIRECT_FUSED_EXIT!=0;
 constexpr unsigned kMaxBs=128,kLanes=6,kTopK=8,kHidden=3584,kRawDataBytes=7168,kInputStride=7424,kFlagBlocks=120,kFlagWords=960,kNoToken=UINT32_MAX;
 struct RecvLayout{static constexpr unsigned plans=0,weights=512,pending=4608,flags=5120,sum=9216,work=9472,zero=11520,acc=15360,cast=29696,product=44032,input=58368,output=input+6*7424,readyFrame=output+2*7168,scratch=readyFrame+4096,bytes=scratch+512;};
 struct SendLayout{static constexpr unsigned scratch=130000;};
@@ -73,6 +75,7 @@ inline WorkRange SplitRange(unsigned n,unsigned c,unsigned p){return {n*c/p,n*(c
 inline unsigned Popcount8(unsigned v){return __builtin_popcount(v&255);}
 struct Bank{uint64_t Raw(unsigned t,unsigned k)const{return (uint64_t(t)*8+k)*7680;}uint64_t Credit(unsigned t,unsigned source=0)const{return 128ULL*8*7680+(source*128+t)*32;}};
 inline uint64_t Request(unsigned i){return 128ULL*8*7680+4096+i*512;}
+inline uint64_t State(unsigned i){return Request(64)+i*512;}
 inline uint64_t Response(unsigned i){return Request(i)+32;}
 inline uint64_t Assignment(unsigned i){return Request(i)+64;}
 inline AscendC::GlobalTensor Input(uint64_t a){return {reinterpret_cast<uint8_t*>(a)};}
@@ -155,11 +158,22 @@ int main(){
  auto five=std::find(publications.begin()+publicationStart,publications.end(),uint64_t(out.data())+5*7168);
  auto four=std::find(publications.begin()+publicationStart,publications.end(),uint64_t(out.data())+4*7168);
  assert(five<four && four!=publications.end() && flagReads>=2);
+ // An owning receiver publishes generation only after its payload output and clears.
+ ctx.bs=32;ctx.send_cores=24;ctx.recv_cores=32;ctx.core=24;plans[0]=1;fill(0,0);
+ const auto mark=publications.size();RunReceive(ctx,bank,{ub.data()+32},0);
+ auto state=uint64_t(base)+State(ctx.core);
+ if(kFusedExit){
+  assert(publications.back()==state);
+  for(unsigned j=0;j<8;++j){uint32_t g;std::memcpy(&g,reinterpret_cast<void*>(state+j*4),4);assert(g==ctx.generation);}
+  auto output=std::find(publications.begin()+mark,publications.end(),uint64_t(out.data()));
+  auto publish=std::find(publications.begin()+mark,publications.end(),state);assert(output<publish);
+  for(unsigned k=0;k<8;++k)for(unsigned f=0;f<15;++f)for(unsigned j=0;j<32;++j)assert(base[bank.Raw(0,k)+f*512+480+j]==0);
+ }else assert(std::find(publications.begin()+mark,publications.end(),state)==publications.end());
  for(unsigned j=0;j<32;++j)assert(ub[j]==0xA5&&ub[ub.size()-1-j]==0xA5);
  assert(m2.tasks.empty()&&m3.tasks.empty()&&vec.tasks.empty());
  for(unsigned e=0;e<10;++e)for(unsigned i=0;i<8;++i)assert(!AscendC::flags[e][i]&&!AscendC::allocated[e][i]);
 }
 '''
     src=tmp_path/'recv.cpp';src.write_text(code);exe=tmp_path/'recv'
-    subprocess.run([compiler,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_FUSED_EXIT='+str(fused_exit),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

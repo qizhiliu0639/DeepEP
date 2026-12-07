@@ -12,7 +12,12 @@
 #ifndef DEEPEP_UBX_EP16_DIRECT_FLAT_SEND
 #define DEEPEP_UBX_EP16_DIRECT_FLAT_SEND 0
 #endif
+#ifndef DEEPEP_UBX_EP16_DIRECT_FUSED_EXIT
+#define DEEPEP_UBX_EP16_DIRECT_FUSED_EXIT 0
+#endif
 namespace deep_ep::ubx_combine_ep16::direct {
+static_assert(DEEPEP_UBX_EP16_DIRECT_FUSED_EXIT==0 || DEEPEP_UBX_EP16_DIRECT_FUSED_EXIT==1);
+constexpr bool kFusedExit=DEEPEP_UBX_EP16_DIRECT_FUSED_EXIT!=0;
 constexpr uint32_t kLanes=6U;
 static_assert(DEEPEP_UBX_EP16_DIRECT_FLAT_SEND<=1);
 constexpr bool kFlatSend=DEEPEP_UBX_EP16_DIRECT_FLAT_SEND!=0;

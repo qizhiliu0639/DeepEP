@@ -19,7 +19,7 @@ public:
         Read(uint64_t(ctx_.source_plan),w_[L::plans],ctx_.bs*4U);
         Read(uint64_t(ctx_.source_weights),w_[L::weights],ctx_.bs*32U);
         AscendC::Duplicate(w_[L::zero].ReinterpretCast<float>(),0.0f,kFlagWords);
-        AscendC::Duplicate(w_[L::readyFrame].ReinterpretCast<uint32_t>(),ctx_.generation,kMaxBs*8U);
+        AscendC::Duplicate(w_[L::readyFrame].ReinterpretCast<uint32_t>(),ctx_.generation,kFusedExit?8U:kMaxBs*8U);
         sync::Sync<AscendC::HardEvent::V_MTE3>();
         for(uint32_t lane=0U;lane<kLanes;++lane){
             inputFree_[lane]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
@@ -103,7 +103,7 @@ public:
         Read(ctx_.peer_bases[ctx_.rank]+Request(helper),w_[RecvLayout::scratch+32U],32U);
         return StampIs(w_[RecvLayout::scratch+32U],ctx_.generation);
     }
-    __aicore__ inline void Finish(){
+    __aicore__ inline void Finish(bool publishState=false){
         for(uint32_t lane=0U;lane<kLanes;++lane){
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
@@ -115,6 +115,11 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputFree_[lane]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(outputFree_[lane]);
         }
+        // Init's V_MTE3 already ordered this immutable generation frame.
+        // Same-pipe MTE3 order puts state after every output and flag clear.
+        if constexpr(kFusedExit){
+            if(publishState)Store(ctx_.peer_bases[ctx_.rank]+State(ctx_.core),w_[RecvLayout::readyFrame],32U);
+        }else (void)publishState;
         sync::Sync<AscendC::HardEvent::MTE3_S>();
     }
 private:
@@ -163,7 +168,7 @@ __aicore__ inline void RunReceive(const Context& ctx,const Bank& bank,AscendC::L
     // Publish DONE even without a request: a late helper must never wait for
     // an owner that already exited. A real assignment is never overwritten.
     if(allow_help && ordinal<ctx.send_cores && !responded)recv.Respond(ordinal,kNoToken);
-    recv.Finish();
+    recv.Finish(true);
 }
 
 __aicore__ inline void RunHelp(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t> w){

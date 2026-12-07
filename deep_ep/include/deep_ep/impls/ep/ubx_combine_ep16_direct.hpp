@@ -31,6 +31,9 @@ __aicore__ inline void RunDirect(
     PublishPreviousBank(ctx,w);
     if(core.index<kSendCores){RunSend(ctx,bank,w);RunHelp(ctx,bank,w);}
     else RunReceive(ctx,bank,w,core.index-kSendCores);
+    // The owning Receiver publishes its state in its existing final drain.
+    // Send/helper cores retain the original final state write.
+    if constexpr(kFusedExit){if(core.index>=kSendCores)return;}
     // No core/rank join. Business sends, outputs and clears are drained.
     // Final Write also drains this core's posted entry release before exit.
     // The next local launch is ordered after every core of this kernel exits.
