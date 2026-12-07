@@ -66,12 +66,13 @@ public:
     }
     void pin_combine_ep16_path(uint32_t path, uint32_t send_cores) {
         check_context();
-        if(path>3U || (path==0U && send_cores!=0U) ||
+        if(path>4U || (path==0U && send_cores!=0U) ||
            (path==1U && send_cores!=24U && send_cores!=28U) ||
            (path==2U && send_cores!=18U && send_cores!=20U && send_cores!=22U) ||
-           (path==3U && send_cores!=20U && send_cores!=21U && send_cores!=22U))
+           (path==3U && send_cores!=20U && send_cores!=21U && send_cores!=22U) ||
+           (path==4U && send_cores!=16U))
             throw std::invalid_argument("Invalid EP16 Combine path/core configuration");
-        const uint32_t config=path==0U?0U:(path==3U?(0x200U|send_cores):(path==2U?(0x100U|send_cores):send_cores));
+        const uint32_t config=path==0U?0U:(path==4U?(0x300U|send_cores):(path==3U?(0x200U|send_cores):(path==2U?(0x100U|send_cores):send_cores)));
         if(combine_ep16_path_!=UINT32_MAX && combine_ep16_path_!=config)
             throw std::runtime_error("EP16 Combine path or core split changed; recreate Session");
         combine_ep16_path_=config;

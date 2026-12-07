@@ -1,4 +1,5 @@
 #pragma once
+#include <deep_ep/impls/ep/ubx_ep16/pair2_strict_plan.h>
 #if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
 #include <deep_ep/impls/ep/ubx_ep16/group4_fast_plan.h>
 #endif
@@ -124,7 +125,16 @@ struct ZeroReceiverPayloadIo {
                     w[slot*4096U+u::zero::kWeightsUbOffset],32U);
             }
 #else
+#if defined(DEEPEP_UBX_EP16_PAIR2_STRICT_META)
+            uint32_t experts[8];
+            for(uint32_t p=0U;p<4U;++p){
+                const uint32_t pair=trailerSrc.GetValue(1U+p);
+                experts[p*2U]=pair&65535U;experts[p*2U+1U]=pair>>16U;
+            }
+            metaDst.SetValue(5U,u::pair2_strict::RowWord(source,localRank,u::pair2_strict::BuildTokenPlan(source,experts)));
+#else
             metaDst.SetValue(5U,0U);
+#endif
 #endif
             metaDst.SetValue(6U,0U);
             metaDst.SetValue(7U,0U);

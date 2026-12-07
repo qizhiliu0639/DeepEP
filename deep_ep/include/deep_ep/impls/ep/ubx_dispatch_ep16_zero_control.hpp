@@ -1,5 +1,6 @@
 // S2b-Zero control plane: 16 independent count producers and six relays.
 #pragma once
+#include <deep_ep/impls/ep/ubx_ep16/pair2_strict_plan.h>
 #if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
 #include <deep_ep/impls/ep/ubx_ep16/group4_fast_plan.h>
 #endif
@@ -125,6 +126,22 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
         }
         WriteGm(uint64_t(ctx.ubx_plane8_source_plan)+uint64_t(target)*32U,
             w[sourcePlanOffset],32U);
+    }
+#elif defined(DEEPEP_UBX_EP16_PAIR2_STRICT_META)
+    if(target<mem.bs/8U){
+        u::Sync<AscendC::HardEvent::V_S>();
+        const auto routes=w.ReinterpretCast<uint32_t>();
+        const auto out=w[sourcePlanOffset].ReinterpretCast<uint32_t>();
+        const auto masks=w[sourcePlanOffset+32U].ReinterpretCast<uint32_t>();
+        for(uint32_t i=0U;i<8U;++i){
+            uint32_t experts[8];
+            for(uint32_t k=0U;k<8U;++k)experts[k]=routes.GetValue((target*8U+i)*8U+k);
+            const auto plan=u::pair2_strict::BuildTokenPlan(rank,experts);
+            out.SetValue(i,u::pair2_strict::SourceWord(plan));
+            for(uint32_t j=0U;j<6U;++j)masks.SetValue(i*6U+j,plan.pairs[j].Word());
+        }
+        WriteGm(uint64_t(ctx.ubx_pair2_source_plan)+uint64_t(target)*32U,w[sourcePlanOffset],32U);
+        WriteGm(uint64_t(ctx.ubx_pair2_masks)+uint64_t(target)*192U,w[sourcePlanOffset+32U],192U);
     }
 #elif defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
     if(target<mem.bs/8U){

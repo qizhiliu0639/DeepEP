@@ -702,6 +702,8 @@ struct DispatchContext {
     __gm__ uint8_t* ubx_owner_weights = nullptr;
     __gm__ uint8_t* ubx_group4_source_plan = nullptr;
     __gm__ uint8_t* ubx_group4_owner_weights = nullptr;
+    __gm__ uint8_t* ubx_pair2_source_plan = nullptr;
+    __gm__ uint8_t* ubx_pair2_masks = nullptr;
     profile::DeviceProfile* profile = nullptr;
     comm::CountRetirement retirement;
     uint32_t rank_idx = 0U, num_tokens = 0U;
@@ -2279,6 +2281,8 @@ struct DispatchArgs {
     __gm__ uint8_t* ubx_owner_weights_out;
     __gm__ uint8_t* ubx_group4_source_plan_out;
     __gm__ uint8_t* ubx_group4_owner_weights_out;
+    __gm__ uint8_t* ubx_pair2_source_plan_out;
+    __gm__ uint8_t* ubx_pair2_masks_out;
     int32_t rank_idx;
     int32_t num_tokens;
     int32_t physical_ranks_per_host;
@@ -2291,12 +2295,14 @@ EP_STATIC_ASSERT(offsetof(DispatchArgs, ubx_plane8_source_plan_out) == 160U, "pl
 EP_STATIC_ASSERT(offsetof(DispatchArgs, ubx_owner_weights_out) == 168U, "owner weights slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, ubx_group4_source_plan_out) == 176U, "group4 plan slot offset");
 EP_STATIC_ASSERT(offsetof(DispatchArgs, ubx_group4_owner_weights_out) == 184U, "group4 weights slot offset");
-EP_STATIC_ASSERT(sizeof(DispatchArgs) == 232U, "SuperKernel argument view must match the global ABI");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, rank_idx) == 192U, "rank slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, num_tokens) == 196U, "token count slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, physical_ranks_per_host) == 200U, "ranks-per-host slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, peer_mem_bytes) == 216U, "peer memory slot offset");
-EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 224U, "ffts slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, ubx_pair2_source_plan_out)==192U,"pair2 source slot");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, ubx_pair2_masks_out)==200U,"pair2 masks slot");
+EP_STATIC_ASSERT(sizeof(DispatchArgs) == 248U, "SuperKernel argument view must match the global ABI");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, rank_idx) == 208U, "rank slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, num_tokens) == 212U, "token count slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, physical_ranks_per_host) == 216U, "ranks-per-host slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, peer_mem_bytes) == 232U, "peer memory slot offset");
+EP_STATIC_ASSERT(offsetof(DispatchArgs, ffts_val) == 240U, "ffts slot offset");
 
 // The static UB maps (DispatchUBLayout / DispatchUBLayoutWithBuffer) are
 // defined next to the phase classes above; dispatch_body only instantiates them.
@@ -2315,6 +2321,7 @@ __aicore__ inline void dispatch_body(
     __gm__ uint8_t* ubx_row_meta_out, __gm__ uint8_t* ubx_source_plan_out, __gm__ uint8_t* ubx_pair_plan_out,
     __gm__ uint8_t* ubx_plane8_source_plan_out, __gm__ uint8_t* ubx_owner_weights_out,
     __gm__ uint8_t* ubx_group4_source_plan_out, __gm__ uint8_t* ubx_group4_owner_weights_out,
+    __gm__ uint8_t* ubx_pair2_source_plan_out, __gm__ uint8_t* ubx_pair2_masks_out,
     const int32_t rank_idx, const int32_t num_tokens, const int32_t physical_ranks_per_host,
     const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes,
     const int64_t ffts_val, CoreContext core)
@@ -2392,6 +2399,10 @@ __aicore__ inline void dispatch_body(
 #ifdef DEEPEP_UBX_EP16_GROUP4_FAST_META
     context.ubx_group4_source_plan = ubx_group4_source_plan_out;
     context.ubx_group4_owner_weights = ubx_group4_owner_weights_out;
+#endif
+#ifdef DEEPEP_UBX_EP16_PAIR2_STRICT_META
+    context.ubx_pair2_source_plan = ubx_pair2_source_plan_out;
+    context.ubx_pair2_masks = ubx_pair2_masks_out;
 #endif
     context.profile = &profile_state;
     context.rank_idx = uint32_t(rank_idx);
@@ -2473,6 +2484,7 @@ __global__ __aicore__ void dispatch_impl(
     __gm__ uint8_t* ubx_row_meta_out, __gm__ uint8_t* ubx_source_plan_out, __gm__ uint8_t* ubx_pair_plan_out,
     __gm__ uint8_t* ubx_plane8_source_plan_out, __gm__ uint8_t* ubx_owner_weights_out,
     __gm__ uint8_t* ubx_group4_source_plan_out, __gm__ uint8_t* ubx_group4_owner_weights_out,
+    __gm__ uint8_t* ubx_pair2_source_plan_out, __gm__ uint8_t* ubx_pair2_masks_out,
     const int32_t rank_idx, const int32_t num_tokens, const int32_t physical_ranks_per_host,
     const int32_t backend, const int32_t stage_block_num, const int64_t peer_mem_bytes,
     const int64_t ffts_val)
@@ -2485,7 +2497,7 @@ __global__ __aicore__ void dispatch_impl(
         input_scales, peer_ptrs, rdma_remote_base, rdma_stage_base, profile_out,
         ubx_row_meta_out, ubx_source_plan_out, ubx_pair_plan_out,
         ubx_plane8_source_plan_out, ubx_owner_weights_out,
-        ubx_group4_source_plan_out, ubx_group4_owner_weights_out, rank_idx,
+        ubx_group4_source_plan_out, ubx_group4_owner_weights_out, ubx_pair2_source_plan_out, ubx_pair2_masks_out, rank_idx,
         num_tokens, physical_ranks_per_host, backend, stage_block_num, peer_mem_bytes, ffts_val,
         OrdinaryCoreContext());
 }
@@ -2509,6 +2521,7 @@ __aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemAr
         args->ubx_row_meta_out, args->ubx_source_plan_out, args->ubx_pair_plan_out,
         args->ubx_plane8_source_plan_out, args->ubx_owner_weights_out,
         args->ubx_group4_source_plan_out, args->ubx_group4_owner_weights_out,
+        args->ubx_pair2_source_plan_out, args->ubx_pair2_masks_out,
         args->rank_idx, args->num_tokens, args->physical_ranks_per_host, args->backend, args->stage_block_num,
         args->peer_mem_bytes, args->ffts_val, core);
 }

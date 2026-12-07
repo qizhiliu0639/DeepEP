@@ -139,7 +139,7 @@ def test_group4_snapshot_and_stream_retention():
     handle=SimpleNamespace(ubx_direct_weights=saved,ubx_group4_source_plan=Tensor(),ubx_group4_owner_weights=Tensor())
     tensors={k:Tensor() for k in ('input','output','send_counts','ubx_row_meta','ubx_source_plan','ubx_pair_plan','comm_args')}
     stream=object();runtime=SimpleNamespace(stream=stream)
-    ns=dict(tensors=tensors,handle=handle,direct=False,plane8=False,group4_fast=True,biases=(),runtime=runtime,torch=SimpleNamespace(Tensor=Tensor))
+    ns=dict(tensors=tensors,handle=handle,direct=False,plane8=False,group4_fast=True,pair2_strict=False,biases=(),runtime=runtime,torch=SimpleNamespace(Tensor=Tensor))
     exec(compile(ast.Module(body=selected,type_ignores=[]),'<actual-retention>','exec'),ns)
     assert 'ubx_pair_plan' not in tensors and 'ubx_source_plan' not in tensors
     for value in (saved,handle.ubx_group4_source_plan,handle.ubx_group4_owner_weights):
