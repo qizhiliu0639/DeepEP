@@ -15,3 +15,11 @@ Independent read-only direct_protocol review found no concrete reachable defect 
 Fresh .81 private build; first_single1 and immediate2 each4smoke+17full exact BS32 cases before timing all3modes. Fixed early-credit1,entry-read1,RemoteFirst0,seed1,50clock-align graph Level1 pure kernel duration. Return slow Mean/P99/tail10 and16healthyidle pre/post. No BS64/128,Group4 or multiseed. Stop at first failed phase. No new mode has hardware performance evidence yet.
 
 After entry-read incorporation, the final combined CPU suite passed68checks in52.13s, including all posting×entry0/1 combinations at the admitted configuration. Main-agent final diff review and diff--check passed.
+
+## Host81 result
+
+20df4ef95c34c2834688576b9492f2113aa9d1c0:first-single and immediate each passed4smoke+17full exact checks,pre/post16healthyidle. Same-build early-credit1/entry-read1/RemoteFirst0 Mean/P99/tail10(us):paired28.31/30.02/28.69,first_single29.09/31.31/28.67,immediate30.04/32.75/30.21. Both posting changes regressed Mean. Keep paired0; do not infer total latency from earliest scalar Store issue. Best prior measured Mean remains28.19us. Next work is refreshed best-path profiling, not another blind posting sweep.
+
+Root /root/deepep-build-validation/ubx-ep16-combine-bs32-posting-20df4ef-host81-v1
+Run bs32-posting-gate-1796604387628544237
+Wheel SHA256 5d48219cd5dbe3d75e2f90a35f35cef2e7dc4079047c7b6a3e2bf34dcd3116f2
