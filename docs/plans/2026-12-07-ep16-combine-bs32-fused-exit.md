@@ -11,3 +11,11 @@ Correctness relies on final MTE3_S completing every queued output, clear and sta
 Fresh host81 gate: fused1 smoke4/full17 exact cases before same-build legacy/fused comparison. BS32,seed1,24Send,16wires,bucket,50clock-align graph samples, independentFP32golden max_abs0. Return slow Mean/P99/tail10,pre/post16healthyidle. No large BS, Group4, split or repeated-seed sweep. Stop on first failed phase and preserve private logs. Target25.9us remains unmet; no gain is assumed.
 
 Next authorized experiments, after this result: early local credit prefetch with explicit first-use versus retry UB dependencies; RemoteFirst target order; per-packet Store requires distinct acknowledgement/reuse proof and cannot reuse one unconsumed event ID. Keep separate measurement from this exit change.
+
+## Host81 result
+
+a1204d096ce45f4a17df59234e213a25dfd360b2 passed4smoke+17full exact cases,16healthyidle pre/post. Same-build legacy Mean/P99/tail10(us)=28.75/30.60/29.05; fused=28.74/30.25/28.75. No meaningful Mean improvement. Keep default0; the hypothesized0.4-0.6us gain did not materialize. Do not attribute the full measured tail to the second state drain.
+
+Root /root/deepep-build-validation/ubx-ep16-combine-bs32-fused-exit-a1204d0-host81-v1
+Run bs32-fused-exit-gate-1796602262786477512
+Wheel SHA256 63aa0ce7ddee30c27929eb37b14651b5ba8d3210275b15cdecb3bd2226151b52
