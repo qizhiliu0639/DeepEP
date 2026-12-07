@@ -170,6 +170,9 @@ def combine(
                         tensors.pop("ubx_source_plan")
                         tensors["ubx_pair2_source_plan"] = handle.ubx_pair2_source_plan
                         tensors["ubx_pair2_masks"] = handle.ubx_pair2_masks
+                        profile = getattr(handle, "_ubx_pair2_strict_profile", None)
+                        if profile is not None:
+                            tensors["profile_out"] = profile
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):

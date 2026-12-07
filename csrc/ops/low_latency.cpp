@@ -746,13 +746,19 @@ void bind_low_latency(py::module_& module)
         void* masks = get("ubx_pair2_masks", {b, 6}, "int32");
         void* source_weights = get("source_weights", {b, k}, "float32");
         void* y_out = get("output", {b, h}, dtype.c_str());
+        void* profile_out = nullptr;
+        if (tensors.contains("profile_out") && !tensors["profile_out"].is_none()) {
+            profile_out = get("profile_out", {64, 56, 64}, "int64");
+            if (reinterpret_cast<uintptr_t>(profile_out) % 512U)
+                throw std::invalid_argument("pair2_strict profile requires 512-byte alignment");
+        }
         const uint32_t fm_cores=deep_ep::combine_ep16_pair2_strict_fm_cores();
         session.pin_combine_ep16_path(4U,fm_cores);
         session.workspace();
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         deep_ep::launch_combine_ep16_pair2_strict(expert_out,send_counts,ubx_row_meta,pair2_source_plan,
-            masks,source_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
+            masks,source_weights,y_out,peer_ptrs,profile_out,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
             int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),fm_cores,
             reinterpret_cast<void*>(stream_address));
     });

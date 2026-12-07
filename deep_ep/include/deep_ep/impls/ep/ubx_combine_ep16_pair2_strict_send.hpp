@@ -1,9 +1,11 @@
 #pragma once
 #include <deep_ep/impls/ep/ubx_combine_ep16_pair2_strict_io.hpp>
+#include <deep_ep/impls/ep/ubx_ep16/pair2_strict_profile.h>
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_send.hpp>
 namespace deep_ep::ubx_combine_ep16::pair2_strict {
 __aicore__ inline void PublishControls(const Context&ctx,const Bank&bank,AscendC::LocalTensor<uint8_t>w){
     if(ctx.core>=6U)return;
+    P2_MARK(ctx,ControlBegin);
     const uint32_t target=plan::EgressRank(ctx.core,ctx.rank);
     EP_DEVICE_ASSERT(plan::ValidEgress(ctx.rank,target));
     const Bank remote(ctx.generation,target);
@@ -20,7 +22,9 @@ __aicore__ inline void PublishControls(const Context&ctx,const Bank&bank,AscendC
         Read(uint64_t(ctx.source_weights)+uint64_t(block)*256U,frame[64U],256U);
         for(uint32_t i=120U;i<128U;++i)words.SetValue(i,ctx.generation);
         Write(ctx.peer_bases[target]+remote.Control(ctx.rank,block*8U),frame,512U);
+        P2_COUNT(ctx,ControlFrames,1U);
     }
+    P2_MARK(ctx,ControlEnd);
     (void)bank;
 }
 enum class SendKind:uint32_t {Skip,Member,LocalDirect,ClosDirect};
@@ -40,16 +44,19 @@ __aicore__ inline void SendList(const Context& ctx,const Bank& bank,
         const uint32_t source=packed&15U,target=(packed>>4U)&15U,token=(packed>>8U)&127U,k=(packed>>15U)&7U;
         const auto kind=SendKind((packed>>18U)&3U);
         const uint64_t offset=kind==SendKind::Member?Bank(ctx.generation,target).Member(source,token,k):bank.Raw(token,k);
+        P2_COUNT(ctx,MemberPackets,uint32_t(kind==SendKind::Member));
+        P2_COUNT(ctx,DirectPackets,uint32_t(kind!=SendKind::Member));
         pipe.Queue(uint64_t(ctx.expert_out)+uint64_t(row)*kRawDataBytes,ctx.peer_bases[target]+offset);
     }
 }
 __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t>w){
+    P2_MARK(ctx,SendBegin);
     EP_DEVICE_ASSERT(ctx.member_cores==16U && ctx.core<28U);
     const uint32_t rows=ctx.local_rows;
     EP_DEVICE_ASSERT(rows<=ctx.capacity_rows && rows<=d::kMaxLocalRows);
     const bool fm=ctx.core<ctx.member_cores;
     const WorkRange range=SplitRange(rows,fm?ctx.core:ctx.core-ctx.member_cores,fm?ctx.member_cores:28U-ctx.member_cores);
-    if(!range.count)return;
+    if(!range.count){P2_MARK(ctx,SendEnd);return;}
     EP_DEVICE_ASSERT(ctx.expert_out!=nullptr);
     // Before pipe.Init no input or wire operation exists. Use 16KiB of the wire
     // arena as temporary DMA staging and compact selected rows to12B records.
@@ -61,9 +68,11 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
     uint32_t heads[16],tails[16],count=0U;
     for(uint32_t i=0;i<16U;++i)heads[i]=tails[i]=UINT32_MAX;
     const auto records=w[d::SendLayout::metadata].ReinterpretCast<uint32_t>();
+    const uint64_t metadataBegin=P2_CLOCK(ctx);
     for(uint32_t begin=0U;begin<range.count;begin+=batch){
         const uint32_t n=range.count-begin<batch?range.count-begin:batch;
         Read(uint64_t(ctx.row_meta)+uint64_t(range.begin+begin)*32U,w[d::SendLayout::wire],n*32U);
+        P2_COUNT(ctx,MetadataReads,1U);P2_COUNT(ctx,MetadataRows,n);
         const auto meta=w[d::SendLayout::wire].ReinterpretCast<uint32_t>();
         for(uint32_t i=0U;i<n;++i){
             const uint32_t b=i*8U,source=meta.GetValue(b),token=meta.GetValue(b+1U),k=meta.GetValue(b+2U);
@@ -80,15 +89,22 @@ __aicore__ inline void RunSend(const Context& ctx,const Bank& bank,AscendC::Loca
             tails[bucket]=count++;
         }
     }
-    if(!count)return;
-    d::SendPipeline pipe(w);pipe.Init();
+    P2_ADD(ctx,MetadataTicks,metadataBegin);P2_COUNT(ctx,SelectedRows,count);
+    if(!count){P2_MARK(ctx,SendEnd);return;}
+    d::SendPipeline pipe(w);const uint64_t initBegin=P2_CLOCK(ctx);pipe.Init();P2_ADD(ctx,PipeInitTicks,initBegin);
     if(fm){
+        const uint64_t memberBegin=P2_CLOCK(ctx);
         SendList(ctx,bank,records,heads[(ctx.rank^2U)&3U],pipe);
-        pipe.Flush();
+        pipe.Flush();P2_ADD(ctx,MemberIssueTicks,memberBegin);
+        const uint64_t localBegin=P2_CLOCK(ctx);
         for(uint32_t step=0U;step<4U;++step)SendList(ctx,bank,records,heads[4U+((ctx.rank+ctx.core+step)&3U)],pipe);
+        P2_ADD(ctx,LocalIssueTicks,localBegin);
     }else{
+        const uint64_t closBegin=P2_CLOCK(ctx);
         for(uint32_t g=0U;g<3U;++g)for(uint32_t t=0U;t<4U;++t)SendList(ctx,bank,records,heads[ClosTarget(ctx.rank,g,t)],pipe);
+        P2_ADD(ctx,ClosIssueTicks,closBegin);
     }
-    pipe.Finish();
+    const uint64_t drainBegin=P2_CLOCK(ctx);pipe.Finish();P2_ADD(ctx,SendDrainTicks,drainBegin);
+    P2_MARK(ctx,SendEnd);
 }
 } // namespace deep_ep::ubx_combine_ep16::pair2_strict
