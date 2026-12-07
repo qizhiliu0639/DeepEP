@@ -19,7 +19,12 @@
 #ifndef DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56
 #define DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56 0
 #endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_DEFER_CLEAR
+#define DEEPEP_UBX_EP16_GROUP4_FAST_DEFER_CLEAR 0
+#endif
 namespace deep_ep::ubx_combine_ep16::group4_fast {
+constexpr bool kDeferClear=DEEPEP_UBX_EP16_GROUP4_FAST_DEFER_CLEAR!=0;
+static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_DEFER_CLEAR==0 || DEEPEP_UBX_EP16_GROUP4_FAST_DEFER_CLEAR==1,"DeferClear must be0/1");
 constexpr bool kFinal56=DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56!=0;
 static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56==0 || DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56==1,"Final56 must be0/1");
 UBX_GROUP4_LAYOUT_INLINE constexpr uint32_t FinalCount(uint32_t bs,uint32_t core){return core<bs?(bs-1U-core)/56U+1U:0U;}
@@ -71,6 +76,7 @@ constexpr uint32_t kUbBytes=kBankStamp+32U;
 static_assert((12U*kMaxBs+kRecvCores-1U)/kRecvCores<=kTaskSlots);
 static_assert(kTaskSlots*32U<=RecvLayout::owners);
 static_assert(RecvLayout::metadata+kMetadataBatch*32U<=RecvLayout::plans);
+static_assert(RecvLayout::metadata+kTaskSlots*8U<=RecvLayout::plans,"Metadata/clearRecords lifetime alias fits");
 static_assert(RecvLayout::weights+kMaxBs*32U<=RecvLayout::ownerWeights);
 static_assert(RecvLayout::zero+kFlagWords*4U<=RecvLayout::acc);
 static_assert(RecvLayout::flags+kFlagWords*4U+(kTightProbe?256U:0U)<=RecvLayout::sum);

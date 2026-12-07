@@ -99,6 +99,10 @@ public:
             }
             sync::Sync<AscendC::HardEvent::MTE2_S>();
         }
+        // All metadata DMA/Vector readers have retired before this alias is
+        // first written. No planner reads metadata during the remaining M4.
+        uint32_t clearCount=0U;
+        const auto clearRecords=w_[L::metadata].ReinterpretCast<uint32_t>();
         uint32_t scan=0U;
         while(left){
             const uint32_t slot=pending.GetValue(scan),task=ordinal+slot*kRecvCores;
@@ -108,11 +112,22 @@ public:
             for(uint32_t k=0;k<8U;++k)if((opposite&(1U<<k)) && table.GetValue(slot*8U+k)==kNoRow)remote|=1U<<k;
             if(Ready(ctx_.peer_bases[ctx_.rank]+bank_.Member(source,token,0U),remote)){
                 Reduce(source,token,opposite,slot,true,remote!=0U);
+                if constexpr(kDeferClear){if(remote){
+                    EP_DEVICE_ASSERT(clearCount<kTaskSlots);
+                    clearRecords.SetValue(clearCount*2U,task);clearRecords.SetValue(clearCount*2U+1U,remote);++clearCount;
+                }}
                 // Stable removal preserves the prescribed group/lane order.
                 for(uint32_t i=scan+1U;i<left;++i)pending.SetValue(i-1U,pending.GetValue(i));
                 --left;
             }else ++scan;
             if(scan>=left)scan=0U;
+        }
+        if constexpr(kDeferClear){
+            for(uint32_t i=0U;i<clearCount;++i){
+                const uint32_t task=clearRecords.GetValue(i*2U),mask=clearRecords.GetValue(i*2U+1U);
+                const uint32_t source=SourceRank(task/ctx_.bs,ctx_.rank),token=task%ctx_.bs;
+                DeferredClear(ctx_.peer_bases[ctx_.rank]+bank_.Member(source,token,0U)+480U,mask);
+            }
         }
     }
     __aicore__ inline void FinalStage(uint32_t ordinal,uint32_t cores){
@@ -130,6 +145,13 @@ public:
             }else ++scan;
             if(scan>=left)scan=0U;
         }
+        if constexpr(kDeferClear){
+            for(uint32_t i=0U;i<range.count;++i){
+                const uint32_t token=kFinal56?range.begin+56U*i:range.begin+i;
+                const uint32_t mask=w_[L::plans].ReinterpretCast<uint32_t>().GetValue(token)&255U;
+                DeferredClear(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+480U,mask);
+            }
+        }
     }
     __aicore__ inline void Finish(){
         for(uint32_t i=0;i<kLanes;++i){
@@ -146,6 +168,11 @@ public:
         sync::Sync<AscendC::HardEvent::MTE3_S>();
     }
 private:
+    __aicore__ inline void DeferredClear(uint64_t address,uint32_t mask){
+        const auto span=kTightProbe?TightSpan(mask):FlagSpan{0U,8U};
+        if(span.count)AscendC::DataCopy(Output(address+uint64_t(span.low)*kPacketBytes),w_[RecvLayout::zero],
+            AscendC::DataCopyParams{uint16_t(span.count*15U),1U,0U,15U});
+    }
     __aicore__ inline bool Ready(uint64_t address,uint32_t valid){
         if(!valid)return true;
         using L=RecvLayout;
@@ -230,7 +257,7 @@ private:
             clearAddress=ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+480U;
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[out]);
-        if(!partial || clearMembers){
+        if constexpr(!kDeferClear){if(!partial || clearMembers){
             if constexpr(kTightProbe){
                 uint32_t clearMask=valid;
                 if(partial){
@@ -243,7 +270,7 @@ private:
                 if(span.count)AscendC::DataCopy(Output(clearAddress+uint64_t(span.low)*kPacketBytes),w_[L::zero],
                     AscendC::DataCopyParams{uint16_t(span.count*15U),1U,0U,15U});
             }else AscendC::DataCopy(Output(clearAddress),w_[L::zero],AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,0U,15U});
-        }
+        }}
     }
     const Context& ctx_;const Bank& bank_;AscendC::LocalTensor<uint8_t> w_;
     uint32_t inputSequence_=0U,completed_=0U;

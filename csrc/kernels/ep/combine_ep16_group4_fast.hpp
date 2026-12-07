@@ -34,6 +34,12 @@ static inline uint32_t combine_ep16_group4_fast_final56() {
     if(value!="0" && value!="1")throw std::invalid_argument("Group4Fast final56 must be 0 or 1");
     return uint32_t(std::stoul(value));
 }
+static inline uint32_t combine_ep16_group4_fast_defer_clear() {
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_GROUP4_FAST_DEFER_CLEAR");
+    const std::string value=raw?raw:"0";
+    if(value!="0" && value!="1")throw std::invalid_argument("Group4Fast defer clear must be0 or1");
+    return uint32_t(std::stoul(value));
+}
 static void launch_combine_ep16_group4_fast(void* expert_out,void* send_counts,void* row_meta,
     void* group4_fast_source_plan,void* source_weights,void* owner_weights,void* y_out,void* peer_ptrs,
     int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t fm_cores,void* stream,uint32_t sameplane) {
@@ -57,6 +63,7 @@ static void __instantiate_kernel() {{auto p=reinterpret_cast<void*>(&combine_ep1
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS="+std::to_string(combine_ep16_group4_fast_output_slots()));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE="+std::to_string(sameplane));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_FINAL56="+std::to_string(combine_ep16_group4_fast_final56()));
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_DEFER_CLEAR="+std::to_string(combine_ep16_group4_fast_defer_clear()));
     const auto kernel=jit->compile("combine_ep16_group4_fast",source,options);
     deep_jit::ascend::LaunchOptions launch;
     launch.stream=static_cast<aclrtStream>(stream);launch.num_blocks=cores;launch.num_ubuf_bytes=ub_bytes;

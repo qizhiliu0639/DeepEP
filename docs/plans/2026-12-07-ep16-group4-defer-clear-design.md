@@ -66,3 +66,11 @@ Final 尾同理在最后 y_out Store issue 后发 clear。`Finish()` 等待并�
 CPU 模型必须执行实际生产 Receiver，延迟 MTE2/Vector/MTE3；覆盖 56 条容量边界、非顺序完成和 pending 删除、M4→Final 未 drain 的重叠、最后 clear 晚于最后 outputFree、空任务/全 invalid、tight gap、6 output 槽回绕、连续多 generation mixed BS 与 bank credit。额外断言元数据扫描结束后才写完成队列、队列和零源不重叠、kernel release 前所有 clear 完成。
 
 随后独立 CANN 9.3.0 编译及 `.81` 完整 ordered BF16/FP32 error/graph 回放。性能仅比较同一 C1 配置的 C2 off/on，seed1，Dispatch 与 Combine 分开报告。本文是可实施的协议设计，不是 API 编译、硬件同步或收益证明。
+
+## C2 实现与蓝区验证记录
+
+实现开关为 `DEEPEP_UBX_EP16_GROUP4_FAST_DEFER_CLEAR=0|1`，默认 `0`；Host 拒绝其他字符串并将严格解析结果传入 JIT。默认关闭时保留原 Reduce 尾 clear 分支。开启时，M4 在 metadata/owner-weight 读取完成后复用 metadata 起始 448B，记录成功处理任务的 `(task,actualRemoteMask)`；所有 partial Store 提交后发 clear。Final 从原始 SplitRange 或 FINAL56 cyclic 分布重新遍历 token，从 source plan 恢复 mask，在本核全部输出 Store 后发 clear。两个阶段均不增加 drain；`Finish` 的末尾 MTE3→Scalar 同步保持原样。
+
+实际布局的 `RecvLayout::bytes=193792`，加现有 32B bank stamp 后 `kUbBytes=193824`，不增加 UB 或事件。合法 BS128/28 核分配单核最多 55 个 M4 任务，记录容量保留 56；静态断言覆盖完整 448B 区间。
+
+新增 `test_ep16_group4_defer_clear.py` 执行实际生产 Receiver，并用独立延迟 MTE2/Vector/MTE3 队列检查：tight probe 开关、FINAL56 开关、defer 开关、4/6 output 槽的全部 16 组组合；55 个 M4 任务、末片晚到与非顺序完成、M4→Final 不排空、reducer-local-only 与零行 M4、BS32→128→64、空 token、UB 复用与事件释放。另编译真实 layout 和 Host parser，检查 footprint 与非法配置拒绝。CPU 模型不能证明 CANN 编译、硬件可见性或实机性能；多 rank whole-bank credit 安全仍依赖既有协议，未在本测试中重新模拟。

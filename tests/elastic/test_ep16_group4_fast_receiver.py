@@ -78,6 +78,7 @@ inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
 namespace deep_ep::ubx_combine_ep16::group4_fast {
 constexpr unsigned kPlanMask=DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK;
 constexpr unsigned kMaxBs=128,kLanes=6,kTopK=8,kHidden=3584,kRawDataBytes=7168,kInputStride=7424,kPacketBytes=7680,kFlagBlocks=120,kFlagWords=960,kNoRow=UINT32_MAX,kTaskSlots=56,kRecvCores=28,kMetadataBatch=1024;
+constexpr bool kDeferClear=false;
 constexpr bool kFinal56=false;
 inline unsigned FinalCount(unsigned bs,unsigned core){return core<bs?(bs-1-core)/56+1:0;}
 constexpr bool kTightProbe=DEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE!=0;
