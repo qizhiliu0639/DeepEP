@@ -3,6 +3,12 @@
 #if (DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK & 2)
 #include <deep_ep/impls/ep/ubx_ep16/group4_fast_receiver_plan.h>
 #endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT
+#define DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT 0
+#endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+#define DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT 0
+#endif
 namespace deep_ep::ubx_combine_ep16::group4_fast {
 // One set of input/output events spans M4 and M5; output slots retire lazily.
 class Receiver {
@@ -17,14 +23,22 @@ public:
         AscendC::Duplicate(w_[L::bf16+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
         uint64_t mask[2]={0xffU,0U};
         for(uint32_t i=0;i<kOutputSlots;++i){
+#if !DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT
             AscendC::Duplicate<float>(w_[L::output+i*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
+#endif
             outputFree_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[i]);
         }
+        (void)mask;
         for(uint32_t i=0;i<kLanes;++i){
             inputFree_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
             inputReady_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>();
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[i]);
+#if DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+            inputScalarFree_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::S_MTE2>();
+            inputScalarReady_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_S>();
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(inputScalarFree_[i]);
+#endif
         }
         probeFree_=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
@@ -44,8 +58,13 @@ public:
             Read(uint64_t(ctx_.row_meta)+uint64_t(begin)*32U,w_[L::metadata],count*32U);
 #if (DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK & 2)
             sync::Sync<AscendC::HardEvent::S_V>();
+#if DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+            deep_ep::ubx_ep16::BuildGroup4ReceiverRowsWithWeights(w_[L::metadata],count,begin,ctx_.bs,ctx_.rank,ordinal,
+                w_[L::rows],w_[L::owners],w_[L::words],w_[L::ownerWeights],w_[L::scratch]);
+#else
             deep_ep::ubx_ep16::BuildGroup4ReceiverRows(w_[L::metadata],count,begin,ctx_.bs,ctx_.rank,ordinal,
                 w_[L::rows],w_[L::owners],w_[L::words],w_[L::scratch]);
+#endif
             // Also retire the Vector metadata reader before the next MTE2
             // load. Read's S_MTE2 carries this dependency to that overwrite.
             sync::Sync<AscendC::HardEvent::V_S>();
@@ -62,6 +81,9 @@ public:
                 const uint32_t slot=task/kRecvCores;
                 EP_DEVICE_ASSERT(slot<kTaskSlots);
                 table.SetValue(slot*8U+k,begin+i);
+#if DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+                w_[L::ownerWeights].ReinterpretCast<uint32_t>().SetValue(slot*8U+k,meta.GetValue(i*8U+3U));
+#endif
                 if(word&0x8000U){owners.SetValue(slot,begin+i);words.SetValue(slot,word);}
             }
 #endif
@@ -83,16 +105,30 @@ public:
                 }
             }
         }
+        if(!left)return;
+#if !DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
         // All owner weights are independent 32B reads, one completion batch.
-        if(left){
-            sync::Sync<AscendC::HardEvent::S_MTE2>();
-            for(uint32_t i=0;i<left;++i){
-                const uint32_t slot=pending.GetValue(i);
-                Load(uint64_t(ctx_.owner_weights)+uint64_t(owners.GetValue(slot))*32U,
-                    w_[L::ownerWeights+slot*32U],32U);
-            }
-            sync::Sync<AscendC::HardEvent::MTE2_S>();
+        sync::Sync<AscendC::HardEvent::S_MTE2>();
+        for(uint32_t i=0;i<left;++i){
+            const uint32_t slot=pending.GetValue(i);
+            Load(uint64_t(ctx_.owner_weights)+uint64_t(owners.GetValue(slot))*32U,
+                w_[L::ownerWeights+slot*32U],32U);
         }
+#endif
+#if DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT
+        // Adapted from c35f1bcc: initialize only min(left, kOutputSlots) packet
+        // flags and overlap that Vector work with the owner-weight MTE2 reads.
+        const uint32_t flagLanes=left<kOutputSlots?left:kOutputSlots;
+        uint64_t flagMask[2]={0xffU,0U};
+        for(uint32_t i=0U;i<flagLanes;++i){
+            AscendC::Duplicate<float>(w_[L::output+i*kPacketBytes+480U].ReinterpretCast<float>(),
+                1.0f,flagMask,uint8_t(15U),1U,16U);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+#endif
+#if !DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+        sync::Sync<AscendC::HardEvent::MTE2_S>();
+#endif
         uint32_t scan=0U;
         while(left){
             const uint32_t slot=pending.GetValue(scan),task=ordinal+slot*kRecvCores;
@@ -130,6 +166,11 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[i]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(inputFree_[i]);
             GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_V>(inputReady_[i]);
+#if DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(inputScalarFree_[i]);
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_MTE2>(inputScalarFree_[i]);
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_S>(inputScalarReady_[i]);
+#endif
         }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
         GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(probeFree_);
@@ -168,8 +209,14 @@ private:
         const uint32_t row=partial?w_[RecvLayout::rows].ReinterpretCast<uint32_t>().GetValue(slot*8U+k):kNoRow;
         if(row!=kNoRow)Load(uint64_t(ctx_.expert_out)+uint64_t(row)*kRawDataBytes,input,kRawDataBytes);
         else {
+#if DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+            if(partial)AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(inputScalarFree_[lane]);
+#endif
             const uint64_t address=ctx_.peer_bases[ctx_.rank]+(partial?bank_.Member(source,token,k):bank_.Raw(token,k));
             AscendC::DataCopy(input,Input(address),AscendC::DataCopyParams{15U,15U,1U,0U});
+#if DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+            if(partial)AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(inputScalarReady_[lane]);
+#endif
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[lane]);
     }
@@ -185,12 +232,28 @@ private:
         for(uint32_t i=0;i<count;++i){
             const uint32_t lane=(inputSequence_+i)%kLanes;
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[lane]);
+            float weight;
+#if DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+            if(partial){
+                const bool remoteRow=w_[L::rows].ReinterpretCast<uint32_t>().GetValue(slot*8U+keys[i])==kNoRow;
+                if(remoteRow){
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(inputScalarReady_[lane]);
+                    weight=w_[L::input+lane*kInputStride+kRawDataBytes].ReinterpretCast<float>().GetValue(0U);
+                    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(inputScalarFree_[lane]);
+                }else{
+                    weight=w_[L::ownerWeights+slot*32U].ReinterpretCast<float>().GetValue(keys[i]);
+                }
+            }else{
+                weight=(partialMask&(1U<<keys[i]))!=0U?1.0f:w_[L::weights].ReinterpretCast<float>().GetValue(token*8U+keys[i]);
+            }
+#else
+            weight=partial?w_[L::ownerWeights+slot*32U].ReinterpretCast<float>().GetValue(keys[i]):
+                ((partialMask&(1U<<keys[i]))!=0U?1.0f:w_[L::weights].ReinterpretCast<float>().GetValue(token*8U+keys[i]));
+#endif
             AscendC::Cast(cast,w_[L::input+lane*kInputStride].ReinterpretCast<bfloat16_t>(),AscendC::RoundMode::CAST_NONE,kHidden);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
             if(i+kLanes<count)Issue(source,token,keys[i+kLanes],slot,partial,i+kLanes);
             AscendC::PipeBarrier<PIPE_V>();
-            const float weight=partial?w_[L::ownerWeights+slot*32U].ReinterpretCast<float>().GetValue(keys[i]):
-                ((partialMask&(1U<<keys[i]))!=0U?1.0f:w_[L::weights].ReinterpretCast<float>().GetValue(token*8U+keys[i]));
             if(i==0U)AscendC::Muls(acc,cast,weight,kHidden);
             else {
                 AscendC::Muls(product,cast,weight,kHidden);
@@ -242,5 +305,8 @@ private:
     const Context& ctx_;const Bank& bank_;AscendC::LocalTensor<uint8_t> w_;
     uint32_t inputSequence_=0U,completed_=0U;
     int32_t inputFree_[kLanes],inputReady_[kLanes],outputFree_[kOutputSlots],probeFree_;
+#if DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+    int32_t inputScalarFree_[kLanes],inputScalarReady_[kLanes];
+#endif
 };
 } // namespace deep_ep::ubx_combine_ep16::group4_fast

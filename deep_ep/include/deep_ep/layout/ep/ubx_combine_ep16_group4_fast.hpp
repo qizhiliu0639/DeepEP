@@ -16,11 +16,40 @@
 #ifndef DEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS
 #define DEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS 2
 #endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_DIRECT_WIRE
+#define DEEPEP_UBX_EP16_GROUP4_FAST_DIRECT_WIRE 0
+#endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT
+#define DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT 0
+#endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT
+#define DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT 0
+#endif
 namespace deep_ep::ubx_combine_ep16::group4_fast {
 constexpr bool kTightProbe=DEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE!=0;
 constexpr uint32_t kOutputSlots=DEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS;
+constexpr uint32_t kDirectWireMode=DEEPEP_UBX_EP16_GROUP4_FAST_DIRECT_WIRE;
+constexpr bool kLazyOutputInit=DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT!=0;
+constexpr bool kInlineWeight=DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT!=0;
 static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE==0 || DEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE==1);
 static_assert(kOutputSlots==2U || kOutputSlots==4U || kOutputSlots==6U,"Group4 output slots must be2/4/6");
+static_assert(kDirectWireMode<=2U,"Group4 direct wire mode must be 0, 1 or 2");
+static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT==0 || DEEPEP_UBX_EP16_GROUP4_FAST_LAZY_OUTPUT_INIT==1);
+static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT==0 || DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT==1);
+// Short queues (<=8 packets) use a 2-slot double-buffered direct-wire ring
+// (c35f1bcc CombineMemberRing) so packet 0 launches without full 16-wire setup;
+// longer queues use 6 slots, leaving 2 free HardEvent IDs per pair for Sync.
+UBX_GROUP4_LAYOUT_INLINE constexpr uint32_t DirectWireRing(uint32_t count){
+    if(count==0U)return 0U;
+    if(count<=8U)return count<2U?count:2U;
+    return 6U;
+}
+// Inline Member weight reuses the existing 32B zero-padding tail of block 14:
+// wire byte 14*512+448 = 7616 (before block 14's 32B flag at 7648), unpacking
+// to input byte 14*480+448 = 7168 == kRawDataBytes on receive.
+constexpr uint32_t kInlineWeightWireOffset=14U*512U+448U;
+static_assert(kInlineWeightWireOffset==7616U && kInlineWeightWireOffset+32U==direct::kPacketBytes-32U);
+static_assert(kRawDataBytes==14U*480U+448U && kRawDataBytes+32U<=direct::kInputStride);
 struct FlagSpan{uint32_t low,count;};
 UBX_GROUP4_LAYOUT_INLINE constexpr FlagSpan TightSpan(uint32_t mask){
     mask&=255U;if(!mask)return {0U,0U};

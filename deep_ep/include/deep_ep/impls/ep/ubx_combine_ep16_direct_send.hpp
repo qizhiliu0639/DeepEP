@@ -91,6 +91,103 @@ private:
     uint64_t destinations_[kSendInputs],pairDestination_=0U;uint32_t queued_=0U,sent_=0U;
 };
 
+// Variant of SendPipeline that stamps a 4B tail word into the existing 32B
+// zero-padding at input[kRawDataBytes] (unpacked to wire[7616] in block 14).
+// Direct and INLINE_WEIGHT=0 continue using SendPipeline unchanged.
+class InlineTailSendPipeline {
+public:
+    __aicore__ inline explicit InlineTailSendPipeline(AscendC::LocalTensor<uint8_t> w):w_(w){}
+    __aicore__ inline void Init(){
+        uint64_t mask[2]={0xffU,0U};
+        for(uint32_t s=0;s<kSendInputs;++s){
+            freeInput_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
+            loaded_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>();
+            scalarFree_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_S>();
+            scalarReady_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::S_V>();
+            AscendC::Duplicate(w_[SendLayout::input+s*kInputStride+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(scalarFree_[s]);
+        }
+        for(uint32_t s=0;s<kSendWires;++s){
+            if(s%kWireRetireWidth==0U){
+                const uint32_t group=s/kWireRetireWidth;
+                freeWire_[group]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+            }
+            if(s<kPackedEvents)packed_[s]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
+            AscendC::Duplicate<float>(w_[SendLayout::wire+s*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
+        }
+    }
+    __aicore__ inline void Queue(uint64_t input,uint64_t destination,uint32_t tailWord){
+        const uint32_t lane=queued_++%kSendInputs;
+        destinations_[lane]=destination;
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
+        Load(input,w_[SendLayout::input+lane*kInputStride],kRawDataBytes);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(scalarFree_[lane]);
+        w_[SendLayout::input+lane*kInputStride+kRawDataBytes].ReinterpretCast<uint32_t>().SetValue(0U,tailWord);
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(scalarReady_[lane]);
+        if(queued_-sent_>=2U)SendOldest();
+    }
+    __aicore__ inline void Flush(){while(sent_!=queued_)SendOldest();}
+    __aicore__ inline void Finish(){
+        Flush();
+        if(sent_%kWireRetireWidth)
+            PostPair(((sent_-1U)%kSendWires)/kWireRetireWidth,0U,false);
+        for(uint32_t s=0;s<kSendInputs;++s){
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(scalarFree_[s]);
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE2>(freeInput_[s]);
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE2_V>(loaded_[s]);
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_S>(scalarFree_[s]);
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::S_V>(scalarReady_[s]);
+        }
+        for(uint32_t s=0;s<kWireRetireGroups;++s){
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::MTE3_V>(freeWire_[s]);
+        }
+        for(uint32_t s=0;s<kPackedEvents;++s)
+            GetTPipePtr()->ReleaseEventID<AscendC::HardEvent::V_MTE3>(packed_[s]);
+        sync::Sync<AscendC::HardEvent::MTE3_S>();
+    }
+private:
+    __aicore__ inline void SendOldest(){
+        const uint32_t member=sent_++;
+        const uint32_t lane=member%kSendInputs,wireLane=member%kSendWires;
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(loaded_[lane]);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(scalarReady_[lane]);
+        const uint32_t group=wireLane/kWireRetireWidth;
+        if(wireLane%kWireRetireWidth==0U)
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+        const auto src=w_[SendLayout::input+lane*kInputStride].ReinterpretCast<int32_t>();
+        const auto dst=w_[SendLayout::wire+wireLane*kPacketBytes].ReinterpretCast<int32_t>();
+        AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
+        AscendC::Copy(dst[64U],src[64U],uint64_t(56U),uint8_t(15U),{1U,1U,16U,15U});
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(freeInput_[lane]);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(scalarFree_[lane]);
+        if constexpr(kWireRetireWidth==2U){
+            if(wireLane%2U==0U)pairDestination_=destinations_[lane];
+            else PostPair(group,destinations_[lane],true);
+        }else{
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+            Store(destinations_[lane],w_[SendLayout::wire+wireLane*kPacketBytes],kPacketBytes);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+        }
+    }
+    __aicore__ inline void PostPair(uint32_t group,uint64_t second,bool hasSecond){
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(packed_[group]);
+        Store(pairDestination_,w_[SendLayout::wire+group*2U*kPacketBytes],kPacketBytes);
+        if(hasSecond)Store(second,w_[SendLayout::wire+(group*2U+1U)*kPacketBytes],kPacketBytes);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(freeWire_[group]);
+    }
+    AscendC::LocalTensor<uint8_t>w_;
+    int32_t freeInput_[kSendInputs],loaded_[kSendInputs],scalarFree_[kSendInputs],scalarReady_[kSendInputs];
+    int32_t freeWire_[kWireRetireGroups],packed_[kPackedEvents];
+    uint64_t destinations_[kSendInputs],pairDestination_=0U;uint32_t queued_=0U,sent_=0U;
+};
+
 __aicore__ inline uint32_t ValidateSendRow(const Context& ctx,AscendC::LocalTensor<uint32_t> meta,uint32_t i){
     const uint32_t b=i*8U,s=meta.GetValue(b),t=meta.GetValue(b+1U),k=meta.GetValue(b+2U);
         // Retain address bounds in production; ownership/reserved-word checks

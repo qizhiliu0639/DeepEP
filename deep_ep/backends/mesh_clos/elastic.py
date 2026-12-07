@@ -550,8 +550,9 @@ class ElasticBuffer:
                             tensors["ubx_plane8_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
                             tensors["ubx_owner_weights"] = torch.empty((c, 8), dtype=torch.float32, device=hidden.device)
                         if combine_path == "group4_fast":
-                            from ..ubx.elastic import _parse_group4_sameplane
+                            from ..ubx.elastic import _parse_group4_inline_weight, _parse_group4_sameplane
                             group4_sameplane = _parse_group4_sameplane()
+                            group4_inline_weight = _parse_group4_inline_weight()
                             tensors["ubx_group4_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
                             tensors["ubx_group4_owner_weights"] = torch.empty((c, 8), dtype=torch.float32, device=hidden.device)
                         if combine_path in ("direct", "plane8", "group4_fast"):
@@ -563,6 +564,8 @@ class ElasticBuffer:
                     launch_tensors = tensors
                     if "ubx_group4_source_plan" in tensors:
                         launch_tensors = dict(tensors, ubx_group4_sameplane=group4_sameplane)
+                    if "ubx_group4_owner_weights" in tensors:
+                        launch_tensors = dict(launch_tensors, ubx_group4_inline_weight=group4_inline_weight)
                     native.dispatch_low_latency(
                         runtime.native, launch_tensors, b, h, k, num_experts, output_rows, capacity, dtype,
                         runtime.stream.npu_stream
@@ -605,6 +608,8 @@ class ElasticBuffer:
                             result.ubx_group4_sameplane = group4_sameplane
                             result.ubx_group4_source_plan = tensors["ubx_group4_source_plan"]
                             result.ubx_group4_owner_weights = tensors["ubx_group4_owner_weights"]
+                        if "ubx_group4_owner_weights" in tensors:
+                            result.ubx_group4_inline_weight = group4_inline_weight
                         if "ubx_direct_weights" in tensors:
                             result.ubx_direct_weights = tensors["ubx_direct_weights"]
                     # Expert counts remain kernel scratch; handle count tensors stay None.

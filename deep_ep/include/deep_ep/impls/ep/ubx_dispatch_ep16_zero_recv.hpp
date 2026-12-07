@@ -56,7 +56,7 @@ struct ZeroReceiverPayloadIo {
         const uint32_t* readySlots,const uint32_t* readyRows,const uint32_t* readyTasks,uint32_t readyCount) {
         // One wave MTE2_S wait for up to 8 disjoint UB slots, overlapped while MTE3 drains OutputDense to GM.
         u::Sync<AscendC::HardEvent::MTE2_S>();
-#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 2)
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && !(defined(DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT) && DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT) && (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 2)
         uint32_t ownerRows[8],ownerCount=0U;
 #endif
         for(uint32_t j=0U;j<readyCount;++j) {
@@ -115,6 +115,7 @@ struct ZeroReceiverPayloadIo {
                 groupPlan.owner=8U;groupPlan.reducer=16U;
             }
             const bool isOwner=groupPlan.owner==matchedK;
+            (void)isOwner;
             metaDst.SetValue(5U,u::group4_fast::RowWord(groupPlan,matchedK));
 #elif defined(DEEPEP_UBX_EP16_PLANE8_META)
             const uint32_t opposite=reserved&255U;
@@ -122,7 +123,7 @@ struct ZeroReceiverPayloadIo {
             const bool isOwner=hasPartial && matchedK==((reserved>>8U)&7U);
             metaDst.SetValue(5U,reserved|(uint32_t(isOwner)<<15U));
 #endif
-#if defined(DEEPEP_UBX_EP16_PLANE8_META) || defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+#if defined(DEEPEP_UBX_EP16_PLANE8_META) || (defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && !(defined(DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT) && DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT))
             if(isOwner) {
                 // MTE2->MTE3 dependency for this slot was already consumed by
                 // OutputRow. Record its reuse event only after this extra read.
@@ -135,16 +136,16 @@ struct ZeroReceiverPayloadIo {
                     w[slot*4096U+u::zero::kWeightsUbOffset],32U);
 #endif
             }
-#else
+#elif !defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
             metaDst.SetValue(5U,0U);
 #endif
             metaDst.SetValue(6U,0U);
             metaDst.SetValue(7U,0U);
-#if defined(DEEPEP_UBX_EP16_PLANE8_META) || defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+#if defined(DEEPEP_UBX_EP16_PLANE8_META) || (defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && !(defined(DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT) && DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT))
             io.Record(slot);
 #endif
         }
-#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 2)
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && !(defined(DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT) && DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT) && (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 2)
         if(ownerCount){
             // Snapshot records are disjoint from all eight receive slots and
             // RowMeta. Retire the whole write batch before reusing this frame.
@@ -158,7 +159,7 @@ struct ZeroReceiverPayloadIo {
         u::Sync<AscendC::HardEvent::S_MTE2>();
     }
     __aicore__ inline void Record(uint32_t slot) {
-#if !defined(DEEPEP_UBX_EP16_PLANE8_META) && !defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
+#if !(defined(DEEPEP_UBX_EP16_PLANE8_META) || (defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && !(defined(DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT) && DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT)))
         io.Record(slot);
 #else
         (void)slot; // DecodeRowMetaBatch records after the owner-weight DMA.

@@ -7,11 +7,13 @@ namespace deep_ep::ubx_ep16 {
 // Output rows[56][8], owners[56], words[56] must already be initialized. Valid
 // Dispatch metadata gives each (source,token,k) a unique row, hence scatters do
 // not collide. This helper owns no event IDs and performs no GM operation.
-__aicore__ inline void BuildGroup4ReceiverRows(
+template<bool kCaptureWeights=false>
+__aicore__ inline void BuildGroup4ReceiverRowsImpl(
     const AscendC::LocalTensor<uint8_t>& metadata,uint32_t count,uint32_t begin,
     uint32_t bs,uint32_t rank,uint32_t ordinal,
     const AscendC::LocalTensor<uint8_t>& rows,const AscendC::LocalTensor<uint8_t>& owners,
-    const AscendC::LocalTensor<uint8_t>& words,const AscendC::LocalTensor<uint8_t>& error) {
+    const AscendC::LocalTensor<uint8_t>& words,const AscendC::LocalTensor<uint8_t>& error,
+    __ubuf__ uint32_t* weightTable) {
     auto* input=reinterpret_cast<__ubuf__ uint32_t*>(metadata.GetPhyAddr());
     auto* rowTable=reinterpret_cast<__ubuf__ uint32_t*>(rows.GetPhyAddr());
     auto* ownerTable=reinterpret_cast<__ubuf__ uint32_t*>(owners.GetPhyAddr());
@@ -21,7 +23,7 @@ __aicore__ inline void BuildGroup4ReceiverRows(
         namespace R=AscendC::MicroAPI;
         auto all=R::CreateMask<uint32_t>();
         R::RegTensor<int32_t> lane;R::Arange(lane,0);
-        R::RegTensor<uint32_t> index,source,token,key,word,group,compressed,task,slot,remainder;
+        R::RegTensor<uint32_t> index,source,token,key,weight,word,group,compressed,task,slot,remainder;
         R::RegTensor<uint32_t> mask,prior,pairs,reducer,row,tableIndex,zero,one,constant,bad,total,badTotal;
         R::MaskReg active,valid,bounds,afterLocal,selected,gate,owner,first;
         R::Duplicate(zero,0U);R::Duplicate(one,1U);R::Duplicate(badTotal,0U);
@@ -34,7 +36,12 @@ __aicore__ inline void BuildGroup4ReceiverRows(
             R::DataCopyGather(source,input,index,active);
             R::Adds(index,index,1U,all);R::DataCopyGather(token,input,index,active);
             R::Adds(index,index,1U,all);R::DataCopyGather(key,input,index,active);
-            R::Adds(index,index,3U,all);R::DataCopyGather(word,input,index,active);
+            if constexpr(kCaptureWeights){
+                R::Adds(index,index,1U,all);R::DataCopyGather(weight,input,index,active);
+                R::Adds(index,index,2U,all);R::DataCopyGather(word,input,index,active);
+            }else{
+                R::Adds(index,index,3U,all);R::DataCopyGather(word,input,index,active);
+            }
             // Validate every logical row, even rows not assigned to this core.
             R::Compares<uint32_t,AscendC::CMPMODE::LT>(bounds,source,16U,active);
             R::Compares<uint32_t,AscendC::CMPMODE::LT>(valid,token,bs,bounds);
@@ -61,6 +68,9 @@ __aicore__ inline void BuildGroup4ReceiverRows(
             R::Adds(row,reinterpret_cast<R::RegTensor<uint32_t>&>(lane),begin+uint32_t(batch)*64U,all);
             R::Muls(tableIndex,slot,8U,all);R::Add(tableIndex,tableIndex,key,all);
             R::DataCopyScatter(rowTable,row,tableIndex,gate);
+            if constexpr(kCaptureWeights){
+                R::DataCopyScatter(weightTable,weight,tableIndex,gate);
+            }
             R::Duplicate(constant,0x8000U);R::And(prior,word,constant,all);
             R::Compares<uint32_t,AscendC::CMPMODE::NE>(owner,prior,0U,gate);
             R::DataCopyScatter(ownerTable,row,slot,owner);
@@ -69,5 +79,21 @@ __aicore__ inline void BuildGroup4ReceiverRows(
         R::DataCopyScatter(errorWord,badTotal,zero,first);
     }
     AscendC::PipeBarrier<PIPE_V>();
+}
+__aicore__ inline void BuildGroup4ReceiverRows(
+    const AscendC::LocalTensor<uint8_t>& metadata,uint32_t count,uint32_t begin,
+    uint32_t bs,uint32_t rank,uint32_t ordinal,
+    const AscendC::LocalTensor<uint8_t>& rows,const AscendC::LocalTensor<uint8_t>& owners,
+    const AscendC::LocalTensor<uint8_t>& words,const AscendC::LocalTensor<uint8_t>& error) {
+    BuildGroup4ReceiverRowsImpl<false>(metadata,count,begin,bs,rank,ordinal,rows,owners,words,error,nullptr);
+}
+__aicore__ inline void BuildGroup4ReceiverRowsWithWeights(
+    const AscendC::LocalTensor<uint8_t>& metadata,uint32_t count,uint32_t begin,
+    uint32_t bs,uint32_t rank,uint32_t ordinal,
+    const AscendC::LocalTensor<uint8_t>& rows,const AscendC::LocalTensor<uint8_t>& owners,
+    const AscendC::LocalTensor<uint8_t>& words,const AscendC::LocalTensor<uint8_t>& weights,
+    const AscendC::LocalTensor<uint8_t>& error) {
+    BuildGroup4ReceiverRowsImpl<true>(metadata,count,begin,bs,rank,ordinal,rows,owners,words,error,
+        reinterpret_cast<__ubuf__ uint32_t*>(weights.GetPhyAddr()));
 }
 } // namespace deep_ep::ubx_ep16

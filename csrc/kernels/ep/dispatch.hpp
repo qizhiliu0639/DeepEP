@@ -31,6 +31,12 @@ inline uint32_t group4_fast_sameplane() {
     if(value!="0" && value!="1")throw std::invalid_argument("Group4Fast sameplane must be 0 or 1");
     return value=="1"?1U:0U;
 }
+inline uint32_t group4_fast_inline_weight() {
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT");
+    const std::string value=raw?raw:"0";
+    if(value!="0" && value!="1")throw std::invalid_argument("Group4Fast inline weight must be 0 or 1");
+    return value=="1"?1U:0U;
+}
 
 
 // Host admission. Mirrors the device DispatchUBLayout constants; capacity
@@ -179,6 +185,7 @@ static void __instantiate_kernel() {{
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_META=1");
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK="+std::to_string(group4_fast_dispatch_mask()));
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE="+std::to_string(group4_sameplane));
+        options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_INLINE_WEIGHT="+std::to_string(group4_fast_inline_weight()));
     }
     const auto kernel = jit->compile("dispatch", source, options);
 
