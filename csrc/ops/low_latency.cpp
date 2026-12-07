@@ -27,6 +27,7 @@
 #include "kernels/ep/combine_ep16_direct.hpp"
 #include "kernels/ep/combine_ep16_plane8.hpp"
 #include "kernels/ep/combine_ep16_group4_fast.hpp"
+#include "kernels/ep/urma_bench_ep16.hpp"
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -764,5 +765,52 @@ void bind_low_latency(py::module_& module)
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }
     });
+    module.def(
+        "reset_ep16_urma_bench_signals",
+        [](Session& session) {
+            namespace b = deep_ep::ubx_ep16_urma_bench;
+            if (session.world() != int(b::kWorld))
+                throw std::invalid_argument("EP16 URMA bench requires a 16-rank Runtime");
+            if (session.capacity() < b::Workspace::kTotalBytes)
+                throw std::invalid_argument("EP16 URMA bench requires >= 132 MiB symmetric workspace");
+            auto* base = static_cast<uint8_t*>(session.workspace());
+            const uint64_t sig_bytes = b::Workspace::kTotalBytes - b::Workspace::kHop1SigBase;
+            py::gil_scoped_release release;
+            if (aclrtMemset(base + b::Workspace::kHop1SigBase, sig_bytes, 0, sig_bytes) != 0)
+                throw std::runtime_error("aclrtMemset failed for EP16 URMA bench signals");
+        },
+        py::arg("session"));
+    module.def(
+        "run_ep16_urma_bench",
+        [](Session& session, py::object timing_tensor, int mode, int transport, int bs, int num_chunks,
+           int qps_per_peer, int bytes_override, uint64_t epoch, uintptr_t stream_address) {
+            namespace b = deep_ep::ubx_ep16_urma_bench;
+            if (session.world() != int(b::kWorld))
+                throw std::invalid_argument("EP16 URMA bench requires a 16-rank Runtime");
+            if (session.capacity() < b::Workspace::kTotalBytes)
+                throw std::invalid_argument("EP16 URMA bench requires >= 132 MiB symmetric workspace");
+            if (!stream_address) throw std::invalid_argument("EP16 URMA bench requires a valid NPU stream");
+            int32_t device = -1;
+            if (aclrtGetDevice(&device) != 0)
+                throw std::runtime_error("EP16 URMA bench requires an active NPU device");
+            void* timing_ptr = nullptr;
+            if (!timing_tensor.is_none()) {
+                timing_ptr = tensor(timing_tensor, {4}, "int64");
+                if (timing_tensor.attr("device").attr("type").cast<std::string>() != "npu" ||
+                    timing_tensor.attr("device").attr("index").cast<int>() != device)
+                    throw std::invalid_argument("timing_out must be on the current NPU");
+            }
+            const uint32_t cores = pin_session_cores(session);
+            void* sym_base = session.workspace();
+            const uint32_t ub_bytes = uint32_t(deep_ep::jit_num_ubuf_bytes_per_vec_core());
+            py::gil_scoped_release release;
+            deep_ep::launch_ep16_urma_bench(
+                sym_base, timing_ptr, uint32_t(mode), uint32_t(transport), uint32_t(session.rank()),
+                uint32_t(bs), uint32_t(num_chunks), uint32_t(qps_per_peer), uint32_t(bytes_override),
+                epoch, cores, ub_bytes, reinterpret_cast<void*>(stream_address));
+        },
+        py::arg("session"), py::arg("timing_out"), py::arg("mode"), py::arg("transport"), py::arg("bs"),
+        py::arg("num_chunks"), py::arg("qps_per_peer"), py::arg("bytes_override"), py::arg("epoch"),
+        py::arg("stream"));
 }
 }  // namespace deepep
