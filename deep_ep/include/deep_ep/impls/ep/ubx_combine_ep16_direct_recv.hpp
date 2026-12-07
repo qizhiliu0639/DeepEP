@@ -39,6 +39,20 @@ public:
     __aicore__ inline bool Ready(uint32_t token){
         const uint32_t valid=Valid(token);
         if(!valid)return true;
+        if constexpr(kProbeFilter){
+            // Negative-only filter: eight final flag blocks, one per raw packet.
+            // A positive sample still requires the original complete960-word probe.
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
+            AscendC::DataCopy(w_[RecvLayout::flags],Input(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+kPacketBytes-32U),
+                AscendC::DataCopyParams{uint16_t(kTopK),1U,uint16_t(kPacketBytes/32U-1U),0U});
+            sync::Sync<AscendC::HardEvent::MTE2_V>();
+            AscendC::ReduceSum(w_[RecvLayout::sum].ReinterpretCast<float>(),
+                w_[RecvLayout::flags].ReinterpretCast<float>(),w_[RecvLayout::work].ReinterpretCast<float>(),
+                uint32_t(64U),uint32_t(1U),uint32_t(8U));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
+            sync::Sync<AscendC::HardEvent::V_S>();
+            if(w_[RecvLayout::sum].ReinterpretCast<float>().GetValue(0U)!=float(Popcount8(valid)*8U))return false;
+        }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
         AscendC::DataCopy(w_[RecvLayout::flags],Input(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+480U),
             AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,15U,0U});

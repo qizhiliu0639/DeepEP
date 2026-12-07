@@ -5,7 +5,8 @@ import subprocess
 import pytest
 ROOT=Path(__file__).resolve().parents[2]
 
-def test_receiver_flag_credit_weights_and_helpers(tmp_path):
+@pytest.mark.parametrize("probe_filter",[0,1])
+def test_receiver_flag_credit_weights_and_helpers(tmp_path,probe_filter):
     compiler=shutil.which('c++')
     if not compiler:pytest.skip('requires C++17')
     stub=tmp_path/'deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp'
@@ -51,11 +52,11 @@ template<HardEvent E>void WaitFlag(int i){assert(flags[int(E)][i]);flags[int(E)]
 }
 template<int P>void PipeBarrier(){vec.drain(vec.issued);}
 template<class T>void Duplicate(LocalTensor<T>d,T v,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,v);});}
-inline unsigned payloadLoads=0,maxPendingLoads=0;
+inline unsigned payloadLoads=0,maxPendingLoads=0,coarseProbes=0,fullProbes=0;
 inline std::function<void(uint8_t*)> afterFlagRead;
-inline void DataCopy(LocalTensor<uint8_t>d,GlobalTensor s,DataCopyParams p){if(p.len==15)++payloadLoads;m2.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);if(p.n==120 && afterFlagRead)afterFlagRead(s.p);});if(m2.issued-m2.done>maxPendingLoads)maxPendingLoads=m2.issued-m2.done;}
+inline void DataCopy(LocalTensor<uint8_t>d,GlobalTensor s,DataCopyParams p){if(p.len==15)++payloadLoads;else if(p.n==120)++fullProbes;else if(p.n==8){assert(p.len==1 && p.src==239 && p.dst==0);++coarseProbes;}m2.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);if(afterFlagRead){if(p.n==120)afterFlagRead(s.p);else if(p.n==8)afterFlagRead(s.p-7168);}});if(m2.issued-m2.done>maxPendingLoads)maxPendingLoads=m2.issued-m2.done;}
 inline void DataCopy(GlobalTensor d,LocalTensor<uint8_t>s,DataCopyParams p){m3.add([=]{for(unsigned i=0;i<p.n;++i)std::memcpy(d.p+i*(p.len+p.dst)*32,s.p+i*(p.len+p.src)*32,p.len*32);});}
-inline void ReduceSum(LocalTensor<float>d,LocalTensor<float>s,LocalTensor<float>,unsigned mask,unsigned repeat,unsigned stride){assert(mask==64&&repeat==15&&stride==8);vec.add([=]{float v=0;for(unsigned i=0;i<960;++i)v+=s.GetValue(i);d.SetValue(0,v);});}
+inline void ReduceSum(LocalTensor<float>d,LocalTensor<float>s,LocalTensor<float>,unsigned mask,unsigned repeat,unsigned stride){assert(mask==64&&(repeat==1||repeat==15)&&stride==8);vec.add([=]{float v=0;for(unsigned i=0;i<repeat*64;++i)v+=s.GetValue(i);d.SetValue(0,v);});}
 inline void Cast(LocalTensor<float>d,LocalTensor<bfloat16_t>s,RoundMode,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,fp(s.GetValue(i)));});}
 inline void Cast(LocalTensor<bfloat16_t>d,LocalTensor<float>s,RoundMode,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,bf(s.GetValue(i)));});}
 inline void Muls(LocalTensor<float>d,LocalTensor<float>s,float w,unsigned n){vec.add([=]{for(unsigned i=0;i<n;++i)d.SetValue(i,s.GetValue(i)*w);});}
@@ -64,6 +65,8 @@ inline void Add(LocalTensor<float>d,LocalTensor<float>a,LocalTensor<float>b,unsi
 struct Pipe{template<AscendC::HardEvent E>int AllocEventID(){for(int i=0;i<7;++i)if(!AscendC::allocated[int(E)][i]){AscendC::allocated[int(E)][i]=true;return i;}assert(false);return -1;}template<AscendC::HardEvent E>void ReleaseEventID(int i){assert(AscendC::allocated[int(E)][i]&&!AscendC::flags[int(E)][i]);AscendC::allocated[int(E)][i]=false;}};
 inline Pipe*GetTPipePtr(){static Pipe p;return &p;}
 namespace deep_ep::ubx_combine_ep16::direct {
+constexpr bool kProbeFilter=DEEPEP_UBX_EP16_DIRECT_PROBE_FILTER!=0;
+constexpr unsigned kPacketBytes=7680;
 constexpr unsigned kMaxBs=128,kLanes=6,kTopK=8,kHidden=3584,kRawDataBytes=7168,kInputStride=7424,kFlagBlocks=120,kFlagWords=960,kNoToken=UINT32_MAX;
 struct RecvLayout{static constexpr unsigned plans=0,weights=512,pending=4608,flags=5120,sum=9216,work=9472,zero=11520,acc=15360,cast=29696,product=44032,input=58368,output=input+6*7424,readyFrame=output+2*7168,scratch=readyFrame+4096,bytes=scratch+512;};
 struct SendLayout{static constexpr unsigned scratch=130000;};
@@ -109,6 +112,8 @@ int main(){
  // Receiver retains Bank by reference; use a persistent bank for the real lifetime.
  Bank bank;Receiver r(ctx,bank,{ub.data()+32});r.Init();
  for(unsigned j=0;j<960;++j){unsigned k=j/120,f=(j%120)/8,w=j%8;float z=0,one=1;auto a=base+bank.Raw(0,k)+f*512+480+w*4;std::memcpy(a,&z,4);assert(!r.Ready(0));std::memcpy(a,&one,4);}
+ assert(AscendC::fullProbes==(kProbeFilter?896U:960U));
+ assert(AscendC::coarseProbes==(kProbeFilter?960U:0U));
  assert(r.Ready(0));r.Reduce(0);assert(r.Ready(1));r.Reduce(1);
  unsigned loaded=AscendC::payloadLoads;assert(r.Ready(2));r.Reduce(2);assert(AscendC::payloadLoads==loaded);
  r.Respond(0,7);r.Finish();
@@ -161,5 +166,5 @@ int main(){
 }
 '''
     src=tmp_path/'recv.cpp';src.write_text(code);exe=tmp_path/'recv'
-    subprocess.run([compiler,'-std=c++17','-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
+    subprocess.run([compiler,'-std=c++17','-DDEEPEP_UBX_EP16_DIRECT_PROBE_FILTER='+str(probe_filter),'-O2','-Wall','-Wextra','-Werror','-I',str(tmp_path),'-I',str(ROOT/'deep_ep/include'),str(src),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
