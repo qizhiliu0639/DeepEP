@@ -33,18 +33,19 @@ __aicore__ inline void RunGroup4Fast(
     if(ctx.generation>=3U)
         Load(ctx.peer_bases[ctx.rank]+bank.BankReady(0U),w[d::SendLayout::creditFrame],512U);
     PublishPreviousBank(ctx,w);AcquireBank(ctx,bank,w,ctx.generation>=3U);
-    constexpr uint32_t kFinalCores=kRecvCores+kSendCores-kMemberCores;
+    constexpr uint32_t kFinalCores=kFinal56?56U:kRecvCores+kSendCores-kMemberCores;
     if(core.index<kSendCores){
         RunSend(ctx,bank,w);
-        if(core.index>=kMemberCores){
-            Receiver receiver(ctx,bank,w);receiver.Init();
-            receiver.FinalStage(kRecvCores+core.index-kMemberCores,kFinalCores);
+        if(kFinal56 || core.index>=kMemberCores){
+            Receiver receiver(ctx,bank,w);
+            if constexpr(kFinal56)receiver.InitFinalOnly();else receiver.Init();
+            receiver.FinalStage(kFinal56?core.index:kRecvCores+core.index-kMemberCores,kFinalCores);
             receiver.Finish();
         }
     }else{
         Receiver receiver(ctx,bank,w);receiver.Init();
         receiver.PartialStage(core.index-kSendCores);
-        receiver.FinalStage(core.index-kSendCores,kFinalCores);
+        receiver.FinalStage(kFinal56?core.index:core.index-kSendCores,kFinalCores);
         receiver.Finish();
     }
     // Every local role drains before the next invocation can publish its credit.

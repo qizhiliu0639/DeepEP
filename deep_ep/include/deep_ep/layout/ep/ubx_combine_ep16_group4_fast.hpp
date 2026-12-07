@@ -16,7 +16,14 @@
 #ifndef DEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS
 #define DEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS 2
 #endif
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56
+#define DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56 0
+#endif
 namespace deep_ep::ubx_combine_ep16::group4_fast {
+constexpr bool kFinal56=DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56!=0;
+static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56==0 || DEEPEP_UBX_EP16_GROUP4_FAST_FINAL56==1,"Final56 must be0/1");
+UBX_GROUP4_LAYOUT_INLINE constexpr uint32_t FinalCount(uint32_t bs,uint32_t core){return core<bs?(bs-1U-core)/56U+1U:0U;}
+
 constexpr bool kTightProbe=DEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE!=0;
 constexpr uint32_t kOutputSlots=DEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS;
 static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE==0 || DEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE==1);

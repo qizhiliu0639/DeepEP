@@ -9,15 +9,20 @@ class Receiver {
 public:
     __aicore__ inline Receiver(const Context& ctx,const Bank& bank,AscendC::LocalTensor<uint8_t> w)
         :ctx_(ctx),bank_(bank),w_(w){}
-    __aicore__ inline void Init(){
+    __aicore__ inline void Init(){InitImpl(true);}
+    // A dedicated Final receiver emits dense BF16 only; no wire flags or
+    // partial BF16 scratch can be consumed by this role.
+    __aicore__ inline void InitFinalOnly(){InitImpl(false);}
+private:
+    __aicore__ inline void InitImpl(bool partial){
         using L=RecvLayout;
         Read(uint64_t(ctx_.source_plan),w_[L::plans],ctx_.bs*4U);
         Read(uint64_t(ctx_.source_weights),w_[L::weights],ctx_.bs*32U);
         AscendC::Duplicate(w_[L::zero].ReinterpretCast<float>(),0.0f,kFlagWords);
-        AscendC::Duplicate(w_[L::bf16+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
+        if(partial)AscendC::Duplicate(w_[L::bf16+kRawDataBytes].ReinterpretCast<uint32_t>(),uint32_t(0),8U);
         uint64_t mask[2]={0xffU,0U};
         for(uint32_t i=0;i<kOutputSlots;++i){
-            AscendC::Duplicate<float>(w_[L::output+i*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
+            if(partial)AscendC::Duplicate<float>(w_[L::output+i*kPacketBytes+480U].ReinterpretCast<float>(),1.0f,mask,uint8_t(15U),1U,16U);
             outputFree_[i]=GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[i]);
         }
@@ -29,6 +34,7 @@ public:
         probeFree_=GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
     }
+public:
     __aicore__ inline void PartialStage(uint32_t ordinal){
         using L=RecvLayout;
         AscendC::Duplicate(w_[L::rows].ReinterpretCast<uint32_t>(),kNoRow,kTaskSlots*8U);
@@ -111,9 +117,9 @@ public:
     }
     __aicore__ inline void FinalStage(uint32_t ordinal,uint32_t cores){
         using L=RecvLayout;
-        const WorkRange range=SplitRange(ctx_.bs,ordinal,cores);
+        const WorkRange range=kFinal56?WorkRange{ctx_.core,FinalCount(ctx_.bs,ctx_.core)}:SplitRange(ctx_.bs,ordinal,cores);
         auto pending=w_[L::pending].ReinterpretCast<uint32_t>();
-        for(uint32_t i=0;i<range.count;++i)pending.SetValue(i,range.begin+i);
+        for(uint32_t i=0;i<range.count;++i)pending.SetValue(i,kFinal56?range.begin+56U*i:range.begin+i);
         uint32_t left=range.count,scan=0U;
         while(left){
             const uint32_t token=pending.GetValue(scan);
