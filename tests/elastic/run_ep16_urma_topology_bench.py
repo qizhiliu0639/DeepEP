@@ -165,6 +165,90 @@ def summarize_ranks(per_rank_samples_us: list[list[float]], byte_info: dict[str,
     }
 
 
+def expected_owner_count(mode_name: str, rank: int, qps: int) -> int:
+    if mode_name == "clos_4" and rank % 4 != 0:
+        return 0
+    if mode_name == "clos_8_sameplane" and rank & 2:
+        return 0
+    if mode_name == "clos_8_crossplane" and rank >= 8:
+        return 0
+    if mode_name == "clos_12" and rank >= 12:
+        return 0
+    links = {"fm_single": 1, "fm_all3": 3, "clos_4": 3,
+             "clos_8_sameplane": 6, "clos_8_crossplane": 4, "clos_12": 8,
+             "clos_16_sameplane": 6, "clos_16_crossplane": 6,
+             "clos_16_concurrent": 12, "clos_16_staggered": 12,
+             "combine_4x4": 15, "combine_8x2": 9}
+    return links[mode_name] * qps
+
+
+def inspect_ownership(rows: list) -> dict:
+    """Return counts only. Raw queue/state addresses must stay process-private."""
+    seen = [dict() for _ in range(4)]
+    enabled = invalid = aliases = 0
+    owners = set()
+    if len(rows) != 56 or any(len(peers) != 16 for peers in rows):
+        return {"passed": False, "enabled": 0, "owners": 0, "invalid": 1, "aliases": 0}
+    for core, peers in enumerate(rows):
+        for peer, item in enumerate(peers):
+            if len(item) != 8:
+                invalid += 1
+                continue
+            active, target, physical, *rest = item
+            if active == 0:
+                continue
+            enabled += 1
+            owners.add(core)
+            if active != 1 or target != peer or physical != core or rest[4] != 0:
+                invalid += 1
+            for column, address in enumerate(rest[:4]):
+                if address == 0:
+                    invalid += 1
+                    continue
+                previous = seen[column].get(address)
+                if previous is not None and previous != core:
+                    aliases += 1
+                seen[column][address] = core
+    return {"passed": invalid == 0 and aliases == 0, "enabled": enabled,
+            "owners": len(owners), "invalid": invalid, "aliases": aliases}
+
+
+def validate_args(args: argparse.Namespace) -> argparse.Namespace:
+    args.mode_list = [x.strip() for x in args.modes.split(",") if x.strip()] if args.modes else list(SUITES[args.suite])
+    try:
+        args.bs_list = [int(x) for x in args.bs.split(",") if x.strip()]
+        args.qps_list = [int(x) for x in args.qps.split(",") if x.strip()]
+    except ValueError as exc:
+        raise ValueError("BS and QP lists must contain integers") from exc
+    args.transport_list = [x.strip().lower() for x in args.transports.split(",") if x.strip()]
+    if not args.mode_list or any(x not in MODE_SPECS for x in args.mode_list):
+        raise ValueError("Unknown or empty mode list")
+    if not args.bs_list or any(x not in (32, 64, 128, 256, 512) for x in args.bs_list):
+        raise ValueError("BS must be 32, 64, 128, 256 or 512")
+    if not args.qps_list or any(x not in (1, 2) for x in args.qps_list):
+        raise ValueError("QP split lanes must be 1 or 2")
+    if not args.transport_list or any(x not in TRANSPORT_IDS for x in args.transport_list):
+        raise ValueError("Unknown or empty transport list")
+    if not 1 <= args.chunk_tokens <= 512 or args.warmup < 0 or args.iters < 1:
+        raise ValueError("Invalid chunk_tokens, warmup or iters")
+    if not 132 <= args.workspace_mib <= 8192:
+        raise ValueError("Workspace must be 132..8192 MiB")
+    limit = (16 if all(m in ("fm_single", "fm_all3") for m in args.mode_list) else 4) << 20
+    if args.bytes_override < 0 or align32(args.bytes_override) > limit:
+        raise ValueError("bytes_override exceeds a selected mode's receive slot")
+    return args
+
+
+def checkpoint(path: str, payload: dict) -> None:
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(target)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="EP16 URMA vs MTE topology benchmark")
     p.add_argument("--suite", default="all", choices=sorted(SUITES.keys()))
@@ -180,11 +264,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--use-1g-huge-pages", action="store_true")
     p.add_argument("--endpoint", default="", help="SHMEM bootstrap ip:port (defaults to MASTER_ADDR:29600)")
     p.add_argument("--output", default="", help="Optional JSON output path (rank 0)")
-    return p.parse_args()
+    return validate_args(p.parse_args())
 
 
 def main() -> None:
-    args = parse_args()
+    args = parse_args()  # Complete CLI admission before importing runtime/device modules.
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
@@ -195,141 +279,171 @@ def main() -> None:
     world = int(os.environ["WORLD_SIZE"])
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
     if world != 16:
-        raise RuntimeError(f"EP16 URMA topology bench requires WORLD_SIZE=16, got {world}")
-
+        raise RuntimeError("EP16 URMA topology bench requires WORLD_SIZE=16")
+    os.environ["DEEPEP_LL_BACKEND"] = "mte"
+    if os.environ.get("DEEPEP_SHMEM_DENSE_QPS") != "1":
+        raise RuntimeError("This benchmark requires DEEPEP_SHMEM_DENSE_QPS=1")
     torch.npu.set_device(local_rank)
     dist.init_process_group(backend="hccl", rank=rank, world_size=world)
-
     native = require_native("run_ep16_urma_bench")
     native.init_jit(str(Path(deep_ep.__file__).resolve().parent))
+    frequency = float(native.low_latency_clock_cycles_per_second)
+    if not math.isfinite(frequency) or frequency <= 0:
+        raise RuntimeError("Invalid native system counter frequency")
+    cycles_per_us = frequency / 1e6
+    endpoint = args.endpoint or f"{os.environ.get('MASTER_ADDR', '127.0.0.1')}:29600"
+    runtime = None
+    current_case = None
+    report = {
+        "status": "RUNNING", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "world": world, "use_1g_huge_pages": args.use_1g_huge_pages,
+        "workspace_mib": args.workspace_mib, "chunk_tokens": args.chunk_tokens,
+        "warmup": args.warmup, "iters": args.iters, "cycles_per_us": cycles_per_us,
+        "cycle_frequency_source": "native.low_latency_clock_cycles_per_second",
+        "timing_scope": "traffic_dependency_model_not_numeric_combine",
+        "event_scope": "diagnostic_launch_envelope_not_isolated_kernel",
+        "results": [],
+    }
 
-    master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
-    endpoint = args.endpoint or f"{master_addr}:29600"
-    ws_bytes = args.workspace_mib * 1024 * 1024
-    if os.environ.get("DEEPEP_SHMEM_DENSE_QPS", "0") != "1" and rank == 0:
-        print("[WARN] Recommend setting DEEPEP_SHMEM_DENSE_QPS=1 so all (peer, qp) pairs are enabled.", flush=True)
+    def save():
+        if rank == 0:
+            checkpoint(args.output, report)
 
-    runtime = native.Runtime(rank, world, ws_bytes, endpoint, 120, True, args.use_1g_huge_pages)
-    stream = torch.npu.current_stream()
-    timing = torch.zeros((4,), dtype=torch.int64, device=f"npu:{local_rank}")
+    def gather(value):
+        values = [None] * world
+        dist.all_gather_object(values, value)
+        return values
 
-    modes = [m.strip() for m in args.modes.split(",") if m.strip()] if args.modes else SUITES[args.suite]
-    bs_list = [int(x) for x in args.bs.split(",") if x.strip()]
-    transports = [t.strip().lower() for t in args.transports.split(",") if t.strip()]
-    qps_list = [int(x) for x in args.qps.split(",") if x.strip()]
-
-    results = []
-    epoch = 1
+    def checked_payload(phase):
+        # No SDK control API runs concurrently with device submissions or HCCL.
+        torch.npu.synchronize()
+        runtime.barrier()
+        local = native.check_ep16_urma_bench_buffers(
+            runtime, mode_id, bs, args.bytes_override, case_seed)
+        sanitized = {key: int(local[key]) for key in
+                     ("checked_bytes", "mismatched_bytes", "guard_mismatches", "active")}
+        results = gather(sanitized)
+        bad = sum(v["mismatched_bytes"] != 0 or v["guard_mismatches"] != 0 or
+                  v["active"] != int(expected_owner_count(mode_name, r, qps) > 0) or
+                  v["checked_bytes"] < int(v["active"] == 1)
+                  for r, v in enumerate(results))
+        if bad:
+            if rank == 0:
+                report["validation_failure"] = {"phase": phase, "failed_ranks": bad, "ranks": results}
+                save()
+            raise RuntimeError(f"Payload validation failed on {bad} ranks during {phase}")
+        return results
 
     try:
-        # Calibrate GetSystemCycle -> microseconds using a single warmup kernel + npu.Event.
-        native.reset_ep16_urma_bench_signals(runtime)
-        runtime.barrier()
-        ev_s = torch.npu.Event(enable_timing=True)
-        ev_e = torch.npu.Event(enable_timing=True)
-        torch.npu.synchronize()
-        ev_s.record(stream)
-        native.run_ep16_urma_bench(runtime, timing, 1, 0, 512, 1, 1, 0, epoch, stream.npu_stream)
-        ev_e.record(stream)
-        torch.npu.synchronize()
-        epoch += 1
-        t_host = timing.cpu().tolist()
-        cyc = max(1, t_host[2] - t_host[0])
-        ev_us = max(1e-3, ev_s.elapsed_time(ev_e) * 1000.0)
-        cycles_per_us = cyc / ev_us
-        # Use median cycles_per_us across ranks for stability (Ascend 950 counter is typically ~50 MHz).
-        all_cpu = [None] * world
-        dist.all_gather_object(all_cpu, cycles_per_us)
-        cycles_per_us = statistics.median(all_cpu)
-        if rank == 0:
-            print(f"# Calibrated system clock: {cycles_per_us:.3f} cycles/us (raw ev={ev_us:.2f} us)", flush=True)
-
-        for mode_name in modes:
-            mode_id, group_tag, desc = MODE_SPECS[mode_name]
-            for bs in bs_list:
+        save()
+        runtime = native.Runtime(rank, world, args.workspace_mib << 20, endpoint,
+                                 120, True, args.use_1g_huge_pages)
+        stream = torch.npu.current_stream()
+        timing = torch.zeros((4,), dtype=torch.int64, device=f"npu:{local_rank}")
+        ev_s, ev_e = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+        case_number = 0
+        for mode_name in args.mode_list:
+            mode_id, group_tag, description = MODE_SPECS[mode_name]
+            for bs in args.bs_list:
                 num_chunks = choose_chunks(mode_name, bs, args.chunk_tokens)
                 byte_info = mode_bytes_per_rank(mode_name, bs, args.bytes_override)
-                for qps in qps_list:
-                    for transport in transports:
+                for qps in args.qps_list:
+                    for transport in args.transport_list:
+                        case_number += 1
+                        case_seed = 1009 + case_number
                         tid = TRANSPORT_IDS[transport]
-                        native.reset_ep16_urma_bench_signals(runtime)
+                        current_case = dict(mode=mode_name, bs=bs, qps_per_peer=qps, transport=transport)
+                        report["current_case"] = current_case
+                        save()
+                        torch.npu.synchronize()
                         runtime.barrier()
+                        native.prepare_ep16_urma_bench_buffers(runtime, case_seed)
+                        runtime.barrier()
+                        # Metadata stays private. Only alias/pass counts leave the process.
+                        inspection = torch.zeros((56, 16, 8), dtype=torch.int64, device=timing.device)
+                        native.inspect_ep16_urma_bench_qps(runtime, inspection, mode_id, qps, stream.npu_stream)
+                        torch.npu.synchronize()
+                        private_rows = inspection.cpu().tolist()
+                        local_ownership = inspect_ownership(private_rows)
+                        expected_owners = expected_owner_count(mode_name, rank, qps)
+                        local_ownership["expected_enabled"] = expected_owners
+                        local_ownership["passed"] &= local_ownership["enabled"] == expected_owners
+                        local_ownership["passed"] &= local_ownership["owners"] == (qps if mode_name == "clos_16_staggered" else expected_owners)
+                        ownership = gather(local_ownership)
+                        del private_rows, inspection
+                        if any(not v["passed"] for v in ownership):
+                            report["ownership_failure"] = ownership
+                            raise RuntimeError("QP ownership inspection failed; private queue addresses withheld")
                         epoch = 1
-                        # Warmup (compile JIT + establish QP paths + populate pages)
-                        for _ in range(args.warmup):
-                            native.run_ep16_urma_bench(
-                                runtime, timing, mode_id, tid, bs, num_chunks, qps,
-                                args.bytes_override, epoch, stream.npu_stream,
-                            )
-                            torch.npu.synchronize()
-                            runtime.barrier()
+
+                        def run():
+                            nonlocal epoch
+                            native.run_ep16_urma_bench(runtime, timing, mode_id, tid, bs, num_chunks,
+                                qps, args.bytes_override, epoch, stream.npu_stream)
                             epoch += 1
 
-                        samples_us: list[float] = []
-                        event_us_list: list[float] = []
+                        # Compile and payload-check before any timing, even with --warmup=0.
+                        run()
+                        torch.npu.synchronize()
+                        first_validation = checked_payload("before_samples")
+                        for _ in range(args.warmup):
+                            runtime.barrier()
+                            run()
+                            torch.npu.synchronize()
+                        samples, envelopes, raw_cycles, active_flags = [], [], [], []
                         for _ in range(args.iters):
                             runtime.barrier()
                             ev_s.record(stream)
-                            native.run_ep16_urma_bench(
-                                runtime, timing, mode_id, tid, bs, num_chunks, qps,
-                                args.bytes_override, epoch, stream.npu_stream,
-                            )
+                            run()
                             ev_e.record(stream)
                             torch.npu.synchronize()
-                            epoch += 1
-                            vals = timing.cpu().tolist()
+                            vals = [int(v) for v in timing.cpu().tolist()]
+                            raw_cycles.append(vals)
+                            active_flags.append(vals[3])
                             if vals[3] == 1:
-                                samples_us.append((vals[2] - vals[0]) / cycles_per_us)
-                                event_us_list.append(ev_s.elapsed_time(ev_e) * 1000.0)
-
-                        gathered_cyc = [None] * world
-                        gathered_ev = [None] * world
-                        dist.all_gather_object(gathered_cyc, samples_us)
-                        dist.all_gather_object(gathered_ev, event_us_list)
-
+                                samples.append((vals[2] - vals[0]) / cycles_per_us)
+                                envelopes.append(ev_s.elapsed_time(ev_e) * 1000.0)
+                        last_validation = checked_payload("after_samples")
+                        all_cycles, all_events = gather(samples), gather(envelopes)
+                        all_raw, all_active = gather(raw_cycles), gather(active_flags)
+                        bad_timing = sum(
+                            len(flags) != args.iters or
+                            any(v != int(expected_owner_count(mode_name, r, qps) > 0) for v in flags) or
+                            len(cyc) != (args.iters if expected_owner_count(mode_name, r, qps) else 0) or
+                            any(not math.isfinite(x) or x <= 0 for x in cyc)
+                            for r, (cyc, flags) in enumerate(zip(all_cycles, all_active)))
+                        if bad_timing:
+                            raise RuntimeError("Incomplete or invalid benchmark timing samples")
                         if rank == 0:
-                            cyc_stats = summarize_ranks(gathered_cyc, byte_info)
-                            ev_stats = summarize_ranks(gathered_ev, byte_info)
-                            row = {
-                                "group": group_tag,
-                                "mode": mode_name,
-                                "description": desc,
-                                "transport": transport,
-                                "bs": bs,
-                                "qps_per_peer": qps,
-                                "num_chunks": num_chunks,
-                                "bytes_override": args.bytes_override,
-                                "cycle_metrics": cyc_stats,
-                                "event_metrics": ev_stats,
-                            }
-                            results.append(row)
-                            print(
-                                f"[{group_tag}] {mode_name:18s} | {transport:4s} | BS={bs:3d} | qp={qps} | "
-                                f"chk={num_chunks:2d} | Mean={cyc_stats['slowest_mean_us']:7.2f} us "
-                                f"(med={cyc_stats['median_mean_us']:7.2f}, P99={cyc_stats['slowest_p99_us']:7.2f}) | "
-                                f"BW={cyc_stats['effective_total_gbps']:6.2f} GB/s "
-                                f"(Clos={cyc_stats['effective_clos_gbps']:6.2f}, FM={cyc_stats['effective_fm_gbps']:6.2f})",
-                                flush=True,
-                            )
+                            row = dict(current_case, group=group_tag, description=description,
+                                status="PASS", seed=case_seed, num_chunks=num_chunks,
+                                bytes_override=args.bytes_override,
+                                timing_scope=report["timing_scope"], event_scope=report["event_scope"],
+                                cycle_metrics=summarize_ranks(all_cycles, byte_info),
+                                event_metrics=summarize_ranks(all_events, byte_info),
+                                per_rank_cycles_us=all_cycles, per_rank_event_us=all_events,
+                                per_rank_raw_cycles=all_raw, per_rank_active=all_active,
+                                ownership_ranks=ownership, first_validation_ranks=first_validation,
+                                final_validation_ranks=last_validation)
+                            report["results"].append(row)
+                            save()
+                            print(f"{mode_name} {transport} BS{bs} qp{qps}: "
+                                  f"{row['cycle_metrics']['slowest_mean_us']:.3f} us", flush=True)
+        report["status"] = "PASS"
+        report.pop("current_case", None)
+        save()
+    except Exception:
+        report["status"] = "FAILED"
+        report["failed_case"] = current_case
+        # Avoid persisting exception strings that may embed private QP addresses.
+        save()
+        raise
     finally:
-        runtime.close()
-        dist.destroy_process_group()
-
-    if rank == 0 and args.output:
-        out_path = Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "world": world,
-            "use_1g_huge_pages": args.use_1g_huge_pages,
-            "chunk_tokens": args.chunk_tokens,
-            "warmup": args.warmup,
-            "iters": args.iters,
-            "cycles_per_us": cycles_per_us,
-            "results": results,
-        }
-        out_path.write_text(json.dumps(payload, indent=2))
-        print(f"Saved results to {out_path}", flush=True)
+        try:
+            if runtime is not None:
+                runtime.close()
+        finally:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":

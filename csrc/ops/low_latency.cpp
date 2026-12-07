@@ -28,6 +28,7 @@
 #include "kernels/ep/combine_ep16_plane8.hpp"
 #include "kernels/ep/combine_ep16_group4_fast.hpp"
 #include "kernels/ep/urma_bench_ep16.hpp"
+#include "kernels/ep/urma_bench_validation.hpp"
 #include "deep_ep/comm/comm_args.hpp"
 #include "../kernels/combine/low_latency/launch.hpp"
 #include "../kernels/runtime/clock_alignment.h"
@@ -765,9 +766,70 @@ void bind_low_latency(py::module_& module)
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }
     });
+    auto require_urma_bench = [](Session& session) {
+        namespace b=deep_ep::ubx_ep16_urma_bench;
+        if(session.world()!=int(b::kWorld) || !session.udma() || session.ll_rdma() ||
+           session.capacity()<b::Workspace::kTotalBytes)
+            throw std::invalid_argument("EP16 benchmark requires an isolated UDMA Runtime and >=132 MiB workspace");
+    };
+    module.def("prepare_ep16_urma_bench_buffers",[require_urma_bench](Session& session,uint32_t seed) {
+        require_urma_bench(session);
+        auto* base=static_cast<uint8_t*>(session.workspace());
+        const uint32_t rank=uint32_t(session.rank());
+        py::gil_scoped_release release;
+        deep_ep::ubx_ep16_urma_bench::PrepareBuffers(rank,seed,
+            [&](uint64_t off,const uint8_t* data,size_t bytes) {
+                if(aclrtMemcpy(base+off,bytes,data,bytes,ACL_MEMCPY_HOST_TO_DEVICE)!=0)
+                    throw std::runtime_error("Benchmark source initialization failed");
+            },[&](uint64_t off,uint64_t bytes,uint8_t value) {
+                if(aclrtMemset(base+off,bytes,int(value),bytes)!=0)
+                    throw std::runtime_error("Benchmark receive/signal initialization failed");
+            });
+    },py::arg("session"),py::arg("seed"));
+    module.def("check_ep16_urma_bench_buffers",[require_urma_bench](Session& session,int mode,int bs,int bytes_override,uint32_t seed) {
+        namespace b=deep_ep::ubx_ep16_urma_bench;
+        require_urma_bench(session);
+        if(mode<0 || mode>=int(b::kNumModes) || bs<=0 || bs>int(b::kMaxBs) || bytes_override<0 ||
+           bytes_override>int(b::Workspace::kMaxFmLinkBytes))
+            throw std::invalid_argument("Invalid benchmark validation dimensions");
+        const auto m=static_cast<b::BenchMode>(mode);
+        if(m!=b::BenchMode::FmSingle && m!=b::BenchMode::FmAll3 &&
+           bytes_override>int(b::Workspace::kMaxClosLinkBytes))
+            throw std::invalid_argument("Benchmark Clos payload exceeds its slot");
+        auto* base=static_cast<uint8_t*>(session.workspace());
+        b::BufferCheck checked;
+        {
+            py::gil_scoped_release release;
+            checked=b::CheckBuffers(m,uint32_t(session.rank()),uint32_t(bs),uint32_t(bytes_override),seed,
+                [&](uint64_t off,uint8_t* data,size_t bytes) {
+                    if(aclrtMemcpy(data,bytes,base+off,bytes,ACL_MEMCPY_DEVICE_TO_HOST)!=0)
+                        throw std::runtime_error("Benchmark payload validation read failed");
+                });
+        }
+        py::dict out;
+        out["checked_bytes"]=checked.checked_bytes;out["mismatched_bytes"]=checked.mismatched_bytes;
+        out["guard_mismatches"]=checked.guard_mismatches;out["active"]=b::RankActive(m,uint32_t(session.rank()));
+        return out;
+    },py::arg("session"),py::arg("mode"),py::arg("bs"),py::arg("bytes_override"),py::arg("seed"));
+    module.def("inspect_ep16_urma_bench_qps",[require_urma_bench](Session& session,py::object output,int mode,int qps,uintptr_t stream) {
+        namespace b=deep_ep::ubx_ep16_urma_bench;
+        require_urma_bench(session);
+        if(!stream || mode<0 || mode>=int(b::kNumModes) || qps<1 || qps>int(b::kMaxQpsPerPeer))
+            throw std::invalid_argument("Invalid benchmark QP inspection dimensions");
+        void* out=tensor(output,{b::kCores,b::kWorld,8},"int64");
+        int32_t device=-1;
+        if(aclrtGetDevice(&device)!=0 || output.attr("device").attr("type").cast<std::string>()!="npu" ||
+           output.attr("device").attr("index").cast<int>()!=device)
+            throw std::invalid_argument("Benchmark inspection output must be on the current NPU");
+        void* base=session.workspace();const auto cores=pin_session_cores(session);
+        const auto ub=deep_ep::jit_num_ubuf_bytes_per_vec_core();
+        py::gil_scoped_release release;
+        deep_ep::launch_ep16_urma_bench_inspect(base,out,uint32_t(mode),uint32_t(session.rank()),uint32_t(qps),cores,ub,reinterpret_cast<void*>(stream));
+    },py::arg("session"),py::arg("output"),py::arg("mode"),py::arg("qps"),py::arg("stream"));
     module.def(
         "reset_ep16_urma_bench_signals",
-        [](Session& session) {
+        [require_urma_bench](Session& session) {
+            require_urma_bench(session);
             namespace b = deep_ep::ubx_ep16_urma_bench;
             if (session.world() != int(b::kWorld))
                 throw std::invalid_argument("EP16 URMA bench requires a 16-rank Runtime");
@@ -782,8 +844,9 @@ void bind_low_latency(py::module_& module)
         py::arg("session"));
     module.def(
         "run_ep16_urma_bench",
-        [](Session& session, py::object timing_tensor, int mode, int transport, int bs, int num_chunks,
+        [require_urma_bench](Session& session, py::object timing_tensor, int mode, int transport, int bs, int num_chunks,
            int qps_per_peer, int bytes_override, uint64_t epoch, uintptr_t stream_address) {
+            require_urma_bench(session);
             namespace b = deep_ep::ubx_ep16_urma_bench;
             if (session.world() != int(b::kWorld))
                 throw std::invalid_argument("EP16 URMA bench requires a 16-rank Runtime");

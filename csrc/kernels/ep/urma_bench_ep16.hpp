@@ -46,7 +46,7 @@ inline void launch_ep16_urma_bench(
     const auto bench_mode = static_cast<b::BenchMode>(mode);
     const bool is_clos = bench_mode != b::BenchMode::FmSingle && bench_mode != b::BenchMode::FmAll3 &&
                          bench_mode != b::BenchMode::Combine4x4 && bench_mode != b::BenchMode::Combine8x2;
-    if (is_clos && bytes_override > b::Workspace::kMaxClosLinkBytes)
+    if ((is_clos || bench_mode==b::BenchMode::Combine4x4 || bench_mode==b::BenchMode::Combine8x2) && bytes_override > b::Workspace::kMaxClosLinkBytes)
         throw std::invalid_argument("EP16 URMA bench Clos bytes_override exceeds 4 MiB Clos slot");
 
     const std::string source = std::format(R"(
@@ -76,6 +76,30 @@ static void __instantiate_kernel() {{
     launch.num_blocks = cores;
     launch.num_ubuf_bytes = ub_bytes;
     jit->launch(kernel, launch, sym_base, timing_out, rank, bs, num_chunks, qps_per_peer, bytes_override, epoch);
+}
+
+inline void launch_ep16_urma_bench_inspect(
+    void* sym_base,void* out,uint32_t mode,uint32_t rank,uint32_t qps,
+    uint32_t cores,uint32_t ub_bytes,void* stream){
+    namespace b=ubx_ep16_urma_bench;
+    if(!sym_base || !out || !stream || mode>=b::kNumModes || rank>=b::kWorld ||
+       cores!=b::kCores || qps<1U || qps>b::kMaxQpsPerPeer || ub_bytes<1024U)
+        throw std::invalid_argument("EP16 URMA inspector requires valid buffers/mode/rank,56 cores and1/2 lanes");
+    const std::string source=std::format(R"(
+#include <deep_ep/impls/ep/ubx_ep16_urma_bench.hpp>
+using namespace deep_ep::ubx_ep16_urma_bench;
+extern "C" [[bisheng::core_ratio(0,1)]] __global__ __aicore__ void ep16_urma_inspect_jit(
+    __gm__ uint8_t* sym_base,__gm__ uint64_t* out,uint32_t rank,uint32_t qps) {{
+    (void)sym_base;
+    RunEp16UrmaInspect<static_cast<BenchMode>({}U),{}U>(out,rank,qps);
+}}
+static void __instantiate_kernel() {{auto p=reinterpret_cast<void*>(&ep16_urma_inspect_jit);(void)p;}}
+)",mode,ub_bytes);
+    deep_jit::ascend::CompilerOptions options;options.extra_bisheng_flags=combine_ep16_flags(0U);
+    const auto kernel=jit->compile(std::format("ep16_urma_inspect_m{}",mode),source,options);
+    deep_jit::ascend::LaunchOptions launch;launch.stream=static_cast<aclrtStream>(stream);
+    launch.num_blocks=cores;launch.num_ubuf_bytes=ub_bytes;
+    jit->launch(kernel,launch,sym_base,out,rank,qps);
 }
 
 }  // namespace deep_ep

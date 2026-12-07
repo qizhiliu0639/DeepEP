@@ -100,10 +100,12 @@ int main() {
                     const auto a = AssignCore(mode, r, c, qps);
                     if (a.role == CoreRole::PrimarySend) {
                         ++primary_assigned;
-                        assert(owned_qps.insert({a.peer, a.qp}).second);
+                        assert(PhysicalQp(c)==c && c<32);
+                        assert(owned_qps.insert({a.peer, PhysicalQp(c)}).second);
                     } else if (a.role == CoreRole::Hop2Send) {
                         ++hop2_assigned;
-                        assert(owned_qps.insert({a.peer, a.qp}).second);
+                        assert(PhysicalQp(c)==c && c<32);
+                        assert(owned_qps.insert({a.peer, PhysicalQp(c)}).second);
                     } else if (a.role == CoreRole::StaggeredSend) {
                         ++stag_assigned;
                     }
@@ -208,6 +210,14 @@ inline void* aclshmem_ptr(void* p, int) { return p; }
 template <class T, int Pipe, const aclshmemx_udma_op_config_t& Cfg>
 inline void aclshmemx_udma_qp_put_nbi(T*, T*, T*, uint32_t, uint32_t, uint32_t, int32_t) {}
 inline void aclshmemx_udma_qp_quiet(uint32_t, uint32_t) {}
+struct aclshmemi_udma_wq_ctx_t{uint64_t state_addr=1,buf_addr=2;};
+struct aclshmemi_udma_cq_ctx_t{uint64_t state_addr=3,buf_addr=4;};
+struct BenchTable{uint64_t sq_ptr=1,scq_ptr=1;};
+struct BenchInfo{uint32_t qp_num=32;};
+inline BenchInfo* aclshmemi_udma_qp_info_fetch(){static BenchInfo info;return &info;}
+inline BenchTable* aclshmemi_udma_active_table(BenchInfo*){static BenchTable table;return &table;}
+inline uint32_t aclshmemi_udma_compute_slot(uint32_t peer,uint32_t){return peer;}
+inline aclshmemi_udma_wq_ctx_t* aclshmemi_udma_get_qp_ctx(BenchInfo*,uint32_t,uint32_t){static aclshmemi_udma_wq_ctx_t ctx;return &ctx;}
 """)
     code = r"""
 #define __CCE_AICORE__ 1

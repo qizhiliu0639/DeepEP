@@ -152,10 +152,10 @@ __aicore__ inline void RunEp16UrmaBench(
         return;
     }
 
-    const uint64_t local_epoch_off = Workspace::EpochSrc(core);
-    WriteLocalEpoch(sym_base, local_epoch_off, epoch, sig_ub);
-
     const CoreAssignment task = AssignCore(kMode, rank, core, qps_per_peer);
+    const uint32_t physical_qp=PhysicalQp(core);
+    const uint64_t local_epoch_off = Workspace::EpochSrc(core);
+    if(task.role!=CoreRole::Idle)WriteLocalEpoch(sym_base, local_epoch_off, epoch, sig_ub);
     uint64_t t_hop1_done = t_start;
 
     if constexpr (kMode == BenchMode::Clos16AllStaggered) {
@@ -171,12 +171,12 @@ __aicore__ inline void RunEp16UrmaBench(
                 const uint64_t sig = Workspace::WaveSig(w, task.qp);
                 IssueChunkAndSignal<kTransport>(
                     sym_base, dst, src, qp_slice.bytes, sig, local_epoch_off, epoch,
-                    peer, task.qp, wqe_ub, stage_ub, sig_ub);
+                    peer, physical_qp, wqe_ub, stage_ub, sig_ub);
                 WaitLocalEpoch(sym_base, Workspace::WaveSig(w, task.qp), epoch, sig_ub);
             }
             if constexpr (kTransport == BenchTransport::Urma) {
                 for (uint32_t w = 0U; w < 12U; ++w) {
-                    aclshmemx_udma_qp_quiet(ClosStaggerTarget(rank, w), task.qp);
+                    aclshmemx_udma_qp_quiet(ClosStaggerTarget(rank, w), physical_qp);
                 }
             }
         }
@@ -203,10 +203,10 @@ __aicore__ inline void RunEp16UrmaBench(
                 const uint64_t sig = Workspace::Hop1Sig(rank, c, task.qp);
                 IssueChunkAndSignal<kTransport>(
                     sym_base, dst, src, cs.bytes, sig, local_epoch_off, epoch,
-                    task.peer, task.qp, wqe_ub, stage_ub, sig_ub);
+                    task.peer, physical_qp, wqe_ub, stage_ub, sig_ub);
             }
             if constexpr (kTransport == BenchTransport::Urma) {
-                aclshmemx_udma_qp_quiet(task.peer, task.qp);
+                aclshmemx_udma_qp_quiet(task.peer, physical_qp);
             }
             if (core == 0U) t_hop1_done = static_cast<uint64_t>(AscendC::GetSystemCycle());
         } else if (task.role == CoreRole::Hop2Send) {
@@ -228,10 +228,10 @@ __aicore__ inline void RunEp16UrmaBench(
                 const uint64_t sig = Workspace::Hop2Sig(rank, c, task.qp);
                 IssueChunkAndSignal<kTransport>(
                     sym_base, dst, src, cs.bytes, sig, local_epoch_off, epoch,
-                    task.peer, task.qp, wqe_ub, stage_ub, sig_ub);
+                    task.peer, physical_qp, wqe_ub, stage_ub, sig_ub);
             }
             if constexpr (kTransport == BenchTransport::Urma) {
-                aclshmemx_udma_qp_quiet(task.peer, task.qp);
+                aclshmemx_udma_qp_quiet(task.peer, physical_qp);
             }
         }
         if (core == 0U) {
@@ -263,10 +263,10 @@ __aicore__ inline void RunEp16UrmaBench(
                 const uint64_t sig = Workspace::Hop1Sig(rank, c, task.qp);
                 IssueChunkAndSignal<kTransport>(
                     sym_base, dst, src, cs.bytes, sig, local_epoch_off, epoch,
-                    task.peer, task.qp, wqe_ub, stage_ub, sig_ub);
+                    task.peer, physical_qp, wqe_ub, stage_ub, sig_ub);
             }
             if constexpr (kTransport == BenchTransport::Urma) {
-                aclshmemx_udma_qp_quiet(task.peer, task.qp);
+                aclshmemx_udma_qp_quiet(task.peer, physical_qp);
             }
         }
         if (core == 0U) {
@@ -280,6 +280,14 @@ __aicore__ inline void RunEp16UrmaBench(
         }
     }
 
+    // Each active owner reaches here only after its own final Quiet (URMA)
+    // or MTE payload/signal drain. Idle cores neither write nor join this set.
+    if(task.role!=CoreRole::Idle)WriteLocalEpoch(sym_base,Workspace::CoreDone(core),epoch,sig_ub);
+    if(core==0U){
+        for(uint32_t owner=0U;owner<kCores;++owner)
+            if(AssignCore(kMode,rank,owner,qps_per_peer).role!=CoreRole::Idle)
+                WaitLocalEpoch(sym_base,Workspace::CoreDone(owner),epoch,sig_ub);
+    }
     if (core == 0U && timing_out != nullptr) {
         const uint64_t t_end = static_cast<uint64_t>(AscendC::GetSystemCycle());
         sig_ub.SetValue(0U, t_start);
@@ -295,6 +303,57 @@ __aicore__ inline void RunEp16UrmaBench(
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
     }
 }
+// Untimed read-only diagnostic. Row[core][peer] contains private queue addresses
+// for local validation only; callers must not export these addresses in evidence.
+template<BenchMode kMode,uint32_t kUbBytes>
+__aicore__ inline void RunEp16UrmaInspect(__gm__ uint64_t* out,uint32_t rank,uint32_t qps){
+    static_assert(kUbBytes>=1024U,"Inspector UB row");
+    const uint32_t core=AscendC::GetBlockIdx();
+    EP_DEVICE_ASSERT(out && core<kCores && rank<kWorld && qps>=1U && qps<=2U);
+    AscendC::TPipe pipe;AscendC::TBuf<AscendC::QuePosition::VECCALC> buf;
+    pipe.InitBuffer(buf,1024U);const auto rows=buf.Get<uint64_t>();
+    for(uint32_t i=0U;i<128U;++i)rows.SetValue(i,0ULL);
+    const auto task=AssignCore(kMode,rank,core,qps);
+    if(task.role!=CoreRole::Idle){
+        const uint32_t peers=task.role==CoreRole::StaggeredSend?12U:1U;
+        for(uint32_t i=0U;i<peers;++i){
+            const uint32_t peer=task.role==CoreRole::StaggeredSend?ClosStaggerTarget(rank,i):task.peer;
+            const uint32_t base=peer*8U,physical=PhysicalQp(core);
+            uint64_t status=0U,sqstate=0U,cqstate=0U,sqbuf=0U,cqbuf=0U;
+            auto* info=aclshmemi_udma_qp_info_fetch();
+            if(!info)status|=128U;
+            else if(physical>=info->qp_num)status|=1U;
+            else {
+                auto* table=aclshmemi_udma_active_table(info);
+                if(!table)status|=256U;
+                else if(!table->sq_ptr || !table->scq_ptr)status|=2U;
+                else {
+                    const uint32_t slot=aclshmemi_udma_compute_slot(peer,UINT32_MAX);
+                    auto* sq=aclshmemi_udma_get_qp_ctx(info,slot,physical);
+                    auto* cq=reinterpret_cast<__gm__ aclshmemi_udma_cq_ctx_t*>(table->scq_ptr+
+                        (uint64_t(slot)*info->qp_num+physical)*sizeof(aclshmemi_udma_cq_ctx_t));
+                    if(!sq)status|=4U;
+                    else {sqstate=sq->state_addr;sqbuf=sq->buf_addr;}
+                    cqstate=cq->state_addr;cqbuf=cq->buf_addr;
+                    if(!sqstate)status|=8U;
+                    if(!cqstate)status|=16U;
+                    if(!sqbuf)status|=32U;
+                    if(!cqbuf)status|=64U;
+                }
+            }
+            rows.SetValue(base,1U);rows.SetValue(base+1U,peer);rows.SetValue(base+2U,physical);
+            rows.SetValue(base+3U,sqstate);rows.SetValue(base+4U,cqstate);
+            rows.SetValue(base+5U,sqbuf);rows.SetValue(base+6U,cqbuf);rows.SetValue(base+7U,status);
+        }
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID3);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID3);
+    AscendC::GlobalTensor<uint64_t> target;target.SetGlobalBuffer(out+uint64_t(core)*128U);
+    AscendC::DataCopy(target,rows,128U);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
+}
+
 #endif
 
 }  // namespace deep_ep::ubx_ep16_urma_bench

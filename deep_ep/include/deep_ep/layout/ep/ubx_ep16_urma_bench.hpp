@@ -43,6 +43,15 @@ enum class BenchTransport : uint32_t {
     Mte = 1U,
 };
 
+// SDK SQ/CQ state may be shared across peers at one physical QP index.
+// Logical lanes partition traffic/signals; physical QPs are exclusively core-owned.
+UBX_URMA_BENCH_INLINE constexpr uint32_t PhysicalQp(uint32_t ownerCore){return ownerCore;}
+UBX_URMA_BENCH_INLINE constexpr uint8_t PatternByte(uint32_t seed,uint32_t sender,uint32_t offset){
+    uint32_t x=offset^(seed*0x9e3779b9U)^((sender+1U)*0x85ebca6bU);
+    x^=x>>16U;x*=0x7feb352dU;x^=x>>15U;x*=0x846ca68bU;x^=x>>16U;
+    return uint8_t(x);
+}
+
 UBX_URMA_BENCH_INLINE constexpr uint32_t AlignUp32(uint32_t bytes) {
     return (bytes + 31U) & ~31U;
 }
@@ -265,11 +274,17 @@ struct Workspace {
         return kEpochSrcBase + uint64_t(core) * kSignalStride;
     }
 
+    UBX_URMA_BENCH_INLINE static constexpr uint64_t CoreDone(uint32_t core){
+        return kWaveSigBase+65536U+uint64_t(core)*kSignalStride;
+    }
+
     UBX_URMA_BENCH_INLINE static constexpr uint64_t WaveSig(uint32_t wave, uint32_t qp) {
         return kWaveSigBase + (uint64_t(wave) * kMaxQpsPerPeer + qp) * kSignalStride;
     }
 };
 
+static_assert(Workspace::CoreDone(kCores-1U)+32U<=Workspace::kTotalBytes);
+static_assert(Workspace::WaveSig(11U,1U)+32U<=Workspace::CoreDone(0U));
 static_assert(Workspace::kTotalBytes <= (192ULL << 20U), "Bench workspace fits comfortably within 256 MiB");
 static_assert(PrimaryLinkBytes(BenchMode::Combine8x2, 512U, 0U, 2U) <= Workspace::kMaxFmLinkBytes);
 static_assert(PrimaryLinkBytes(BenchMode::Clos16AllConcurrent, 512U, 0U, 4U) <= Workspace::kMaxClosLinkBytes);
