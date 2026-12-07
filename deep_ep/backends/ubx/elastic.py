@@ -160,6 +160,9 @@ def combine(
                         tensors.pop("ubx_source_plan")
                         tensors["ubx_group4_source_plan"] = handle.ubx_group4_source_plan
                         tensors["ubx_group4_owner_weights"] = handle.ubx_group4_owner_weights
+                        profile = getattr(handle, "_ubx_group4_fast_profile", None)
+                        if profile is not None:
+                            tensors["profile_out"] = profile
                     retained = (*tensors.values(), *biases, handle)
                     runtime.notify_inflight = retained
                     for value in (*tensors.values(), *biases):

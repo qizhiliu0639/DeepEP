@@ -36,7 +36,12 @@ struct RecvLayout {
     static constexpr uint32_t bf16=output+2U*kPacketBytes,scratch=bf16+kInputStride,bytes=scratch+512U;
 };
 constexpr uint32_t kBankStamp=direct::SendLayout::bytes>RecvLayout::bytes?direct::SendLayout::bytes:RecvLayout::bytes;
-constexpr uint32_t kUbBytes=kBankStamp+32U;
+constexpr uint32_t kBusinessUbBytes=kBankStamp+32U;
+#ifdef DEEPEP_UBX_EP16_GROUP4_FAST_PROFILE
+constexpr uint32_t kUbBytes=kBusinessUbBytes+512U;
+#else
+constexpr uint32_t kUbBytes=kBusinessUbBytes;
+#endif
 static_assert((12U*kMaxBs+kRecvCores-1U)/kRecvCores<=kTaskSlots);
 static_assert(kTaskSlots*32U<=RecvLayout::owners);
 static_assert(RecvLayout::metadata+kMetadataBatch*32U<=RecvLayout::plans);

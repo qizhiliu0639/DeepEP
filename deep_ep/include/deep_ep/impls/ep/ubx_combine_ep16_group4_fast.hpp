@@ -7,8 +7,13 @@ template<uint32_t kMemberCores,uint32_t kNumUbBytes>
 __aicore__ inline void RunGroup4Fast(
     __gm__ uint8_t* expert_out,__gm__ uint8_t* send_counts,__gm__ uint8_t* row_meta,
     __gm__ uint8_t* source_plan,__gm__ uint8_t* source_weights,__gm__ uint8_t* owner_weights,
-    __gm__ uint8_t* y_out,__gm__ uint8_t* peer_ptrs,int32_t rank,int32_t bs,int32_t capacity_rows,
+    __gm__ uint8_t* y_out,__gm__ uint8_t* peer_ptrs,__gm__ uint8_t* profile_out,int32_t rank,int32_t bs,int32_t capacity_rows,
     int64_t peer_bytes,CoreContext core){
+#ifdef DEEPEP_UBX_EP16_GROUP4_FAST_PROFILE
+    deep_ep::ubx_ep16::group4_profile::Trace trace;
+    trace.words[deep_ep::ubx_ep16::group4_profile::Version]=1U;
+    trace.Mark(deep_ep::ubx_ep16::group4_profile::Entry);
+#endif
     EP_STATIC_ASSERT(kMemberCores==20U || kMemberCores==21U || kMemberCores==22U,"Qualified member splits");
     EP_STATIC_ASSERT(direct::kSendWires==16U,"Group4Fast uses the qualified 16-wire sender");
     EP_STATIC_ASSERT(kUbBytes<=kNumUbBytes,"Group4Fast UB exceeds SDK capacity");
@@ -17,6 +22,9 @@ __aicore__ inline void RunGroup4Fast(
     EP_DEVICE_ASSERT(send_counts && row_meta && source_plan && source_weights && owner_weights && y_out && peer_ptrs);
     Context ctx{reinterpret_cast<const __gm__ uint64_t*>(peer_ptrs),expert_out,send_counts,row_meta,
         source_plan,source_weights,owner_weights,y_out,uint32_t(rank),uint32_t(bs),uint32_t(capacity_rows),core.index,kMemberCores,0U,0U};
+#ifdef DEEPEP_UBX_EP16_GROUP4_FAST_PROFILE
+    ctx.trace=&trace;
+#endif
     AscendC::TPipe pipe;AscendC::TBuf<AscendC::QuePosition::VECCALC> buffer;
     pipe.InitBuffer(buffer,kUbBytes);const auto w=buffer.Get<uint8_t>();
     const uint64_t state=ctx.peer_bases[ctx.rank]+State(ctx.core);
@@ -30,26 +38,38 @@ __aicore__ inline void RunGroup4Fast(
     const uint32_t previous=w.ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(previous!=UINT32_MAX);ctx.generation=previous+1U;
     const Bank bank(ctx.generation,ctx.rank);
+    G4_MARK(ctx,InitEnd);
     if(ctx.generation>=3U)
         Load(ctx.peer_bases[ctx.rank]+bank.BankReady(0U),w[d::SendLayout::creditFrame],512U);
     PublishPreviousBank(ctx,w);AcquireBank(ctx,bank,w,ctx.generation>=3U);
+    G4_MARK(ctx,CreditEnd);
     constexpr uint32_t kFinalCores=kRecvCores+kSendCores-kMemberCores;
     if(core.index<kSendCores){
         RunSend(ctx,bank,w);
         if(core.index>=kMemberCores){
-            Receiver receiver(ctx,bank,w);receiver.Init();
+            Receiver receiver(ctx,bank,w);const uint64_t initBegin=G4_CLOCK(ctx);receiver.Init();G4_ADD(ctx,RecvInitTicks,initBegin);
             receiver.FinalStage(kRecvCores+core.index-kMemberCores,kFinalCores);
-            receiver.Finish();
+            const uint64_t finishBegin=G4_CLOCK(ctx);receiver.Finish();G4_ADD(ctx,FinishTicks,finishBegin);
         }
     }else{
-        Receiver receiver(ctx,bank,w);receiver.Init();
+        Receiver receiver(ctx,bank,w);const uint64_t initBegin=G4_CLOCK(ctx);receiver.Init();G4_ADD(ctx,RecvInitTicks,initBegin);
         receiver.PartialStage(core.index-kSendCores);
         receiver.FinalStage(core.index-kSendCores,kFinalCores);
-        receiver.Finish();
+        const uint64_t finishBegin=G4_CLOCK(ctx);receiver.Finish();G4_ADD(ctx,FinishTicks,finishBegin);
     }
     // Every local role drains before the next invocation can publish its credit.
+    const uint64_t stateBegin=G4_CLOCK(ctx);
     const auto stamp=w.ReinterpretCast<uint32_t>();
     for(uint32_t i=0;i<8U;++i)stamp.SetValue(i,ctx.generation);
     Write(state,w,32U);
+    G4_ADD(ctx,StateTicks,stateBegin);G4_MARK(ctx,End);
+#ifdef DEEPEP_UBX_EP16_GROUP4_FAST_PROFILE
+    using namespace deep_ep::ubx_ep16::group4_profile;
+    trace.words[Rank]=ctx.rank;trace.words[Core]=ctx.core;trace.words[Batch]=ctx.bs;
+    trace.words[Generation]=ctx.generation;trace.words[FmCores]=ctx.member_cores;
+    trace.words[LocalRows]=ctx.local_rows;trace.words[UbBytes]=kUbBytes;
+    EP_DEVICE_ASSERT(profile_out!=nullptr);
+    trace.Export(profile_out+(uint64_t(ctx.generation&63U)*56U+ctx.core)*512U,w[kBusinessUbBytes]);
+#endif
 }
 } // namespace deep_ep::ubx_combine_ep16::group4_fast

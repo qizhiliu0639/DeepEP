@@ -1,6 +1,7 @@
 #pragma once
 #include <deep_ep/impls/ep/ubx_combine_ep16_direct_io.hpp>
 #include <deep_ep/layout/ep/ubx_combine_ep16_group4_fast.hpp>
+#include <deep_ep/impls/ep/ubx_ep16/group4_fast_profile.h>
 namespace deep_ep::ubx_combine_ep16::group4_fast {
 namespace d=direct;
 namespace sync=deep_ep::ubx_ep16;
@@ -9,6 +10,9 @@ struct Context {
     const __gm__ uint64_t* peer_bases;
     __gm__ uint8_t *expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*owner_weights,*y_out;
     uint32_t rank,bs,capacity_rows,core,member_cores,generation,local_rows;
+#ifdef DEEPEP_UBX_EP16_GROUP4_FAST_PROFILE
+    deep_ep::ubx_ep16::group4_profile::Trace* trace=nullptr;
+#endif
 };
 __aicore__ inline void PublishPreviousBank(const Context& ctx,AscendC::LocalTensor<uint8_t> w){
     if(ctx.generation<2U || ctx.core>=16U)return;

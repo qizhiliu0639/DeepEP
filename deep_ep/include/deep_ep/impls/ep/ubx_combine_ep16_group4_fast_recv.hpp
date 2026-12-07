@@ -1,5 +1,6 @@
 #pragma once
 #include <deep_ep/impls/ep/ubx_combine_ep16_group4_fast_io.hpp>
+#include <deep_ep/impls/ep/ubx_ep16/group4_fast_profile.h>
 namespace deep_ep::ubx_combine_ep16::group4_fast {
 // One set of input/output events spans M4 and M5; output slots retire lazily.
 class Receiver {
@@ -27,6 +28,8 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(probeFree_);
     }
     __aicore__ inline void PartialStage(uint32_t ordinal){
+        G4_MARK(ctx_,PartialBegin);
+        const uint64_t metadataBegin=G4_CLOCK(ctx_);
         using L=RecvLayout;
         AscendC::Duplicate(w_[L::rows].ReinterpretCast<uint32_t>(),kNoRow,kTaskSlots*8U);
         AscendC::Duplicate(w_[L::owners].ReinterpretCast<uint32_t>(),kNoRow,kTaskSlots);
@@ -53,6 +56,7 @@ public:
                 if(word&0x8000U){owners.SetValue(slot,begin+i);words.SetValue(slot,word);}
             }
         }
+        G4_ADD(ctx_,PartialMetadataTicks,metadataBegin);
         const auto pending=w_[L::pending].ReinterpretCast<uint32_t>();
         uint32_t left=0U;
         // Same destination group/lane order as Clos singleton senders.
@@ -66,6 +70,8 @@ public:
                 if(owners.GetValue(slot)!=kNoRow)pending.SetValue(left++,slot);
             }
         }
+        G4_COUNT(ctx_,WeightTasks,left);
+        const uint64_t weightsBegin=G4_CLOCK(ctx_);
         // All owner weights are independent 32B reads, one completion batch.
         if(left){
             sync::Sync<AscendC::HardEvent::S_MTE2>();
@@ -76,6 +82,7 @@ public:
             }
             sync::Sync<AscendC::HardEvent::MTE2_S>();
         }
+        G4_ADD(ctx_,OwnerPrefetchTicks,weightsBegin);
         uint32_t scan=0U;
         while(left){
             const uint32_t slot=pending.GetValue(scan),task=ordinal+slot*kRecvCores;
@@ -83,16 +90,25 @@ public:
             const uint32_t opposite=words.GetValue(slot)&255U;
             uint32_t remote=0U;
             for(uint32_t k=0;k<8U;++k)if((opposite&(1U<<k)) && table.GetValue(slot*8U+k)==kNoRow)remote|=1U<<k;
-            if(Ready(ctx_.peer_bases[ctx_.rank]+bank_.Member(source,token,0U),remote)){
+            const uint64_t probeBegin=G4_CLOCK(ctx_);
+            const bool ready=Ready(ctx_.peer_bases[ctx_.rank]+bank_.Member(source,token,0U),remote);
+            G4_ADD(ctx_,PartialProbeTicks,probeBegin);
+            if(!ready)G4_ADD(ctx_,PartialEmptyTicks,probeBegin);
+            if(ready){
+                G4_READY(ctx_,true);
+                const uint64_t reduceBegin=G4_CLOCK(ctx_);
                 Reduce(source,token,opposite,slot,true,remote!=0U);
+                G4_ADD(ctx_,PartialReduceTicks,reduceBegin);G4_COUNT(ctx_,PartialTasks,1U);
                 // Stable removal preserves the prescribed group/lane order.
                 for(uint32_t i=scan+1U;i<left;++i)pending.SetValue(i-1U,pending.GetValue(i));
                 --left;
             }else ++scan;
             if(scan>=left)scan=0U;
         }
+        G4_MARK(ctx_,PartialEnd);
     }
     __aicore__ inline void FinalStage(uint32_t ordinal,uint32_t cores){
+        G4_MARK(ctx_,FinalBegin);
         using L=RecvLayout;
         const WorkRange range=SplitRange(ctx_.bs,ordinal,cores);
         auto pending=w_[L::pending].ReinterpretCast<uint32_t>();
@@ -101,12 +117,20 @@ public:
         while(left){
             const uint32_t token=pending.GetValue(scan);
             const uint32_t valid=w_[L::plans].ReinterpretCast<uint32_t>().GetValue(token)&255U;
-            if(Ready(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U),valid)){
+            const uint64_t probeBegin=G4_CLOCK(ctx_);
+            const bool ready=Ready(ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U),valid);
+            G4_ADD(ctx_,FinalProbeTicks,probeBegin);
+            if(!ready)G4_ADD(ctx_,FinalEmptyTicks,probeBegin);
+            if(ready){
+                G4_READY(ctx_,false);
+                const uint64_t reduceBegin=G4_CLOCK(ctx_);
                 Reduce(ctx_.rank,token,valid,0U,false);
+                G4_ADD(ctx_,FinalReduceTicks,reduceBegin);G4_COUNT(ctx_,FinalTasks,1U);
                 pending.SetValue(scan,pending.GetValue(--left));
             }else ++scan;
             if(scan>=left)scan=0U;
         }
+        G4_MARK(ctx_,FinalEnd);
     }
     __aicore__ inline void Finish(){
         for(uint32_t i=0;i<kLanes;++i){
@@ -140,12 +164,15 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
         const auto input=w_[RecvLayout::input+lane*kInputStride];
         const uint32_t row=partial?w_[RecvLayout::rows].ReinterpretCast<uint32_t>().GetValue(slot*8U+k):kNoRow;
+        const uint64_t loadBegin=G4_CLOCK(ctx_);
+        G4_COUNT(ctx_,LocalReads,uint32_t(row!=kNoRow));G4_COUNT(ctx_,RemoteReads,uint32_t(row==kNoRow));
         if(row!=kNoRow)Load(uint64_t(ctx_.expert_out)+uint64_t(row)*kRawDataBytes,input,kRawDataBytes);
         else {
             const uint64_t address=ctx_.peer_bases[ctx_.rank]+(partial?bank_.Member(source,token,k):bank_.Raw(token,k));
             AscendC::DataCopy(input,Input(address),AscendC::DataCopyParams{15U,15U,1U,0U});
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[lane]);
+        G4_ADD(ctx_,LoadIssueTicks,loadBegin);
     }
     __aicore__ inline void Reduce(uint32_t source,uint32_t token,uint32_t valid,uint32_t slot,bool partial,bool clearMembers=true){
         using L=RecvLayout;
@@ -159,6 +186,7 @@ private:
         for(uint32_t i=0;i<count;++i){
             const uint32_t lane=(inputSequence_+i)%kLanes;
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[lane]);
+            const uint64_t vectorBegin=G4_CLOCK(ctx_);
             AscendC::Cast(cast,w_[L::input+lane*kInputStride].ReinterpretCast<bfloat16_t>(),AscendC::RoundMode::CAST_NONE,kHidden);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(inputFree_[lane]);
             if(i+kLanes<count)Issue(source,token,keys[i+kLanes],slot,partial,i+kLanes);
@@ -172,6 +200,7 @@ private:
                 AscendC::Add(acc,acc,product,kHidden);
             }
             AscendC::PipeBarrier<PIPE_V>();
+            G4_ADD(ctx_,VectorIssueTicks,vectorBegin);
         }
         inputSequence_+=count;
         const uint32_t out=completed_++&1U;
@@ -180,6 +209,7 @@ private:
         uint64_t clearAddress;
         if(partial){
             EP_DEVICE_ASSERT(count>0U);
+            const uint64_t packBegin=G4_CLOCK(ctx_);
             const auto bf16=w_[L::bf16];
             AscendC::Cast(bf16.ReinterpretCast<bfloat16_t>(),acc,AscendC::RoundMode::CAST_RINT,kHidden);
             AscendC::PipeBarrier<PIPE_V>();
@@ -187,19 +217,26 @@ private:
             AscendC::Copy(dst,src,uint64_t(64U),uint8_t(15U),{1U,1U,16U,15U});
             AscendC::Copy(dst[64U],src[64U],uint64_t(56U),uint8_t(15U),{1U,1U,16U,15U});
             sync::Sync<AscendC::HardEvent::V_MTE3>();
+            G4_ADD(ctx_,PackIssueTicks,packBegin);
             const uint32_t owner=(w_[L::words].ReinterpretCast<uint32_t>().GetValue(slot)>>8U)&7U;
+            const uint64_t outputBegin=G4_CLOCK(ctx_);
             Store(ctx_.peer_bases[source]+bank_.Raw(token,owner),output,kPacketBytes);
+            G4_ADD(ctx_,OutputIssueTicks,outputBegin);
             clearAddress=ctx_.peer_bases[ctx_.rank]+bank_.Member(source,token,0U)+480U;
         }else{
             if(count)AscendC::Cast(output.ReinterpretCast<bfloat16_t>(),acc,AscendC::RoundMode::CAST_RINT,kHidden);
             else AscendC::Duplicate(output.ReinterpretCast<uint32_t>(),uint32_t(0),kHidden/2U);
             sync::Sync<AscendC::HardEvent::V_MTE3>();
+            const uint64_t outputBegin=G4_CLOCK(ctx_);
             Store(uint64_t(ctx_.y_out)+uint64_t(token)*kRawDataBytes,output,kRawDataBytes);
+            G4_ADD(ctx_,OutputIssueTicks,outputBegin);
             clearAddress=ctx_.peer_bases[ctx_.rank]+bank_.Raw(token,0U)+480U;
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputFree_[out]);
+        const uint64_t clearBegin=G4_CLOCK(ctx_);
         if(!partial || clearMembers)
             AscendC::DataCopy(Output(clearAddress),w_[L::zero],AscendC::DataCopyParams{uint16_t(kFlagBlocks),1U,0U,15U});
+        G4_ADD(ctx_,ClearIssueTicks,clearBegin);
     }
     const Context& ctx_;const Bank& bank_;AscendC::LocalTensor<uint8_t> w_;
     uint32_t inputSequence_=0U,completed_=0U;

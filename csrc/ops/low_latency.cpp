@@ -679,13 +679,19 @@ void bind_low_latency(py::module_& module)
         void* owner_weights = get("ubx_group4_owner_weights", {capacity_rows, 8}, "float32");
         void* source_weights = get("source_weights", {b, k}, "float32");
         void* y_out = get("output", {b, h}, dtype.c_str());
+        void* profile_out = nullptr;
+        if (tensors.contains("profile_out") && !tensors["profile_out"].is_none()) {
+            profile_out = get("profile_out", {64, 56, 64}, "int64");
+            if (reinterpret_cast<uintptr_t>(profile_out) % 512U)
+                throw std::invalid_argument("group4_fast profile requires 512-byte alignment");
+        }
         const uint32_t fm_cores=deep_ep::combine_ep16_group4_fast_fm_cores();
         session.pin_combine_ep16_path(3U,fm_cores);
         session.workspace();
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         deep_ep::launch_combine_ep16_group4_fast(expert_out,send_counts,ubx_row_meta,group4_source_plan,
-            source_weights,owner_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
+            source_weights,owner_weights,y_out,peer_ptrs,profile_out,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
             int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),fm_cores,
             reinterpret_cast<void*>(stream_address));
     });
