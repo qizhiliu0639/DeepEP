@@ -1,5 +1,9 @@
 // EP16-only layout; EP32 keeps ubx::BankLayout.
 #pragma once
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS
+#define DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS 128
+#endif
+static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS==128 || DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS==512);
 #include <deep_ep/layout/ep/ubx_dispatch.hpp>
 #include <deep_ep/impls/ep/ubx_ep16/receiver_plan.h>
 #include <deep_ep/impls/ep/ubx_ep16/route_sync.h>
@@ -42,15 +46,19 @@ static_assert(kSenderCount+32U==kCores,"EP16 sender/receiver partition");
 // Independent S2b-Zero candidate; unique valid experts within each token.
 struct ZeroBankLayout : BankLayout {
     uint32_t bank,capacity;
-    uint64_t countRecv,countRelay;
+    uint64_t countRecv,countRelay,pairMasks;
     __aicore__ constexpr explicit ZeroBankLayout(uint32_t tokens,uint32_t selectedBank=0U)
         : BankLayout(tokens,selectedBank),bank(selectedBank),capacity(tokens),
           countRecv(recv+uint64_t(24U)*16U*tokens*kLocalSlotBytes+uint64_t(tokens)*kLocalSlotBytes),
-          countRelay(countRecv+16U*512U) {
+          countRelay(countRecv+16U*512U),pairMasks(countRelay+6U*512U) {
         mirror=recv+uint64_t(24U)*16U*tokens*kLocalSlotBytes;
         end=countRelay+6U*512U;
+#if DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS > 128
+        end=pairMasks+16U*512U;
+#endif
         localRoutes=plan=descriptor=0U;
     }
+    __aicore__ constexpr uint64_t PairMask(uint32_t source)const{return pairMasks+uint64_t(source)*512U;}
 };
 namespace zero {
 __aicore__ constexpr bool TwoHop(uint32_t source,uint32_t target) {
@@ -83,6 +91,6 @@ static_assert((kIdentityTrailerPhysical/kLocalFragmentBytes)*kLocalFragmentPaylo
 static_assert(kCountFramePairMaskOffset>=112U && kCountFramePairMaskOffset+kCountFramePairMaskBytes<=480U,
     "count frame pair mask bounds");
 }
-static_assert(ZeroBankLayout(128U,1U).end<2U*ubx::kWindowBytes,"S2b zero bank bounds");
+static_assert(ZeroBankLayout(DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS,1U).end<2U*ubx::kWindowBytes,"S2b zero bank bounds");
 
 }

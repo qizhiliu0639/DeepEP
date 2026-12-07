@@ -515,7 +515,7 @@ template<class T,class V>void Muls(RegTensor<T>& d,RegTensor<T> a,V b,MaskReg m)
 template<class T>void Select(RegTensor<T>& d,RegTensor<T> a,RegTensor<T> b,MaskReg m){for(unsigned i=0;i<64;++i)d.v[i]=m.v[i]?a.v[i]:b.v[i];}
 template<class T>void Gather(RegTensor<T>& d,RegTensor<T> a,RegTensor<uint32_t> ix){for(unsigned i=0;i<64;++i){assert(ix.v[i]<64);d.v[i]=a.v[ix.v[i]];}}
 template<class T>void ReduceSum(RegTensor<T>& d,RegTensor<T> a,MaskReg m){T s=0;for(unsigned i=0;i<64;++i)if(m.v[i])s+=a.v[i];d.v[0]=s;}
-template<class T>void DataCopyScatter(T* p,RegTensor<T> a,RegTensor<uint32_t> ix,MaskReg m){for(unsigned i=0;i<64;++i)if(m.v[i]){assert(ix.v[i]<128);p[ix.v[i]]=a.v[i];}}
+template<class T>void DataCopyScatter(T* p,RegTensor<T> a,RegTensor<uint32_t> ix,MaskReg m){for(unsigned i=0;i<64;++i)if(m.v[i]){assert(ix.v[i]<512);p[ix.v[i]]=a.v[i];}}
 }}
 '''
         + production
@@ -523,9 +523,9 @@ template<class T>void DataCopyScatter(T* p,RegTensor<T> a,RegTensor<uint32_t> ix
 int main() {
     namespace z = deep_ep::ubx_ep16::zero;
     for (unsigned rank = 0; rank < 16; ++rank) {
-        for (unsigned bs : {32U, 64U, 128U}) {
+        for (unsigned bs : {32U, 64U, 128U, 256U, 512U}) {
             for (unsigned mode = 0; mode < 7; ++mode) {
-                std::array<uint32_t, 1024> routes;
+                std::array<uint32_t, 4096> routes;
                 routes.fill(~0U);
                 for (unsigned t = 0; t < bs; ++t) {
                     for (unsigned k = 0; k < 8; ++k) {
@@ -539,9 +539,9 @@ int main() {
                         routes[t * 8 + k] = e;
                     }
                 }
-                std::array<uint32_t, 136> spVec{};
+                std::array<uint32_t, 520> spVec{};
                 spVec.fill(0xa5a5a5a5U);
-                std::array<uint8_t, 160> pmVec{};
+                std::array<uint8_t, 544> pmVec{};
                 pmVec.fill(0x5aU);
                 deep_ep::ubx_ep16::BuildCombinePlansVector(
                     {reinterpret_cast<uint8_t*>(routes.data())},
@@ -549,17 +549,17 @@ int main() {
                     {reinterpret_cast<uint8_t*>(spVec.data() + 4)},
                     {pmVec.data() + 16});
 
-                std::array<uint32_t, 128> spRef{};
-                std::array<uint8_t, 128> pmRef{};
+                std::array<uint32_t, 512> spRef{};
+                std::array<uint8_t, 512> pmRef{};
                 AscendC::LocalTensor<uint32_t> rView{routes.data()};
                 AscendC::LocalTensor<uint32_t> spView{spRef.data()};
                 AscendC::LocalTensor<uint8_t> pmView{pmRef.data()};
                 z::BuildCombinePlans(rView, bs, rank, spView, pmView);
 
                 for (unsigned i = 0; i < 4; ++i) assert(spVec[i] == 0xa5a5a5a5U);
-                for (unsigned i = bs; i < 132; ++i) assert(spVec[4 + i] == 0xa5a5a5a5U);
+                for (unsigned i = bs; i < 516; ++i) assert(spVec[4 + i] == 0xa5a5a5a5U);
                 for (unsigned i = 0; i < 16; ++i) assert(pmVec[i] == 0x5aU);
-                for (unsigned i = bs; i < 144; ++i) assert(pmVec[16 + i] == 0x5aU);
+                for (unsigned i = bs; i < 528; ++i) assert(pmVec[16 + i] == 0x5aU);
                 for (unsigned t = 0; t < bs; ++t) {
                     assert(spVec[4 + t] == spRef[t]);
                     assert(pmVec[16 + t] == pmRef[t]);

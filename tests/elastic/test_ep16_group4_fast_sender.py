@@ -48,7 +48,7 @@ struct SendPipeline{
 }
 namespace group4_fast{
 namespace d=direct;
-constexpr unsigned kSendCores=28,kNoRow=UINT32_MAX;
+constexpr unsigned kSendCores=28,kNoRow=UINT32_MAX,kMaxBs=128,kMaxLocalRows=16384,kSendShift=0,kSendRecordBytes=12;
 struct Context{const uint64_t*peer_bases;uint8_t*expert_out,*send_counts,*row_meta,*source_plan,*source_weights,*owner_weights,*y_out;unsigned rank,bs,capacity_rows,core,member_cores,generation,local_rows;};
 struct Bank{
  uint64_t Raw(unsigned t,unsigned k)const{return(uint64_t(t)*8+k)*7680;}

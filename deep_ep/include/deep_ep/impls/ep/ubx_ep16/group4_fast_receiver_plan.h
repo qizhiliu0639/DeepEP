@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <deep_ep/impls/ep/ubx_ep16/group4_fast_plan.h>
 namespace deep_ep::ubx_ep16 {
 // Each metadata row is eight u32 words. The caller owns the input/output UB
 // ranges, publishes Scalar table initialization with S_V, then acquires V_S and
@@ -47,8 +48,13 @@ __aicore__ inline void BuildGroup4ReceiverRows(
             R::ShiftLefts(compressed,compressed,int16_t(2),all);
             R::Duplicate(constant,3U);R::And(prior,source,constant,all);
             R::Add(compressed,compressed,prior,all);R::Muls(task,compressed,bs,all);R::Add(task,task,token,all);
-            // floor(task/28)==(task*2341)>>16 for all admitted task 0..1535.
+            // Exact reciprocal division over each admitted capacity domain.
+#if DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS>128
+            // floor(task/28)==(task*9363)>>18 for task0..6143.
+            R::Muls(slot,task,9363U,all);R::ShiftRights(slot,slot,int16_t(18),all);
+#else
             R::Muls(slot,task,2341U,all);R::ShiftRights(slot,slot,int16_t(16),all);
+#endif
             R::Muls(remainder,slot,28U,all);R::Sub(remainder,task,remainder,all);
             R::Duplicate(constant,255U);R::And(mask,word,constant,all);
             R::Adds(prior,mask,UINT32_MAX,all);R::And(pairs,mask,prior,all);

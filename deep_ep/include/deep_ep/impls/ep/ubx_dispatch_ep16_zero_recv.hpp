@@ -212,8 +212,16 @@ __aicore__ inline void RunZeroReceiver(DispatchContext& ctx,uint32_t core,const 
         WriteGm(uint64_t(ctx.expert_token_nums),w[L::totals],192U);
         if constexpr (kEmitCombineMeta) {
             const uint32_t paired=ctx.view.rank^u::kRelayPairedRankBit;
+#if DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS > 128
+            // Large-BS Pair masks live in a dedicated source-indexed sideband.
+            // Its producer drains the body before publishing the acquired Count
+            // frame. Prefix/Count readers are retired; this scratch is dead.
+            ReadGm(uint64_t(ctx.view.local_ptr())+mem.PairMask(paired),w[L::control],mem.bs);
+            WriteGm(uint64_t(ctx.ubx_pair_plan),w[L::control],mem.bs);
+#else
             WriteGm(uint64_t(ctx.ubx_pair_plan),
                 w[paired*512U+u::zero::kCountFramePairMaskOffset],mem.bs);
+#endif
         }
     }
     const u::ZeroReceiverRange range(total,core-24U);

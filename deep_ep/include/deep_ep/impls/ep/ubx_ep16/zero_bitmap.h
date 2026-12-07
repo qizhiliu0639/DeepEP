@@ -1,7 +1,13 @@
 // Build the paired count frame's 128-bit mirror-token bitmap entirely in Vector.
 #pragma once
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS
+#define DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS 128
+#endif
 #include <deep_ep/impls/ep/ubx_ep16/vector_send_addresses.h>
 namespace deep_ep::ubx_ep16 {
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS
+#define DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS 128
+#endif
 __aicore__ inline void BuildZeroBitmap(const AscendC::LocalTensor<uint8_t>& routes,
     uint32_t bs,uint32_t source,const AscendC::LocalTensor<uint8_t>& bitmap) {
     auto* input=reinterpret_cast<__ubuf__ uint32_t*>(routes.GetPhyAddr());
@@ -25,7 +31,7 @@ __aicore__ inline void BuildZeroBitmap(const AscendC::LocalTensor<uint8_t>& rout
         }
         R::And(index,reinterpret_cast<R::RegTensor<uint32_t>&>(lane),wrap,all);
         R::ShiftLefts(index,index,int16_t(3),all);
-        for(uint16_t w=0U;w<4U;++w) {
+        for(uint16_t w=0U;w<DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS/32U;++w) {
             R::Duplicate(word,0U);
             for(uint16_t batch=0U;batch<4U;++batch) {
                 if(uint32_t(w)*32U+uint32_t(batch)*8U<bs) {

@@ -30,7 +30,7 @@ static inline uint32_t combine_ep16_group4_fast_output_slots() {
 }
 static void launch_combine_ep16_group4_fast(void* expert_out,void* send_counts,void* row_meta,
     void* group4_fast_source_plan,void* source_weights,void* owner_weights,void* y_out,void* peer_ptrs,
-    int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t fm_cores,void* stream,uint32_t sameplane) {
+    int rank,int bs,int capacity_rows,int64_t peer_bytes,int cores,int ub_bytes,uint32_t fm_cores,void* stream,uint32_t sameplane,uint32_t max_bs=128U) {
     const auto source=std::format(R"(
 #include <deep_ep/impls/ep/ubx_combine_ep16_group4_fast.hpp>
 using namespace deep_ep;
@@ -46,6 +46,7 @@ static void __instantiate_kernel() {{auto p=reinterpret_cast<void*>(&combine_ep1
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags=combine_ep16_flags(0U);
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_DIRECT_SEND_WIRES=16");
+    options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS="+std::to_string(max_bs));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK="+std::to_string(combine_ep16_group4_fast_plan_mask()));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_TIGHT_PROBE="+std::to_string(combine_ep16_group4_fast_tight_probe()));
     options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS="+std::to_string(combine_ep16_group4_fast_output_slots()));

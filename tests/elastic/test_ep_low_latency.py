@@ -584,8 +584,13 @@ def validate_args(args, world):
     if world not in (16, 32, 64, 128, 256):
         raise ValueError("LL ST requires EP16/32/64/128/256; EP8 would exercise HT, not LL")
     m = args.num_tokens if args.num_max_tokens_per_rank is None else args.num_max_tokens_per_rank
-    if not 0 < args.num_tokens <= m <= 256:
-        raise ValueError("LL ST requires 0 < actual B <= M <= 256")
+    group4_large = (world == 16 and args.backend == "rdma" and args.hidden == 3584
+                    and args.num_topk == 8 and args.num_experts == 384 and args.dtype == "fp8"
+                    and os.environ.get("DEEPEP_UBX_EP16_COMBINE_PATH") == "group4_fast"
+                    and os.environ.get("DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS", "128") == "512")
+    limit = 512 if group4_large else 256
+    if not 0 < args.num_tokens <= m <= limit:
+        raise ValueError(f"LL ST requires 0 < actual B <= M <= {limit}")
     if not 4 <= args.hidden <= 2147483647:
         raise ValueError("H must be >=4 for ST row identifiers and fit native int; native layout checks apply")
     if not 1 <= args.num_topk <= 16 or not world <= args.num_experts <= 1024 or args.num_experts % world:

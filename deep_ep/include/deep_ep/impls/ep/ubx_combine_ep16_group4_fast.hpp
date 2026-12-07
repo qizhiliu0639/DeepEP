@@ -13,7 +13,7 @@ __aicore__ inline void RunGroup4Fast(
     EP_STATIC_ASSERT(direct::kSendWires==16U,"Group4Fast uses the qualified 16-wire sender");
     EP_STATIC_ASSERT(kUbBytes<=kNumUbBytes,"Group4Fast UB exceeds SDK capacity");
     EP_DEVICE_ASSERT(core.count==56U && core.index<56U && rank>=0 && rank<16);
-    EP_DEVICE_ASSERT((bs==32 || bs==64 || bs==128) && capacity_rows>=0 && uint64_t(peer_bytes)>=2U*ubx::kWindowBytes);
+    EP_DEVICE_ASSERT((bs==32 || bs==64 || bs==128 || (kMaxBs>=256U && bs==256) || (kMaxBs>=512U && bs==512)) && capacity_rows>=0 && uint64_t(peer_bytes)>=2U*ubx::kWindowBytes);
     EP_DEVICE_ASSERT(send_counts && row_meta && source_plan && source_weights && owner_weights && y_out && peer_ptrs);
     Context ctx{reinterpret_cast<const __gm__ uint64_t*>(peer_ptrs),expert_out,send_counts,row_meta,
         source_plan,source_weights,owner_weights,y_out,uint32_t(rank),uint32_t(bs),uint32_t(capacity_rows),core.index,kMemberCores,0U,0U};
@@ -26,7 +26,7 @@ __aicore__ inline void RunGroup4Fast(
         AscendC::DataCopyExtParams{1U,4U,0U,0U,0U},AscendC::DataCopyPadExtParams<uint8_t>{false,0U,0U,0U});
     sync::Sync<AscendC::HardEvent::MTE2_S>();
     ctx.local_rows=w[d::SendLayout::scratch].ReinterpretCast<uint32_t>().GetValue(0U);
-    EP_DEVICE_ASSERT(ctx.local_rows<=ctx.capacity_rows && ctx.local_rows<=d::kMaxLocalRows);
+    EP_DEVICE_ASSERT(ctx.local_rows<=ctx.capacity_rows && ctx.local_rows<=kMaxLocalRows);
     const uint32_t previous=w.ReinterpretCast<uint32_t>().GetValue(0U);
     EP_DEVICE_ASSERT(previous!=UINT32_MAX);ctx.generation=previous+1U;
     const Bank bank(ctx.generation,ctx.rank);

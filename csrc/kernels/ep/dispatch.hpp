@@ -18,6 +18,12 @@
 #include "runtime/jit.hpp"
 
 namespace deep_ep {
+inline uint32_t group4_fast_max_bs() {
+    const char* raw=std::getenv("DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS");
+    const std::string value=raw?raw:"128";
+    if(value!="128" && value!="512") throw std::invalid_argument("Group4Fast max BS must be 128 or 512");
+    return uint32_t(std::stoul(value));
+}
 inline uint32_t group4_fast_dispatch_mask() {
     const char* raw=std::getenv("DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK");
     const std::string value=raw?raw:"0";
@@ -119,7 +125,7 @@ static void launch_dispatch(
     const int& num_experts, const int& num_vec_cores, const int& num_ub_bytes,
     const int& num_ranks_per_group, const bool& prequantized,
     const bool& dedup, const bool& rdma, const bool& emit_combine_meta,
-    void* stream, uint32_t group4_sameplane=0U) {
+    void* stream, uint32_t group4_sameplane=0U, uint32_t group4_max_tokens=128U) {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
     EP_HOST_ASSERT(num_ranks > 0 && num_ranks_per_group > 0 && num_ub_bytes > 0);
@@ -177,6 +183,7 @@ static void __instantiate_kernel() {{
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_PLANE8_META=1");
     if (ubx_group4_source_plan_out) {
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_META=1");
+        options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS="+std::to_string(group4_max_tokens));
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK="+std::to_string(group4_fast_dispatch_mask()));
         options.extra_bisheng_flags.push_back("-DDEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE="+std::to_string(group4_sameplane));
     }

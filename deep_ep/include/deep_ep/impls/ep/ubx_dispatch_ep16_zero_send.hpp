@@ -6,11 +6,15 @@
 #include <deep_ep/impls/ep/ubx_dispatch_ep16_zero_control.hpp>
 namespace deep_ep::ubx_dispatch_ep16 {
 constexpr uint32_t kZeroSenderUbBytes=u::kLocalWorkspaceBytes;
-constexpr uint32_t kZeroSenderSeen=4096U;
-constexpr uint32_t kZeroSenderBitmap=6144U;
+constexpr bool kZeroLargeBs=DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS>128;
+constexpr uint32_t kZeroSenderSeen=kZeroLargeBs?16384U:4096U;
+constexpr uint32_t kZeroSenderBitmap=kZeroLargeBs?18432U:6144U;
+constexpr uint32_t kZeroSenderProbe=kZeroLargeBs?20480U:u::kLocalIndexOffset;
+constexpr uint32_t kZeroSenderBitmapBytes=kZeroLargeBs?64U:32U;
+static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS*32U<=kZeroSenderSeen);
 static_assert(kZeroSenderSeen+384U*4U<=kZeroSenderBitmap);
-static_assert(kZeroSenderBitmap+32U<=u::kLocalIndexOffset);
-static_assert(u::kLocalIndexOffset+1024U<=u::kLocalTokenOffset);
+static_assert(kZeroSenderBitmap+kZeroSenderBitmapBytes<=kZeroSenderProbe);
+static_assert(kZeroSenderProbe+1024U<=u::kLocalTokenOffset);
 static_assert(kZeroSenderUbBytes<96U*1024U);
 
 // These value helpers are also compiled by the host contract test.
@@ -110,9 +114,9 @@ __aicore__ inline bool ValidateZeroRelayHeader(const Header& h,uint32_t bs,uint3
 template<bool kEmitCombineMeta=false,class Trace>
 __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32_t core,
     const u::ZeroBankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch,Trace& trace) {
-    EP_DEVICE_ASSERT((args.bs==32U || args.bs==64U || args.bs==128U) && core<24U);
+    EP_DEVICE_ASSERT((args.bs==32U || args.bs==64U || args.bs==128U || (kZeroLargeBs && (args.bs==256U || args.bs==512U))) && core<24U);
     const auto segment=u::Ep16TokenSegment(args.bs,core);
-    EP_DEVICE_ASSERT(segment.count<u::kLocalBatchTokens);
+    if constexpr(!kZeroLargeBs)EP_DEVICE_ASSERT(segment.count<u::kLocalBatchTokens);
     const auto routes=w.ReinterpretCast<uint32_t>();
     const auto seen=w[kZeroSenderSeen].ReinterpretCast<uint32_t>();
     const auto* bases=reinterpret_cast<const __gm__ uint64_t*>(args.recvBases);
@@ -124,10 +128,12 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
     u::Sync<AscendC::HardEvent::V_S>();
     LocalSenderIo io{w,w[u::kLocalTokenOffset],&mem,&epoch};
     io.BeginTokens();
-    // All source slots are first-use: BS<=128 gives at most six tokens/core.
+    // Default BS<=128 uses at most six immutable source slots per core.
+    // The large-only variant initializes its eight-slot ring and reinitializes
+    // each reused slot only after its previous remote reads have retired.
     // Retire one batch of Vector zero/epoch initialization before any Scalar
     // header store or MTE3 use. No per-token V_S or unaligned tail clearing.
-    for(uint32_t slot=0U;slot<segment.count;++slot)
+    for(uint32_t slot=0U;slot<(kZeroLargeBs?u::kLocalBatchTokens:segment.count);++slot)
         io.InitializeToken(u::kLocalTokenOffset+slot*u::kLocalSlotBytes);
     u::Sync<AscendC::HardEvent::V_S>();
     const uint64_t local=bases[args.rank];
@@ -161,9 +167,20 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
         }
         EP_DEVICE_ASSERT(fits);
         if(!header[0] && !directCount) continue;
-        const uint32_t slot=nextSlot++,offset=u::kLocalTokenOffset+slot*u::kLocalSlotBytes;
+        const uint32_t sequence=nextSlot++;
+        const uint32_t slot=kZeroLargeBs?sequence%u::kLocalBatchTokens:sequence;
+        const uint32_t offset=u::kLocalTokenOffset+slot*u::kLocalSlotBytes;
         io.Acquire(slot);
-        // The source initialization batch is complete; this slot is not reused.
+#if DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS > 128
+        if(sequence>=u::kLocalBatchTokens){
+            // Acquire's MTE3_MTE2 protects payload DMA; Scalar/Vector reinit
+            // additionally needs the former source reads fully retired.
+            u::Sync<AscendC::HardEvent::MTE3_S>();
+            io.InitializeToken(offset);
+            u::Sync<AscendC::HardEvent::V_S>();
+        }
+#endif
+        // Initialization (including a large-only ring reuse) is Scalar-visible.
         if(header[0]) {
             const auto tail=w[offset+u::zero::kHeaderPhysical].ReinterpretCast<uint32_t>();
             for(uint32_t word=0U;word<9U;++word) tail.SetValue(word,header[word]);
@@ -206,25 +223,25 @@ __aicore__ inline void RunZeroSender(const u::LocalSenderLaunchArgs& args,uint32
         // waits for count publication or delays later source packets on that wait.
         if(!bitmapAttempted) {
             bitmapAttempted=true;
-            if(TryLocalRoute(countFrame,1U,w[u::kLocalIndexOffset],epoch)) {
-                ReadGm(countFrame+96U,w[kZeroSenderBitmap],32U);
+            if(TryLocalRoute(countFrame,1U,w[kZeroSenderProbe],epoch)) {
+                ReadGm(countFrame+96U,w[kZeroSenderBitmap],kZeroSenderBitmapBytes);
                 bitmapReady=true;
             }
         }
     }
     trace.Mark(u::profile::LocalIssueEnd);
     if(!bitmapReady) {
-        WaitLocalRoute(countFrame,1U,w[u::kLocalIndexOffset],epoch);
-        ReadGm(countFrame+96U,w[kZeroSenderBitmap],32U);
+        WaitLocalRoute(countFrame,1U,w[kZeroSenderProbe],epoch);
+        ReadGm(countFrame+96U,w[kZeroSenderBitmap],kZeroSenderBitmapBytes);
     }
     const auto bitmap=w[kZeroSenderBitmap].ReinterpretCast<uint32_t>();
-    for(uint32_t i=4U;i<8U;++i) EP_DEVICE_ASSERT(bitmap.GetValue(i)==0U);
-    for(uint32_t token=args.bs;token<128U;++token)
+    if constexpr(!kZeroLargeBs)for(uint32_t i=4U;i<8U;++i) EP_DEVICE_ASSERT(bitmap.GetValue(i)==0U);
+    for(uint32_t token=args.bs;token<DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS;++token)
         EP_DEVICE_ASSERT(!(bitmap.GetValue(token/32U)&(1U<<(token%32U))));
     for(uint32_t token=segment.first;token<segment.first+segment.count;++token) {
         if(!(bitmap.GetValue(token/32U)&(1U<<(token%32U)))) continue;
         const uint64_t mirror=local+mem.mirror+uint64_t(token)*u::kLocalSlotBytes;
-        WaitLocalRoute(mirror,u::kLocalFragments,w[u::kLocalIndexOffset],epoch);
+        WaitLocalRoute(mirror,u::kLocalFragments,w[kZeroSenderProbe],epoch);
         const uint32_t slot=nextSlot++%u::kLocalBatchTokens,offset=u::kLocalTokenOffset+slot*u::kLocalSlotBytes;
         io.Acquire(slot);
         CopyInGm(mirror,w[offset],u::kLocalSlotBytes);

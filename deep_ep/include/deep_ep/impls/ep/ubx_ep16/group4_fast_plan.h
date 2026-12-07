@@ -13,7 +13,14 @@ static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE==0 || DEEPEP_UBX_EP16_GROUP4
 #define DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK 0
 #endif
 static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK>=0 && DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK<=3);
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS
+#define DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS 128
+#endif
+static_assert(DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS==128 || DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS==512);
 namespace deep_ep::ubx_ep16::group4_fast {
+constexpr uint32_t kMaxBs=DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS;
+constexpr uint32_t kTaskSlots=(((12U*kMaxBs+27U)/28U+7U)/8U)*8U;
+
 struct RowPlan {uint32_t mask=0U,owner=8U,reducer=16U;};
 UBX_GROUP4_INLINE constexpr bool SameGroup(uint32_t a,uint32_t b){return (a>>2U)==(b>>2U);}
 // Ascending k preserves the lowest occurrence among equally eligible rows.
@@ -125,13 +132,13 @@ UBX_GROUP4_INLINE constexpr uint32_t FmTarget(uint32_t rank,uint32_t core,uint32
 // Ordering key is exactly ClosTarget(groupStep,laneStep), then token ascending.
 UBX_GROUP4_INLINE constexpr uint32_t PendingKey(uint32_t source,uint32_t token,uint32_t local){
     const uint32_t groupStep=((source>>2U)+4U-(local>>2U)-1U)&3U;
-    return ((groupStep*4U+((source+16U-local)&3U))*128U)+token;
+    return ((groupStep*4U+((source+16U-local)&3U))*kMaxBs)+token;
 }
 template<class Owners,class Pending>
 UBX_GROUP4_INLINE uint32_t BuildPending(const Owners& owners,const Pending& pending,
     uint32_t ordinal,uint32_t bs,uint32_t local){
-    uint32_t keys[56],left=0U;
-    for(uint32_t slot=0;slot<56U;++slot){
+    uint32_t keys[kTaskSlots],left=0U;
+    for(uint32_t slot=0;slot<kTaskSlots;++slot){
         if(owners.GetValue(slot)==UINT32_MAX)continue;
         const uint32_t task=ordinal+slot*28U;
         const uint32_t source=RemoteSource(task/bs,local),token=task%bs;

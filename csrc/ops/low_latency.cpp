@@ -356,7 +356,13 @@ void bind_low_latency(py::module_& module)
         // everything else is plain BF16 on the same kernel.
         const bool fp8 = dtype == "float8_e4m3fn";
         const uint32_t cores = pin_session_cores(session);
-        if (session.ll_rdma() && !deep_ep::ubx::Supported(
+        const uint32_t group4_max_tokens = tensors.contains("ubx_group4_source_plan") &&
+            !tensors["ubx_group4_source_plan"].is_none() ? deep_ep::group4_fast_max_bs() : 128U;
+        const bool large_group4 = session.world()==16 && cores==56 && fp8 && h==3584 && k==8 && e==384 &&
+            (b==256 || b==512) && tensors.contains("ubx_group4_source_plan") &&
+            !tensors["ubx_group4_source_plan"].is_none() && tensors.contains("ubx_group4_owner_weights") &&
+            !tensors["ubx_group4_owner_weights"].is_none() && group4_max_tokens==512U;
+        if (session.ll_rdma() && !large_group4 && !deep_ep::ubx::Supported(
                 uint32_t(session.world()), cores, uint32_t(b), uint32_t(h),
                 uint32_t(k), uint32_t(e), fp8)) {
             throw std::invalid_argument(
@@ -454,7 +460,9 @@ void bind_low_latency(py::module_& module)
             if(!tensors.contains("ubx_group4_sameplane") ||
                py::cast<uint32_t>(tensors["ubx_group4_sameplane"])!=group4_sameplane)
                 throw std::invalid_argument("Group4Fast Dispatch sameplane snapshot differs from environment");
-            session.pin_combine_ep16_path(3U,deep_ep::combine_ep16_group4_fast_fm_cores(),group4_sameplane);
+            if(!tensors.contains("ubx_group4_max_bs") || py::cast<uint32_t>(tensors["ubx_group4_max_bs"])!=group4_max_tokens)
+                throw std::invalid_argument("Group4Fast Dispatch capacity snapshot differs from environment");
+            session.pin_combine_ep16_path(3U,deep_ep::combine_ep16_group4_fast_fm_cores(),group4_sameplane,group4_max_tokens);
         }
         session.workspace();  // Validate the owning context before launch.
         py::gil_scoped_release release;
@@ -474,7 +482,7 @@ void bind_low_latency(py::module_& module)
             session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
             int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),
             int(group), fp8, dedup, session.ll_rdma(), emit_combine_meta,
-            reinterpret_cast<void*>(stream_address),group4_sameplane);
+            reinterpret_cast<void*>(stream_address),group4_sameplane,group4_max_tokens);
     });
     module.def("combine_ep16_ubx", [](Session& session, py::dict tensors, int b, int h, int k, int e,
                                       int capacity, int capacity_rows, const std::string& dtype,
@@ -650,7 +658,10 @@ void bind_low_latency(py::module_& module)
             throw std::invalid_argument("UBX EP16 Combine requires a single-server EP16 Native UBX Session");
         }
         const uint32_t cores = pin_session_cores(session);
-        if (!deep_ep::ubx_combine_ep16::Supported(
+        const uint32_t group4_max_tokens=deep_ep::group4_fast_max_bs();
+        const bool large_group4 = session.world()==16 && cores==56 && h==3584 && k==8 && e==384 &&
+            (b==256 || b==512) && group4_max_tokens==512U;
+        if (!large_group4 && !deep_ep::ubx_combine_ep16::Supported(
                 uint32_t(session.world()), cores, uint32_t(b), uint32_t(h), uint32_t(k), uint32_t(e))) {
             throw std::invalid_argument(
                 "UBX EP16 Combine requires EP16, 56 AIV, BS32/64/128, hidden=3584, topk=8, experts=384");
@@ -692,14 +703,16 @@ void bind_low_latency(py::module_& module)
         if(!tensors.contains("ubx_group4_sameplane") ||
            py::cast<uint32_t>(tensors["ubx_group4_sameplane"])!=sameplane)
             throw std::invalid_argument("Group4Fast Combine sameplane differs from Dispatch handle");
-        session.pin_combine_ep16_path(3U,fm_cores,sameplane);
+        if(!tensors.contains("ubx_group4_max_bs") || py::cast<uint32_t>(tensors["ubx_group4_max_bs"])!=group4_max_tokens)
+            throw std::invalid_argument("Group4Fast Combine capacity differs from Dispatch handle");
+        session.pin_combine_ep16_path(3U,fm_cores,sameplane,group4_max_tokens);
         session.workspace();
         py::gil_scoped_release release;
         session.invalidate_dispatch_controls();
         deep_ep::launch_combine_ep16_group4_fast(expert_out,send_counts,ubx_row_meta,group4_source_plan,
             source_weights,owner_weights,y_out,peer_ptrs,session.rank(),b,int(input_shape[0]),int64_t(session.capacity()),
             int(cores),int(deep_ep::jit_num_ubuf_bytes_per_vec_core()),fm_cores,
-            reinterpret_cast<void*>(stream_address),sameplane);
+            reinterpret_cast<void*>(stream_address),sameplane,group4_max_tokens);
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {

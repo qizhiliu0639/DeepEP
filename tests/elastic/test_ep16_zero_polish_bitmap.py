@@ -6,6 +6,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def bitmap_model():
     return r'''
+#ifndef DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS
+#define DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS 128
+#endif
 #define __aicore__
 #define __simd_callee__
 #define __ubuf__
@@ -44,7 +47,7 @@ template<class T,class V>void Muls(RegTensor<T>& d,RegTensor<T> a,V b,MaskReg m)
 template<class T>void Select(RegTensor<T>& d,RegTensor<T> a,RegTensor<T> b,MaskReg m){for(unsigned i=0;i<64;++i)d.v[i]=m.v[i]?a.v[i]:b.v[i];}
 template<class T>void Gather(RegTensor<T>& d,RegTensor<T> a,RegTensor<uint32_t> ix){for(unsigned i=0;i<64;++i){assert(ix.v[i]<64);d.v[i]=a.v[ix.v[i]];}}
 template<class T>void ReduceSum(RegTensor<T>& d,RegTensor<T> a,MaskReg m){T s=0;for(unsigned i=0;i<64;++i)if(m.v[i])s+=a.v[i];d.v[0]=s;}
-template<class T>void DataCopyScatter(T* p,RegTensor<T> a,RegTensor<uint32_t> ix,MaskReg m){for(unsigned i=0;i<64;++i)if(m.v[i]){assert(ix.v[i]<4);p[ix.v[i]]=a.v[i];}}
+template<class T>void DataCopyScatter(T* p,RegTensor<T> a,RegTensor<uint32_t> ix,MaskReg m){for(unsigned i=0;i<64;++i)if(m.v[i]){assert(ix.v[i]<DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS/32);p[ix.v[i]]=a.v[i];}}
 }}
 '''
 
@@ -57,12 +60,13 @@ def bitmap_production():
     return 'namespace deep_ep::ubx_ep16 { constexpr unsigned kExpertsPerRank=24;\n' + helper + '}\n' + header[header.index('namespace deep_ep::ubx_ep16 {'):]
 
 
-def test_actual_vector_bitmap(tmp_path):
+@__import__("pytest").mark.parametrize("max_bs", [128,512])
+def test_actual_vector_bitmap(tmp_path,max_bs):
     source = tmp_path / 'bitmap.cpp'
     source.write_text(bitmap_model() + bitmap_production() + r'''
 int main(){
- for(unsigned rank=0;rank<16;++rank)for(unsigned bs:{32U,64U,128U})for(unsigned mode=0;mode<7;++mode){
-  std::array<uint32_t,1024> routes;routes.fill(~0U);
+ for(unsigned rank=0;rank<16;++rank)for(unsigned bs:{32U,64U,128U,256U,512U})if(bs<=DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS)for(unsigned mode=0;mode<7;++mode){
+  std::array<uint32_t,4096> routes;routes.fill(~0U);
   for(unsigned t=0;t<bs;++t)for(unsigned k=0;k<8;++k){
    unsigned e=~0U;
    if(mode==1)e=(t*29+k*47+rank*11)%384;
@@ -73,15 +77,16 @@ int main(){
    if(mode==6)e=(t*131+k*13)%512;
    routes[t*8+k]=e;
   }
-  std::array<uint32_t,12> out;out.fill(0xa5a5a5a5);uint32_t expected[4]{};
+  constexpr unsigned words=DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS/32;std::array<uint32_t,words+8> out;out.fill(0xa5a5a5a5);uint32_t expected[words]{};
   for(unsigned t=0;t<bs;++t)for(unsigned k=0;k<8;++k){unsigned e=routes[t*8+k],d=e/24;
    if(e<384&&((rank^d)&2)&&rank/4!=d/4)expected[t/32]|=1U<<(t%32);
   }
   deep_ep::ubx_ep16::BuildZeroBitmap({reinterpret_cast<uint8_t*>(routes.data())},bs,rank,{reinterpret_cast<uint8_t*>(out.data()+4)});
-  for(unsigned i=0;i<4;++i){assert(out[i]==0xa5a5a5a5);assert(out[i+4]==expected[i]);assert(out[i+8]==0xa5a5a5a5);}
+  for(unsigned i=0;i<4;++i){assert(out[i]==0xa5a5a5a5);assert(out[i+4+words]==0xa5a5a5a5);}
+  for(unsigned i=0;i<words;++i)assert(out[i+4]==expected[i]);
  }
 }
 ''')
     binary = tmp_path / 'bitmap'
-    subprocess.run(['c++', '-std=c++17', '-O2', '-fno-strict-aliasing', str(source), '-o', str(binary)], check=True)
+    subprocess.run(['c++', '-std=c++17', '-O2', '-fno-strict-aliasing', '-DDEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS='+str(max_bs), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

@@ -15,6 +15,13 @@ def _parse_ep16_combine_path():
     return value
 
 
+def _parse_group4_max_bs():
+    value = os.environ.get("DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS", "128")
+    if value not in ("128", "512"):
+        raise ValueError("Group4Fast max BS must be 128 or 512")
+    return int(value)
+
+
 def _parse_group4_sameplane():
     value = os.environ.get("DEEPEP_UBX_EP16_GROUP4_FAST_SAMEPLANE", "0")
     if value not in ("0", "1"):
@@ -24,6 +31,8 @@ def _parse_group4_sameplane():
 
 def _check_group4_sameplane(handle):
     value = _parse_group4_sameplane()
+    if getattr(handle, "ubx_group4_max_bs", 128) != _parse_group4_max_bs():
+        raise ValueError("Group4Fast capacity differs from Dispatch handle; recreate Session")
     if getattr(handle, "ubx_group4_sameplane", None) != value:
         raise ValueError("Group4Fast sameplane differs from Dispatch handle; redispatch in a new Session")
     return value
@@ -187,6 +196,7 @@ def combine(
                               native.combine_ep16_direct_ubx if direct else native.combine_ep16_ubx)
                     if group4_fast:
                         tensors["ubx_group4_sameplane"] = sameplane
+                        tensors["ubx_group4_max_bs"] = getattr(handle, "ubx_group4_max_bs", 128)
                     launch(
                         runtime.native, tensors, b, h, k, e,
                         handle.num_max_tokens_per_rank, capacity_rows, dtype, combine_mode,

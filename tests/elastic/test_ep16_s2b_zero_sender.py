@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize("debug_validate", [0, 1])
-def test_actual_zero_sender_source_and_relay(tmp_path, debug_validate):
+@pytest.mark.parametrize("max_bs", [128, 512])
+def test_actual_zero_sender_source_and_relay(tmp_path, debug_validate, max_bs):
     compiler = shutil.which('c++')
     if not compiler:
         pytest.skip('requires C++17 compiler')
@@ -73,7 +74,7 @@ template<class D,class S>void UnPack(RegTensor<D>& d,const RegTensor<S>& s){for(
 template<class I,class O,HistogramsBinType,HistogramsType>void Histograms(RegTensor<O>& out,const RegTensor<I>& in,MaskReg m){
  for(unsigned i=0;i<256/sizeof(I);++i)if(m.v[i]&&in.v[i]<128)++out.v[in.v[i]];}
 }
-enum class HardEvent {MTE2_S,V_S,S_MTE3,S_V};
+enum class HardEvent {MTE3_S,MTE2_S,V_S,S_MTE3,S_V};
 template<int>void PipeBarrier(){}
 template<class T>struct LocalTensor {
  T* p;T* GetPhyAddr()const{return p;}
@@ -103,6 +104,7 @@ struct VectorEpoch {
  AscendC::LocalTensor<uint32_t> Values(){return {&value};}
 };
 template<AscendC::HardEvent E>void Sync(){
+ if constexpr(E==AscendC::HardEvent::MTE3_S)model::Flush();
  if constexpr(E==AscendC::HardEvent::MTE2_S){model::Load();model::scalarReady=true;++model::scalarJoins;}
  if constexpr(E==AscendC::HardEvent::V_S){model::vectorTailDone=true;model::scalarReady=true;++model::vectorJoins;}
  if constexpr(E==AscendC::HardEvent::S_MTE3)model::headerPublished=true;
@@ -194,8 +196,8 @@ void Run(const std::vector<uint32_t>& route,unsigned source,unsigned bs,unsigned
   args.expertIds=uint64_t(route.data());args.recvBases=uint64_t(bases.data());
   ep::ZeroBankLayout mem(bs,bank);ep::VectorEpoch ev{epoch};Trace trace;
   unsigned joins=model::vectorJoins,probes=model::probes,waits=model::bitmapWaits;
-  RunZeroSender(args,worker,mem,{bytes.data()},ev,trace);
-  assert(model::vectorJoins-joins==2); // seed join + one batch init, never per-token
+  RunZeroSender<(DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS>128)>(args,worker,mem,{bytes.data()},ev,trace);
+  assert(DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS>128?model::vectorJoins-joins>=2:model::vectorJoins-joins==2); // seed join + one batch init, never per-token
   auto segment=ep::Ep16TokenSegment(bs,worker);
   bool nonempty=false;
   for(unsigned t=segment.first;t<segment.first+segment.count;++t)
@@ -207,7 +209,7 @@ void Run(const std::vector<uint32_t>& route,unsigned source,unsigned bs,unsigned
 }
 int main(){
  std::array<uint64_t,16>bases;for(unsigned s=0;s<16;++s)bases[s]=(uint64_t(s)+1)<<44;
- for(unsigned bs:{32U,64U,128U})for(unsigned source=0;source<16;++source)
+ for(unsigned bs:{32U,64U,128U,256U,512U})if(bs<=DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS)for(unsigned source=0;source<16;++source)
  for(unsigned mode=0;mode<4;++mode){
   unsigned bank=mode&1,epoch=mode==3?0xfffffffeU:mode+1;model::tryReady=(mode&1)==0;
   model::gm.clear();model::writes.clear();model::readTokens=model::loads=model::waits=model::records=model::scalarJoins=model::reuses=0;
@@ -253,14 +255,21 @@ int main(){
     assert(wire[ep::LocalPayloadOffset(b)]==((b>=3696 && b<3712)?0:model::Value(s,t,b)));
    auto* header=reinterpret_cast<uint32_t*>(wire.data()+3968);
    assert(header[0]<=8);
-   for(unsigned i=header[0]+1;i<24;++i)assert(header[i]==0);
+   for(unsigned i=header[0]+1;i<(kZeroLargeBs?16U:24U);++i)assert(header[i]==0);
+   if(kZeroLargeBs){
+    const auto* tr=reinterpret_cast<const uint32_t*>(wire.data()+ep::zero::kIdentityTrailerPhysical);
+    assert(tr[0]==t && tr[5]==s && tr[6]==1 && tr[7]==0);
+    const auto& inputRoutes=s==source?route:peer;
+    for(unsigned k=0;k<8;++k){unsigned packed=tr[1+k/2]>>(k%2*16),e=inputRoutes[t*8+k];
+     assert((packed&65535U)==(e<384?e:65535U));}
+   }
    for(unsigned f=0;f<8;++f)for(unsigned i=0;i<8;++i){uint32_t v;std::memcpy(&v,wire.data()+f*512+480+i*4,4);assert(v==epoch);}
-   if(header[0]){AscendC::LocalTensor<uint32_t> h{header};assert(ValidateZeroRelayHeader(h,bs,s));
-    auto count=header[0];header[0]=9;assert(!ValidateZeroRelayHeader(h,bs,s));header[0]=count;
-    header[23]=1;assert(!ValidateZeroRelayHeader(h,bs,s));header[23]=0;
+   if(header[0]){AscendC::LocalTensor<uint32_t> h{header};assert(ValidateZeroRelayHeader(h,bs,s,kZeroLargeBs));
+    auto count=header[0];header[0]=9;assert(!ValidateZeroRelayHeader(h,bs,s,kZeroLargeBs));header[0]=count;
+    header[15]=1;assert(!ValidateZeroRelayHeader(h,bs,s,kZeroLargeBs));header[15]=0;
     assert(ValidZeroRelayTarget(header[1],bs,s));
     assert(!ValidZeroRelayTarget(header[1],bs,s^2));
-    header[1]=UINT32_MAX;assert(!ValidateZeroRelayHeader(h,bs,s));
+    header[1]=UINT32_MAX;assert(!ValidateZeroRelayHeader(h,bs,s,kZeroLargeBs));
     assert(!ValidZeroRelayTarget(header[1],bs,s));
    }
   }
@@ -272,5 +281,5 @@ int main(){
 ''')
     binary = tmp_path / 'sender'
     subprocess.run([compiler, '-std=c++17', '-O2', '-fno-strict-aliasing', '-Wall', '-Wextra', '-Werror',
-                    '-DDEEPEP_EP16_ZERO_DEBUG_VALIDATE=' + str(debug_validate), '-I', str(ROOT / 'deep_ep/include'), str(source), '-o', str(binary)], check=True)
+                    '-DDEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS='+str(max_bs), '-DDEEPEP_EP16_ZERO_DEBUG_VALIDATE=' + str(debug_validate), '-I', str(ROOT / 'deep_ep/include'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

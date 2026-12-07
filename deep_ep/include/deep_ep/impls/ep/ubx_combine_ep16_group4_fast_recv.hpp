@@ -35,7 +35,7 @@ public:
         AscendC::Duplicate(w_[L::owners].ReinterpretCast<uint32_t>(),kNoRow,kTaskSlots);
         sync::Sync<AscendC::HardEvent::V_S>();
         const uint32_t rows=ctx_.local_rows;
-        EP_DEVICE_ASSERT(rows<=ctx_.capacity_rows && rows<=direct::kMaxLocalRows);
+        EP_DEVICE_ASSERT(rows<=ctx_.capacity_rows && rows<=kMaxLocalRows);
         const auto table=w_[L::rows].ReinterpretCast<uint32_t>();
         const auto owners=w_[L::owners].ReinterpretCast<uint32_t>();
         const auto words=w_[L::words].ReinterpretCast<uint32_t>();

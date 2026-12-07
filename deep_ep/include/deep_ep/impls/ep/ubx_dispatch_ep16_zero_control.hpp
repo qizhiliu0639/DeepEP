@@ -63,7 +63,7 @@ __aicore__ inline void WaitZeroCounts(uint64_t address,
 __aicore__ inline void ProduceZeroCounts(DispatchContext& ctx,uint32_t core,
     const u::ZeroBankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {
     const uint32_t rank=ctx.view.rank,target=core-24U,paired=rank^2U;
-    constexpr uint32_t frameOffset=4096U;
+    constexpr uint32_t frameOffset=DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS>128?16384U:4096U;
     const auto frame=w[frameOffset];
     ReadGm(uint64_t(ctx.expert_ids),w,mem.bs*32U);
     u::Sync<AscendC::HardEvent::S_V>();
@@ -85,8 +85,12 @@ __aicore__ inline void ProduceZeroCounts(DispatchContext& ctx,uint32_t core,
 __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uint32_t core,
     const u::ZeroBankLayout& mem,const AscendC::LocalTensor<uint8_t>& w,u::VectorEpoch& epoch) {
     const uint32_t rank=ctx.view.rank,target=core-24U,paired=rank^2U;
-    constexpr uint32_t frameOffset=4096U;
-    constexpr uint32_t sourcePlanOffset=4608U;
+    constexpr uint32_t frameOffset=DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS>128?16384U:4096U;
+    constexpr uint32_t sourcePlanOffset=frameOffset+512U;
+#if DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS > 128
+    constexpr uint32_t pairMaskOffset=sourcePlanOffset+2048U;
+    static_assert(512U*32U<=frameOffset && pairMaskOffset+512U<=65536U);
+#endif
     const auto frame=w[frameOffset];
     ReadGm(uint64_t(ctx.expert_ids),w,mem.bs*32U);
     u::Sync<AscendC::HardEvent::S_V>();
@@ -95,7 +99,13 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
     CountZeroDestination(w,mem.bs,target,frame);
     if(target==paired) {
         u::BuildZeroBitmap(w,mem.bs,rank,frame[96U]);
+#if DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS > 128
+        AscendC::Duplicate(w[pairMaskOffset].ReinterpretCast<uint32_t>(),uint32_t(0),128U);
+        AscendC::PipeBarrier<PIPE_V>();
+        u::BuildCombinePlansVector(w,mem.bs,rank,w[sourcePlanOffset],w[pairMaskOffset]);
+#else
         u::BuildCombinePlansVector(w,mem.bs,rank,w[sourcePlanOffset],frame[u::zero::kCountFramePairMaskOffset]);
+#endif
     }
     epoch.Copy(frame[480U].ReinterpretCast<uint32_t>(),8U);
     // All frame/plan contents (histogram, bitmap, pair_mask, source_plan, epoch) are produced in Vector.
@@ -104,6 +114,13 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
     const uint64_t address=cross?uint64_t(ctx.view.peer_ptr(paired))+mem.countRelay+
         u::zero::RelayIndex(rank,target)*512U:
         uint64_t(ctx.view.peer_ptr(target))+mem.countRecv+rank*512U;
+#if DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS > 128
+    if(target==paired){
+        // The subsequent paired count epoch publishes this whole sideband.
+        CopyOutGm(uint64_t(ctx.view.peer_ptr(target))+mem.PairMask(rank),w[pairMaskOffset],512U);
+        u::Sync<AscendC::HardEvent::MTE3_S>();
+    }
+#endif
     // Issue remote count frame first to keep the peer critical path unaffected by local plan write.
     CopyOutGm(address,frame,512U);
     if(target==paired) {
@@ -128,11 +145,12 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
     }
 #elif defined(DEEPEP_UBX_EP16_GROUP4_FAST_META)
     if(target<mem.bs/8U){
+        for(uint32_t block=target*8U;block<mem.bs;block+=128U){
         u::Sync<AscendC::HardEvent::V_S>();
         const auto routes=w.ReinterpretCast<uint32_t>();
         const auto out=w[sourcePlanOffset].ReinterpretCast<uint32_t>();
         for(uint32_t i=0;i<8U;++i){
-            const uint32_t token=target*8U+i;
+            const uint32_t token=block+i;
             uint32_t experts[8];
             for(uint32_t k=0;k<8U;++k)experts[k]=routes.GetValue(token*8U+k);
 #if (DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK & 1)
@@ -141,7 +159,8 @@ __aicore__ inline void ProduceZeroCountsWithCombineMeta(DispatchContext& ctx,uin
             out.SetValue(i,u::group4_fast::SourceWord(rank,experts));
 #endif
         }
-        WriteGm(uint64_t(ctx.ubx_group4_source_plan)+uint64_t(target)*32U,w[sourcePlanOffset],32U);
+        WriteGm(uint64_t(ctx.ubx_group4_source_plan)+uint64_t(block)*4U,w[sourcePlanOffset],32U);
+        }
     }
 #endif
 }

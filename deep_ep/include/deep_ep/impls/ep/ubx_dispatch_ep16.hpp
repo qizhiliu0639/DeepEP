@@ -7,7 +7,14 @@ namespace deep_ep::ubx_dispatch_ep16 {
 template<class Layout,bool kEmitCombineMeta=false>
 __aicore__ inline void Run(DispatchContext& ctx,__ubuf__ Layout*) {
     EP_DEVICE_ASSERT(ctx.view.num_ranks==16U && ctx.view.ranks_per_host==16U);
-    EP_DEVICE_ASSERT(ubx::Supported(ctx.view.num_ranks,ctx.core.count,ctx.num_tokens,
+    const bool largeGroup4 =
+#if defined(DEEPEP_UBX_EP16_GROUP4_FAST_META) && DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS == 512
+        ctx.view.num_ranks==16U && ctx.core.count==56U && (ctx.num_tokens==256U || ctx.num_tokens==512U) &&
+        Layout::kNumHiddenElems==3584U && Layout::kNumTopk==8U && Layout::kNumExperts==384U && Layout::kPrequantizedMode;
+#else
+        false;
+#endif
+    EP_DEVICE_ASSERT(largeGroup4 || ubx::Supported(ctx.view.num_ranks,ctx.core.count,ctx.num_tokens,
         Layout::kNumHiddenElems,Layout::kNumTopk,Layout::kNumExperts,Layout::kPrequantizedMode));
     if constexpr (kEmitCombineMeta) {
         EP_DEVICE_ASSERT(ctx.ubx_row_meta!=nullptr && ctx.ubx_source_plan!=nullptr && ctx.ubx_pair_plan!=nullptr);

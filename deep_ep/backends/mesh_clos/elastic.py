@@ -429,9 +429,11 @@ class ElasticBuffer:
         if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
             return None
         b, h = hidden.shape
+        from ..ubx.elastic import _parse_ep16_combine_path, _parse_group4_max_bs
+        group4_large = runtime.world_size == 16 and _parse_ep16_combine_path() == "group4_fast" and _parse_group4_max_bs() == 512
         if (
             type(capacity) is not int
-            or not b <= capacity <= 256
+            or not b <= capacity <= (512 if group4_large else 256)
             or runtime.world_size not in (16, 32, 64, 128, 256)
             or topk_weights is None
         ):
@@ -530,10 +532,12 @@ class ElasticBuffer:
                         "source_weights": torch.empty((capacity, k), dtype=torch.float32, device=hidden.device),
                         "comm_args": runtime.low_latency_comm_args,
                     }
+                    from ..ubx.elastic import _parse_ep16_combine_path, _parse_group4_max_bs
+                    group4_large = _parse_ep16_combine_path() == "group4_fast" and _parse_group4_max_bs() == 512
                     emit_ubx_ep16_meta = (
                         runtime.ll_backend == "rdma"
                         and runtime.world_size == 16
-                        and b in (32, 64, 128)
+                        and (b in (32, 64, 128) or (group4_large and b in (256, 512)))
                         and h == 3584
                         and k == 8
                         and num_experts == 384
@@ -552,6 +556,7 @@ class ElasticBuffer:
                         if combine_path == "group4_fast":
                             from ..ubx.elastic import _parse_group4_sameplane
                             group4_sameplane = _parse_group4_sameplane()
+                            group4_max_bs = _parse_group4_max_bs()
                             tensors["ubx_group4_source_plan"] = torch.empty((b,), dtype=torch.int32, device=hidden.device)
                             tensors["ubx_group4_owner_weights"] = torch.empty((c, 8), dtype=torch.float32, device=hidden.device)
                         if combine_path in ("direct", "plane8", "group4_fast"):
@@ -562,7 +567,7 @@ class ElasticBuffer:
                         value.record_stream(runtime.stream)
                     launch_tensors = tensors
                     if "ubx_group4_source_plan" in tensors:
-                        launch_tensors = dict(tensors, ubx_group4_sameplane=group4_sameplane)
+                        launch_tensors = dict(tensors, ubx_group4_sameplane=group4_sameplane, ubx_group4_max_bs=group4_max_bs)
                     native.dispatch_low_latency(
                         runtime.native, launch_tensors, b, h, k, num_experts, output_rows, capacity, dtype,
                         runtime.stream.npu_stream
@@ -603,6 +608,7 @@ class ElasticBuffer:
                             result.ubx_owner_weights = tensors["ubx_owner_weights"]
                         if "ubx_group4_source_plan" in tensors:
                             result.ubx_group4_sameplane = group4_sameplane
+                            result.ubx_group4_max_bs = group4_max_bs
                             result.ubx_group4_source_plan = tensors["ubx_group4_source_plan"]
                             result.ubx_group4_owner_weights = tensors["ubx_group4_owner_weights"]
                         if "ubx_direct_weights" in tensors:
