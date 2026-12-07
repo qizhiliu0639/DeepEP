@@ -113,7 +113,8 @@ def sample_aligned(native, runtime, stream, mode, transport, bs, chunks, qps,
     records.fill_(-1)
     deadlines.copy_(torch.tensor(table,dtype=torch.int64,device=f'npu:{rank}'))
     torch.npu.synchronize()
-    graph.replay()
+    with torch.npu.stream(stream):
+        graph.replay()
     torch.npu.synchronize()
     raw = [t.cpu().tolist() for t in timings]
     wait_rows = records.cpu().tolist()

@@ -370,7 +370,7 @@ def main() -> None:
         save()
         runtime = native.Runtime(rank, world, args.workspace_mib << 20, endpoint,
                                  120, True, args.use_1g_huge_pages)
-        stream = torch.npu.current_stream()
+        stream = torch.npu.Stream() if getattr(args,"clock_align",False) else torch.npu.current_stream()
         timing = torch.zeros((4,), dtype=torch.int64, device=f"npu:{local_rank}")
         ev_s, ev_e = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
         case_number = 0
