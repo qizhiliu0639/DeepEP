@@ -5,7 +5,7 @@
 ## 与原框架的差异
 
 - 逻辑 QP lane 仍为1/2路字节切分；实际 UDMA QP index 使用 owner core（最大29，低于Runtime的32 QP）。发包前只读检查 SQ/CQ 的 state/buffer，跨 owner 别名直接拒绝。相同 owner 的错峰 peer 可以共享物理队列。私有地址不进入结果报告。
-- core0 先等入站SO，再等所有本地活跃owner完成Quiet/MTE后发布的CoreDone，最后记录周期。周期频率使用仓内Native公布的GetSystemCycle 1GHz契约，不用含首次JIT编译的Event反推频率。Event另列为Host launch envelope，不当作纯设备计时。
+- core0 先等入站SO，再等所有本地活跃owner完成Quiet/MTE后发布的CoreDone，最后记录周期。周期频率使用仓内Native公布的GetSystemCycle 1GHz频率定义，不用含首次JIT编译的Event反推频率。Event另列为Host launch envelope，不当作纯设备计时。
 - 每case计时前后校验带rank/offset信息的完整payload和接收槽guard；未完成数据检查不输出性能成功。该校验在全部stream/Runtime barrier后进行，证明最终数据正确，不声称独立证明仅观察SO即可立即读取payload。
 - T2/T3是有两跳依赖的流量模型，第二跳读独立源区且不做归约；不等于真实Combine算子，不据此直接宣布生产切换阈值。
 - T2/T3 override也受4MiB Hop2槽限制。报告逐case保存raw rank周期、Event与已完成结果，失败保留先前证据。
