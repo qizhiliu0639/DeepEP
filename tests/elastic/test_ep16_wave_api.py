@@ -22,6 +22,7 @@ def test_rank_selection_retention_and_launch(monkeypatch):
     calls=[]
     class Prepared:
         def launch(self,*args): calls.append(args)
+        def allocate_registered_expert_view(self,rows): return ("registered",rows)
     class Native:
         def prepare_ep16_wave(self,session,plan,stream):
             assert session.rank==7 and stream==123
@@ -33,6 +34,7 @@ def test_rank_selection_retention_and_launch(monkeypatch):
     x,y=object(),object()
     assert wave(x,y) is y and calls==[(x,y,123)]
     assert wave.session is session and wave.stream is stream
+    assert wave.allocate_registered_expert_view(65536)==("registered",65536)
 
 
 def test_real_snapshot_key_mapping(monkeypatch):

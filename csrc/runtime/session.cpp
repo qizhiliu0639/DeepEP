@@ -494,6 +494,7 @@ void Session::close(bool host_coordinated)
         return;
     }
     check_context();
+    if (wave_views_->load()) throw std::runtime_error("Release all registered expert views and their aliases before collective Session.close");
     if ((ll_rdma_ || megamoe_roce_) && !host_coordinated)
         throw std::runtime_error("NDR close requires HCCL Host coordination");
     try { if (!ll_rdma_ && !megamoe_roce_) checked_barrier(rank_); }
