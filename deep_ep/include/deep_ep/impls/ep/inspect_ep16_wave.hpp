@@ -28,9 +28,9 @@ __aicore__ inline void inspect_ep16_wave_body(__gm__ uint64_t* output, uint32_t 
             }
             GlobalTensor<uint64_t> target;
             target.SetGlobalBuffer(output+(peer*8+qp)*8);
-            SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
+            SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
             DataCopy(target,row,8);
-            SetFlag<HardEvent::MTE3_S>(0); WaitFlag<HardEvent::MTE3_S>(0);
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID0); WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
         }
     }
 }

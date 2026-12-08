@@ -359,6 +359,8 @@ void bind_low_latency(py::module_& module)
         const bool wave_dispatch = tensors.contains("ep16_wave_dispatch") && tensors["ep16_wave_dispatch"].cast<bool>();
         if (session.compact11() != wave_dispatch)
             throw std::invalid_argument("compact11 requires explicit wave Dispatch; legacy sessions reject wave handles");
+        if (wave_dispatch && session.capacity() != deep_ep::kEpServerDedupPeerBytes)
+            throw std::invalid_argument("Wave Dispatch requires an 8 GiB Session workspace for both 4 GiB banks");
         check_dispatch_dtype(dtype);
         // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present",
         // everything else is plain BF16 on the same kernel.

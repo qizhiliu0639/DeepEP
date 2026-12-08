@@ -11,14 +11,22 @@ class WaveCombine:
 
     ``native`` is deep_ep's loaded native extension; ``session`` is its Runtime.
     URMA expert output must reside in the registered workspace after the plan's
-    reserved region. Arbitrary torch allocations require separate SDK/device
-    validation and are not admitted by this experimental interface.
+    reserved region, exposed by allocate_registered_expert_view(). Arbitrary
+    torch allocations require separate SDK/device validation and are not admitted by this experimental interface.
     """
     def __init__(self, native, session, plan, stream):
         self.plan = plan
         self.session = session
         self.stream = stream
         self._prepared = native.prepare_ep16_wave(session, plan, int(stream.npu_stream))
+
+    def allocate_registered_expert_view(self, rows):
+        """Return a BF16 workspace view for GEMM output; call outside capture.
+
+        Plans in one Session share this source area and must execute serially.
+        Release this object, all views, and aliases before collective close.
+        """
+        return self._prepared.allocate_registered_expert_view(rows)
 
     def __call__(self, expert_out, output):
         self._prepared.launch(expert_out, output, int(self.stream.npu_stream))
