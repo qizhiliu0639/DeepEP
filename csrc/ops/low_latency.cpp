@@ -222,7 +222,7 @@ void bind_low_latency(py::module_& module)
                [](Session& session, py::object comm_args, py::object samples, uint32_t sample_count,
                   uint32_t warmup_sample_count, uint64_t magic, uint64_t timeout_cycles,
                   uintptr_t stream_address) {
-                   if (!session.ll_rdma() || !stream_address || !magic || !timeout_cycles ||
+                   if ((!session.ll_rdma() && !session.compact11()) || !stream_address || !magic || !timeout_cycles ||
                        sample_count == 0U || sample_count > clock_alignment::kMaxSamples ||
                        warmup_sample_count > clock_alignment::kMaxWarmupSamples) {
                        throw std::invalid_argument("Invalid LL clock synchronization configuration");
@@ -240,7 +240,7 @@ void bind_low_latency(py::module_& module)
     module.def("low_latency_clock_sleep_at",
                [](Session& session, uint64_t local_deadline, py::object release_cycle,
                   uintptr_t stream_address) {
-                   if (!session.ll_rdma() || !stream_address) {
+                   if ((!session.ll_rdma() && !session.compact11()) || !stream_address) {
                        throw std::invalid_argument("Invalid LL clock sleep-at configuration");
                    }
                    uint8_t* output = nullptr;
@@ -252,6 +252,8 @@ void bind_low_latency(py::module_& module)
                    deepep_clock_sleep_at_kernel_do(
                        reinterpret_cast<void*>(stream_address), local_deadline, output);
                });
+    // Clock entries also serve the opt-in compact11 Wave Session, whose data
+    // path uses UDMA without enabling the legacy LL RDMA transport.
     // In-graph wait shared by every captured call: the deadline lives in a GM
     // table and the call index is a runtime argument, so a replay only needs to
     // refresh the table contents. Cores must match the Dispatch launch exactly
@@ -261,7 +263,7 @@ void bind_low_latency(py::module_& module)
     module.def("low_latency_clock_wait_table",
                [](Session& session, py::object deadlines, int64_t num_iters, int64_t index,
                   py::object records, int64_t batch, bool diagnostic, uintptr_t stream_address) {
-                   if (!session.ll_rdma() || !stream_address || num_iters <= 0 || num_iters > INT32_MAX ||
+                   if ((!session.ll_rdma() && !session.compact11()) || !stream_address || num_iters <= 0 || num_iters > INT32_MAX ||
                        index < 0 || index >= num_iters) {
                        throw std::invalid_argument("Invalid LL clock wait-table configuration");
                    }
