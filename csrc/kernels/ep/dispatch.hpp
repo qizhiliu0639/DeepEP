@@ -92,7 +92,7 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
                             const int& num_ranks, const int& num_max_tokens_per_rank, const int& num_hidden_bytes,
                             const int& num_topk, const int& num_experts, const int& num_vec_cores,
                             const int& num_ub_bytes, const int& num_ranks_per_group, const bool& prequantized,
-                            const bool& dedup, const bool& rdma, void* stream)
+                            const bool& dedup, const bool& rdma, void* stream, bool wave_dispatch = false)
 {
     EP_HOST_ASSERT(num_vec_cores > 0 && num_max_tokens_per_rank > 0);
     EP_HOST_ASSERT(num_hidden_bytes > 0 && num_experts > 0 && num_topk > 0);
@@ -144,7 +144,8 @@ static void __instantiate_kernel() {{
     source += "SK_BIND(dispatch_jit, 0, dispatch_jit_sk0, dispatch_jit_sk1, dispatch_jit_sk2, dispatch_jit_sk3);\n";
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags = dispatch_flags();
-    if (rdma && num_ranks == 16) {
+    if (wave_dispatch) options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_WAVE_DISPATCH=1");
+    if ((rdma || wave_dispatch) && num_ranks == 16) {
         options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DISPATCH=1");
         options.extra_bisheng_flags.push_back(std::format("-DDEEPEP_EP16_HIDDEN_BYTES={}", num_hidden_bytes));
         options.extra_bisheng_flags.push_back(std::format("-DDEEPEP_EP16_CAPACITY={}", num_max_tokens_per_rank));

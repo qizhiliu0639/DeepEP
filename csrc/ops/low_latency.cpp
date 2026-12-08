@@ -3,6 +3,7 @@
 #include "ops/low_latency.hpp"
 #include <pybind11/stl.h>
 #include <climits>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -355,6 +356,9 @@ void bind_low_latency(py::module_& module)
     module.def("dispatch_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int rows,
                                           int capacity, const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
+        const bool wave_dispatch = tensors.contains("ep16_wave_dispatch") && tensors["ep16_wave_dispatch"].cast<bool>();
+        if (session.compact11() != wave_dispatch)
+            throw std::invalid_argument("compact11 requires explicit wave Dispatch; legacy sessions reject wave handles");
         check_dispatch_dtype(dtype);
         // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present",
         // everything else is plain BF16 on the same kernel.
@@ -371,7 +375,7 @@ void bind_low_latency(py::module_& module)
             throw std::invalid_argument("Invalid LL token count, output capacity, workspace or stream");
         }
         auto get = [&](const char* name, Shape shape, const char* type) { return tensor(tensors[name], shape, type); };
-        const bool dedup = deep_ep::EpServerDedupEnabled(uint32_t(capacity), uint32_t(session.world()), session.ll_rdma());
+        const bool dedup = !wave_dispatch && deep_ep::EpServerDedupEnabled(uint32_t(capacity), uint32_t(session.world()), session.ll_rdma());
         // PUT Combine stores the FIRST_HOP inbox base in one 32-bit header word
         // and publishes base + member as an int32 destination_index row. Reject
         // launches whose largest slot cannot be represented.
@@ -406,7 +410,14 @@ void bind_low_latency(py::module_& module)
         void* input_scales = fp8 ? get("scales", {b, (h + 127) / 128}, scale_dtype) : nullptr;
         void* profile_out = reference_profile(tensors, cores);
         const bool ep16_roce = session.ll_rdma() && session.world() == 16;
-        if (ep16_roce) {
+        if (wave_dispatch) {
+            const char* maximum = std::getenv("DEEPEP_UBX_EP16_LARGEBS_MAX_BS");
+            if (!maximum || std::string(maximum) != "512" || !session.compact11() || session.world() != 16 || h != 3584)
+                throw std::invalid_argument("Wave Dispatch requires explicit LARGEBS_MAX_BS=512, compact11 EP16 session and H3584");
+            tensors["ep16_wave_handle_version"] = 1;
+        }
+
+        if (ep16_roce || wave_dispatch) {
             if (profile_out != nullptr)
                 throw std::invalid_argument("EP16 Dispatch does not support reference-profile capture");
             if (cores != 56U || capacity > 512 || k != 8 || e != 384 || !fp8)
@@ -414,7 +425,9 @@ void bind_low_latency(py::module_& module)
                     "EP16 Dispatch requires FP8 E384 K8 BS1..512 and 56 AIV");
             if (deep_ep::ep16_dispatch::WorkspaceBytes(h, capacity) > uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
                 throw std::invalid_argument("EP16 Dispatch workspace exceeds available UB");
-            const deep_ep::ep16_dispatch::DispatchBank bank(b, capacity, h, k, 1U);
+            const deep_ep::ep16_dispatch::DispatchBank bank(b, capacity, h, k, 1U, wave_dispatch);
+            if (wave_dispatch && bank.end - deep_ep::ep16_dispatch::kWindowBytes > (1ULL << 30U))
+                throw std::invalid_argument("Wave Dispatch overlaps the 1 GiB Combine base");
             if (!bank.Fits(1U) || bank.end > session.capacity())
                 throw std::invalid_argument("EP16 Dispatch overlaps reserved Combine memory or SHMEM bounds");
         }
@@ -431,11 +444,14 @@ void bind_low_latency(py::module_& module)
                                  session.ll_rdma() ? int(session.ll_rdma_qps()) : 0, int64_t(session.capacity()),
                                  shmemx_get_ffts_config(), session.world(), capacity, fp8 ? h : h * 2, k, e, int(cores),
                                  int(deep_ep::jit_num_ubuf_bytes_per_vec_core()), int(group), fp8, dedup,
-                                 session.ll_rdma(), reinterpret_cast<void*>(stream_address));
+                                 session.ll_rdma(), reinterpret_cast<void*>(stream_address), wave_dispatch);
+        session.set_ep16_wave_dispatch(wave_dispatch);
     });
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
+        if (session.ep16_wave_dispatch() || tensors.contains("ep16_wave_handle_version"))
+            throw std::invalid_argument("Wave Dispatch handle cannot be consumed by legacy PUT1 Combine");
         ubx::PutLaunchPlan put_plan{};
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
             (dtype != "bfloat16" && dtype != "float16") || b <= 0 || capacity < b) {

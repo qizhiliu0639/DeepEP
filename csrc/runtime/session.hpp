@@ -2,6 +2,7 @@
 
 #pragma once
 #include <acl/acl.h>
+#include "runtime/ep16_wave_admission.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -121,6 +122,21 @@ public:
         dispatch_control_layout_ = layout;
         dispatch_controls_valid_ = true;
     }
+    using WaveIdentity = std::array<uint64_t, 9>;
+    bool check_wave_pin(const WaveIdentity& identity, uintptr_t stream) const {
+        check_context();
+        if (wave_pinned_ && (wave_identity_ != identity || wave_stream_ != stream))
+            throw std::invalid_argument("Wave layout/transport/stream changed; create another Session");
+        return wave_pinned_;
+    }
+    void remember_wave_pin(const WaveIdentity& identity, uintptr_t stream) {
+        check_wave_pin(identity,stream);
+        wave_identity_=identity; wave_stream_=stream; wave_pinned_=true;
+    }
+    bool ep16_wave_dispatch() const { return ep16_wave_dispatch_; }
+    void set_ep16_wave_dispatch(bool value) { ep16_wave_dispatch_ = value; }
+    bool compact11() const { return compact11_; }
+    void require_legacy_ht() const { ep16_wave::RequireLegacyHt(compact11_); }
     bool udma() const
     {
         return udma_;
@@ -156,6 +172,11 @@ private:
     int rank_ = 0;
     int world_ = 0;
     bool udma_ = false;
+    bool wave_pinned_ = false;
+    WaveIdentity wave_identity_{};
+    uintptr_t wave_stream_ = 0;
+    bool compact11_ = false;
+    bool ep16_wave_dispatch_ = false;
     std::string peer_access_error_;
     bool combine_only_ = false;
     bool sparse_qp_enabled_ = false;

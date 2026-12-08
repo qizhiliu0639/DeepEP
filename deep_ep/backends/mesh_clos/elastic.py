@@ -421,7 +421,7 @@ class ElasticBuffer:
         b, h = hidden.shape
         if (
             type(capacity) is not int
-            or not b <= capacity <= (512 if runtime.ll_backend == "rdma" and runtime.world_size == 16 else 256)
+            or not b <= capacity <= (512 if runtime.world_size == 16 and (runtime.ll_backend == "rdma" or getattr(runtime.native, "compact11", False)) else 256)
             or runtime.world_size not in (16, 32, 64, 128, 256)
             or topk_weights is None
         ):
@@ -431,6 +431,11 @@ class ElasticBuffer:
         if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2:
             return None
         k = topk_idx.shape[1]
+        if getattr(runtime.native, "compact11", False) and (
+            runtime.world_size != 16 or h != 3584 or k != 8 or num_experts != 384
+            or hidden.dtype != torch.float8_e4m3fn
+        ):
+            return None
         if type(num_experts) is not int or num_experts < runtime.world_size or num_experts % runtime.world_size:
             return None
         if (self.hidden and h != self.hidden) or (self.num_topk and k != self.num_topk):
@@ -474,6 +479,13 @@ class ElasticBuffer:
         b, h = hidden.shape
         k = topk_idx.shape[1]
         dtype = str(hidden.dtype).removeprefix("torch.")
+        wave_dispatch = bool(getattr(runtime.native, "compact11", False))
+        if wave_dispatch:
+            if os.environ.get("DEEPEP_UBX_EP16_LARGEBS_MAX_BS") != "512":
+                raise ValueError("Wave Dispatch requires DEEPEP_UBX_EP16_LARGEBS_MAX_BS=512")
+            if do_cpu_sync is True:
+                raise ValueError("Wave Dispatch requires do_cpu_sync=False; no legacy Notify")
+            do_cpu_sync = False
         with runtime.notify_lock:
             if runtime.notify_failed:
                 raise RuntimeError("A previous communication launch failed; restart the distributed job")
@@ -524,6 +536,8 @@ class ElasticBuffer:
                     runtime.notify_inflight = retained
                     for value in retained:
                         value.record_stream(runtime.stream)
+                    if wave_dispatch:
+                        tensors["ep16_wave_dispatch"] = True
                     native.dispatch_low_latency(
                         runtime.native, tensors, b, h, k, num_experts, output_rows, capacity, dtype,
                         runtime.stream.npu_stream
@@ -547,6 +561,12 @@ class ElasticBuffer:
                         None,
                         is_low_latency=True,
                     )
+                    if wave_dispatch:
+                        result.ep16_wave_handle_version = 1
+                        result.original_topk_weights = topk_weights
+                        result.original_topk_indices = indices
+                        # Raw EP16 rows are contiguous; only this count bounds initialized metadata.
+                        result.expert_recv_counts = tensors["expert_recv_counts"]
                     result.token_type = tensors["token_type"]
                     result.destination_index = tensors["destination_index"]
                     if runtime.ll_backend == "rdma":
@@ -555,7 +575,7 @@ class ElasticBuffer:
                     result.source_mask = tensors["source_mask"]
                     result.source_weights = tensors["source_weights"]
                     result.send_counts = tensors["send_counts"]
-                    # Expert counts remain kernel scratch; handle count tensors stay None.
+                    # Legacy handles leave counts unset; wave preparation retains exact counts above.
                     result.metadata_only = False
                     result._buffer_token = self._handle_token
                     result.rank, result.world_size = runtime.rank, runtime.world_size
@@ -591,6 +611,8 @@ class ElasticBuffer:
 
         runtime = runtime_of(self)
         runtime.ensure_alive()
+        if getattr(handle, "ep16_wave_handle_version", None) is not None:
+            raise ValueError("Wave Dispatch handles require the topology-specific Wave Combine entry")
         if runtime.ll_backend == "rdma":
             from ..ubx.elastic import combine
 
@@ -780,6 +802,8 @@ class ElasticBuffer:
                     return self._dispatch_low_latency(
                         x, topk_idx, topk_weights, num_experts, capacity, do_handle_copy, do_cpu_sync, plan
                     )
+        if getattr(runtime.native, "compact11", False):
+            raise NotImplementedError("compact11 Dispatch requires the supported FP8 EP16 Wave configuration")
         if runtime.ll_backend == "rdma" and runtime.world_size == 16:
             raise NotImplementedError("EP16 RoCE Dispatch requires a supported Group4 configuration")
         with runtime.notify_lock:

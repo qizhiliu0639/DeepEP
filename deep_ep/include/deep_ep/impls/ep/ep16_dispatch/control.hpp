@@ -225,6 +225,13 @@ __aicore__ inline void PublishCounts(DispatchContext& ctx, uint32_t core, const 
     const uint64_t address =
         cross ? uint64_t(ctx.view.peer_ptr(paired)) + mem.countRelay + wire::RelayIndex(rank, target) * 512U
               : uint64_t(ctx.view.peer_ptr(target)) + mem.countRecv + rank * 512U;
+    if constexpr (kWaveDispatch) {
+        if (target == paired) {
+            // A complete 512-byte sideband precedes its count-frame epoch.
+            CopyOutGm(uint64_t(ctx.view.peer_ptr(paired)) + mem.pairMask + rank * 512U, frame, 512U);
+            Sync<AscendC::HardEvent::MTE3_S>();
+        }
+    }
     // Issue remote count frame first to keep the peer critical path unaffected by local plan write.
     CopyOutGm(address, frame, 512U);
     Sync<AscendC::HardEvent::MTE3_S>();

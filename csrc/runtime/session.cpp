@@ -139,6 +139,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const char* dense_env = std::getenv("DEEPEP_SHMEM_DENSE_QPS");
     const std::string dense = dense_env == nullptr ? "0" : dense_env;
     if (dense != "0" && dense != "1") throw std::invalid_argument("DEEPEP_SHMEM_DENSE_QPS must be 0 or 1");
+    compact11_ = ep16_wave::Compact11Mode(std::getenv("DEEPEP_UBX_EP16_URMA_JETTY_MODE"));
+    ep16_wave::ValidateCompact11(compact11_, size, udma, megamoe, options.dedicated_peer_qp,
+                                 ll_rdma_ || megamoe_roce_, dense == "1");
     combine_only_ = combine_only;
     constexpr uint64_t alignment = 2ULL * 1024 * 1024;
     if (size < 2 || size > (megamoe ? 128 : 512) || (!megamoe && (size & (size - 1))) || rank < 0 || rank >= size ||
@@ -204,6 +207,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
     auto set_masks =
         udma ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks")) : nullptr;
+    if (compact11_ && !set_masks)
+        throw std::runtime_error("compact11 requires SDK aclshmemx_set_udma_peer_qp_masks");
     // Preserve option_attr.version from attr{}: the SDK uses it to recognize
     // the appended runtime_config layout.
     if (udma) attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
@@ -227,13 +232,14 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             // Combine owns pairs 0..15; peer-table Dispatch uses pairs 0..7.
             // Serialized operators reuse the bank, not concurrent SQ writers.
             // The pinned SDK shares Clos SQs across peers; MESH routes are separate.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, ascend_deepep::udma_layout::kQpCount),
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, compact11_ ? 8U : ascend_deepep::udma_layout::kQpCount),
                   "aclshmemx_set_qp_num");
             std::vector<uint64_t> masks;
             if (set_masks && dense != "1") {
                 masks.resize(size);
                 for (int peer = 0; peer < size; ++peer)
-                    masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
+                    masks[peer] = compact11_ ? ep16_wave::Compact11PeerMask(rank, peer)
+                                               : combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
                                                : udma_admission::PeerMask(rank, peer, size);
             }
             if (set_masks) {

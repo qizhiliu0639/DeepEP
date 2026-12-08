@@ -18,11 +18,15 @@
 #include "ops/notify.hpp"
 #include "ops/dispatch.hpp"
 #include "ops/combine.hpp"
+#include "ops/ep16_wave_inspect.hpp"
+#include "ops/ep16_wave.hpp"
 
 namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
 {
     module.attr("runtime_protocol") = 1;
+    deepep::bind_ep16_wave_inspect(module);
+    deepep::bind_ep16_wave(module);
     module.def("shmem_library_path", []() {
         Dl_info info{};
         if (dladdr(reinterpret_cast<void*>(&aclshmemx_init_attr), &info) == 0 || info.dli_fname == nullptr) {
@@ -60,6 +64,9 @@ PYBIND11_MODULE(_C, module)
         .def("barrier", &deepep::Session::barrier, py::arg("host_coordinated") = false, py::call_guard<py::gil_scoped_release>())
         .def("close", &deepep::Session::close, py::arg("host_coordinated") = false, py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("closed", &deepep::Session::closed)
+        .def_property_readonly("compact11", &deepep::Session::compact11)
+        .def_property_readonly("rank", &deepep::Session::rank)
+        .def_property_readonly("world", &deepep::Session::world)
         .def_property_readonly("capacity", &deepep::Session::capacity)
         .def_property_readonly("use_1g_huge_pages", &deepep::Session::use_1g_huge_pages)
         .def_property_readonly("workspace_allocation_bytes", &deepep::Session::workspace_allocation_bytes)

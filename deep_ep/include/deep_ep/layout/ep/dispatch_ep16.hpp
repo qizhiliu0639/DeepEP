@@ -35,6 +35,11 @@ struct PacketLayout {
 };
 constexpr PacketLayout kPacket(DEEPEP_EP16_HIDDEN_BYTES);
 constexpr uint32_t kCapacity = DEEPEP_EP16_CAPACITY;
+#ifdef DEEPEP_EP16_WAVE_DISPATCH
+constexpr bool kWaveDispatch = true;
+#else
+constexpr bool kWaveDispatch = false;
+#endif
 constexpr uint32_t kRanks = 16U, kRanksPerServer = 16U, kExpertsPerRank = 24U, kTopK = 8U;
 constexpr uint32_t kHiddenBytes = kPacket.hidden, kScaleBytes = kPacket.scaleBytes,
                    kScalesUbOffset = kPacket.scalesOffset;
@@ -112,17 +117,19 @@ constexpr uint32_t kEpochOffset = 32U;
 // 每个 bank 先保留原 PUT1 最终收件区和所有 rank 的成员区；capacity 决定保留长度。
 // Group4 消费端的 +2GiB 收件区及其前方状态区不属于 Dispatch，禁止覆盖。
 struct DispatchBank {
-    uint64_t finalBegin, finalEnd, memberEnd, recv, mirror, countRecv, countRelay, end;
+    uint64_t finalBegin, finalEnd, memberEnd, recv, mirror, countRecv, countRelay, end, pairMask;
+    bool wave;
     EP16_LAYOUT_INLINE constexpr DispatchBank(uint32_t bs, uint32_t capacity, uint32_t hidden, uint32_t topk,
-                                              uint32_t bank = 0U)
+                                              uint32_t bank = 0U, bool waveMode = false)
         : finalBegin(uint64_t(bank) * kWindowBytes + (2ULL << 20U)),
           finalEnd(finalBegin + uint64_t(capacity) * topk * ((uint64_t(hidden) * 2U + 479U) / 480U) * 512U),
           memberEnd(finalEnd + 16ULL * capacity * topk * ((uint64_t(hidden) * 2U + 479U) / 480U) * 512U),
-          recv(Align(memberEnd)),
+          recv(waveMode ? uint64_t(bank) * kWindowBytes + (2ULL << 20U) : Align(memberEnd)),
           mirror(recv + 384ULL * bs * PacketLayout(hidden).slotBytes),
           countRecv(mirror + uint64_t(bs) * PacketLayout(hidden).slotBytes),
           countRelay(countRecv + 16U * 512U),
-          end(countRelay + 6U * 512U)
+          end(countRelay + 6U * 512U + (waveMode ? 16U * 512U : 0U)),
+          pairMask(countRelay + 6U * 512U), wave(waveMode)
     {
     }
     EP16_LAYOUT_INLINE constexpr bool Fits(uint32_t bank) const
@@ -151,7 +158,7 @@ EP16_LAYOUT_INLINE constexpr Ep16Segment Ep16TokenSegment(uint32_t bs, uint32_t 
 struct BankLayout : DispatchBank {
     uint32_t bs;
     EP16_LAYOUT_INLINE constexpr BankLayout(uint32_t tokens, uint32_t bank, uint32_t capacity)
-        : DispatchBank(tokens, capacity, kHiddenBytes, kTopK, bank), bs(tokens)
+        : DispatchBank(tokens, capacity, kHiddenBytes, kTopK, bank, kWaveDispatch), bs(tokens)
     {
     }
 };

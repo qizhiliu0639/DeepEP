@@ -266,14 +266,14 @@ __aicore__ inline void SendPackets(const LocalSenderLaunchArgs& args, uint32_t c
         if (!bitmapAttempted) {
             bitmapAttempted = true;
             if (TryPacketFlags(countFrame, 1U, w[kLocalIndexOffset], epoch)) {
-                ReadGm(countFrame + 96U, w[kSenderBitmapOffset], args.bs > 256U ? wire::kMirrorBitmapBytes : 32U);
+                ReadGm((kWaveDispatch ? local + mem.pairMask + uint64_t(paired) * 512U : countFrame) + 96U, w[kSenderBitmapOffset], args.bs > 256U ? wire::kMirrorBitmapBytes : 32U);
                 bitmapReady = true;
             }
         }
     }
     if (!bitmapReady) {
         WaitPacketFlags(countFrame, 1U, w[kLocalIndexOffset], epoch);
-        ReadGm(countFrame + 96U, w[kSenderBitmapOffset], args.bs > 256U ? wire::kMirrorBitmapBytes : 32U);
+        ReadGm((kWaveDispatch ? local + mem.pairMask + uint64_t(paired) * 512U : countFrame) + 96U, w[kSenderBitmapOffset], args.bs > 256U ? wire::kMirrorBitmapBytes : 32U);
     }
     const auto bitmap = w[kSenderBitmapOffset].ReinterpretCast<uint32_t>();
     for (uint32_t token = segment.first; token < segment.first + segment.count; ++token) {

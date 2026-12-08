@@ -1,0 +1,45 @@
+"""Cross-language capacity/stride layout agreement and actual packed-plan values."""
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import pytest
+from test_ep16_largebs_prepare_cpu import m, fixture, execute
+from ep16_largebs_tree_checks import oracle
+
+
+def test_stride_8192_preserves_tree_and_changes_every_address():
+    ranks, weights, rows, expert, values = fixture(3)
+    for topology in ('direct', '4x4', 'reduce8', 'pairfold'):
+        for fixed in (True, False) if topology == '4x4' else (True,):
+            plans = m.prepare(topology, ranks, weights, rows, capacity=128,
+                              stride=8192, fixed_owner=fixed)
+            assert struct.unpack('<24I', plans[0].config)[5] == 8192
+            actual = execute(plans, expert)
+            for (s,t), x in values.items():
+                assert actual[s,t] == oracle(topology,s,ranks[s][t],x,weights[s][t])
+    with pytest.raises(ValueError, match='BF16 relay only'):
+        m.prepare('reduce8',ranks,weights,rows,relay_dtype='fp32')
+
+
+def test_python_cpp_layout_agreement(tmp_path):
+    cc = shutil.which('g++')
+    if cc is None: pytest.skip('g++ required')
+    source = tmp_path/'layout.cpp'
+    source.write_text('''#include <iostream>
+#include <deep_ep/layout/ep/ubx_combine_ep16_wave_common.hpp>
+int main() { using namespace deep_ep::ep16_wave;
+for(unsigned t=0;t<4;++t) for(unsigned c: {128,256,512})
+for(unsigned s: {7168,8192}) for(bool f: {false,true}) {
+Layout l(static_cast<Topology>(t),c,s,f);
+std::cout << t << " " << c << " " << s << " " << f << " " << l.end << "\\n";
+}}''')
+    root=Path(__file__).resolve().parents[2]
+    binary=tmp_path/'layout'
+    subprocess.run([cc,'-std=c++17','-Wall','-Wextra','-Werror',
+                    '-I'+str(root/'deep_ep/include'),str(source),'-o',str(binary)],check=True)
+    output=subprocess.check_output([str(binary)],text=True)
+    for row in output.splitlines():
+        t,c,s,f,end=map(int,row.split())
+        name=('direct','4x4','reduce8','pairfold')[t]
+        assert m.Layout(name,c,bool(f),s).end==end
