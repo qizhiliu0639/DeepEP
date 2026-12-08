@@ -4,7 +4,7 @@
 
 ## 准备与调用
 
-在创建 Runtime 前设置 `DEEPEP_UBX_EP16_URMA_JETTY_MODE=compact11` 和 `DEEPEP_UBX_EP16_LARGEBS_MAX_BS=512`。使用 EP16、H3584、K8、E384、容量128/256/512和同一条非默认 NPU stream。Dispatch 的输入契约沿用专用 FP8 路径，Combine 的 expert output 为连续 BF16 `[rows,3584]`。
+在创建 Runtime 前设置 `DEEPEP_UBX_EP16_URMA_JETTY_MODE=compact11` 和 `DEEPEP_UBX_EP16_LARGEBS_MAX_BS=512`。端到端 Wave Dispatch→Combine 当前要求 **8 GiB Session workspace / rank**（公开 LL 入口要求精确8 GiB，Dispatch的第二bank从4 GiB起）；创建Runtime时传 `bytes=8 << 30`。不能按Combine自身58–1003 MiB的区域大小配置整份Session。使用 EP16、H3584、K8、E384、容量128/256/512和同一条非默认 NPU stream。Dispatch 的输入契约沿用专用 FP8 路径，Combine 的 expert output 为连续 BF16 `[rows,3584]`。
 
 ```python
 from deep_ep.ep16_wave import WaveCombine
@@ -14,7 +14,10 @@ wave = WaveCombine.from_dispatch(
     native, session, stream, "direct", handle, gather,
     capacity=512, wave_tokens=32, fm="urma", clos="urma", clos_owners=6,
 )
-# output 为连续 BF16 [BS,3584]。可在该 stream 的 Graph 中捕获。
+# 准备阶段创建已注册的 BF16 视图，expert_rows为本卡GEMM输出行数。
+expert_out = wave.allocate_registered_expert_view(expert_rows)
+# 上游GEMM将结果写到expert_out；本接口不自动复制或计算专家结果。
+# output 为外部分配的连续 BF16 [BS,3584]。可在该 stream 的 Graph 中捕获。
 wave(expert_out, output)
 ```
 
@@ -37,7 +40,7 @@ wave(expert_out, output)
 | Jetty | 请求compact11；allocated/active数以准备阶段Inspect结果为准 |
 | 算术 | 独立FP32 Muls和Add，规定顺序，BF16 RNE；单贡献partial原样转发 |
 
-**URMA输入限制：** 本地 SDK 明确注册的是 SHMEM workspace，尚无证据证明普通 Torch allocation 可以被同一 WQE 读取。因此 native 入口仅接受位于已注册 workspace、且在 `[required_bytes, min(workspace容量, 4GiB))` 区域的 URMA expert output。上游 GEMM 必须写入该有效注册区域；当前没有自动复制或外部注册功能。纯 MEM 输入可以是普通 NPU tensor。不能把这项准入限制称为“普通 expert_out 零拷贝已验证”。
+**URMA输入限制：** 本地 SDK 明确注册的是 SHMEM workspace，尚无证据证明普通 Torch allocation 可以被同一 WQE 读取。因此 native 入口仅接受位于已注册 workspace、且在 `[required_bytes, min(workspace容量, 4GiB))` 区域的 URMA expert output。`allocate_registered_expert_view(rows)` 使用仓内 NPU `from_blob` 包装该区域，返回不拥有SHMEM内存的BF16 Tensor；所有同Session计划共用这一区域，只能串行执行。上游 GEMM 必须写入该视图；没有自动复制或外部注册功能。视图及所有alias的storage释放前，Session.close会拒绝释放底层workspace；所有rank应先释放WaveCombine/Prepared、视图与alias，再collective close。纯 MEM 输入可以是普通 NPU tensor。不能把这项准入限制称为“普通 expert_out 零拷贝已验证”。
 
 FP32 relay 和 RoCE 分流不在当前可执行配置中；显式拒绝不支持的配置。归约计算当前采用逐行读取和逐任务输出排空，尚未实现设计中的4槽预取与2槽异步输出；不能据此承诺设计性能目标。
 

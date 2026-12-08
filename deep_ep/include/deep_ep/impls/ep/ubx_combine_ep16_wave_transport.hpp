@@ -11,12 +11,12 @@ template<class T> __aicore__ inline GlobalTensor<T> Gm(uint64_t address) {
     GlobalTensor<T> t; t.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
     t.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE); return t;
 }
-template<HardEvent E> __aicore__ inline void Fence(uint32_t event=6) {
+template<HardEvent E> __aicore__ inline void Fence(event_t event=EVENT_ID6) {
     SetFlag<E>(event); WaitFlag<E>(event);
 }
 template<class T> __aicore__ inline void Read(LocalTensor<T> dst,uint64_t src,uint32_t bytes) {
     Fence<HardEvent::S_MTE2>();
-    DataCopyPad(dst,Gm<T>(src),{1U,bytes,0U,0U,0U},{false,0U,0U,0});
+    DataCopy(dst,Gm<T>(src),bytes / sizeof(T));
     Fence<HardEvent::MTE2_S>();
 }
 __aicore__ inline void Store(LocalTensor<uint8_t> src,uint64_t dst,uint32_t bytes) {
@@ -43,23 +43,23 @@ class MemStream {
 public:
     __aicore__ void Init(uint64_t base,LocalTensor<uint8_t> scratch) {
         base_=base; buffers_=scratch;
-        for (uint32_t i=0;i<8;++i) SetFlag<HardEvent::MTE3_MTE2>(i);
+        for (uint32_t i=0;i<8;++i) SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
     }
     __aicore__ void EnqueuePut(uint32_t peer,uint64_t off,uint64_t source,uint32_t bytes) {
         const uint32_t lane=sequence_++%8;
-        WaitFlag<HardEvent::MTE3_MTE2>(lane);
+        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(lane));
         auto buffer=buffers_[lane*kRowBytes];
         DataCopy(buffer,Gm<uint8_t>(source),bytes);
-        Fence<HardEvent::MTE2_MTE3>(lane);
+        Fence<HardEvent::MTE2_MTE3>(static_cast<event_t>(lane));
         Store(buffer,Remote(base_,peer,off),bytes);
-        SetFlag<HardEvent::MTE3_MTE2>(lane);
+        SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(lane));
     }
     __aicore__ void FlushBatch() { Fence<HardEvent::MTE3_S>(); }
     __aicore__ void PublishWave(uint32_t peer,uint64_t off,uint64_t epoch,LocalTensor<uint64_t> marker) {
         FlushBatch(); Marker(marker,Remote(base_,peer,off),epoch);
     }
     __aicore__ void QuietAll() {
-        for (uint32_t i=0;i<8;++i) WaitFlag<HardEvent::MTE3_MTE2>(i);
+        for (uint32_t i=0;i<8;++i) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
     }
 private:
     uint64_t base_=0; uint32_t sequence_=0; LocalTensor<uint8_t> buffers_;
@@ -116,19 +116,19 @@ public:
             }
         }
         if (uint64_t(uint32_t(head-q->sq_tail))+required>=depth) trap();
-        Fence<HardEvent::S_V>(5);
+        Fence<HardEvent::S_V>(EVENT_ID5);
         auto* raw=reinterpret_cast<__ubuf__ uint8_t*>(scratch_.GetPhyAddr());
         asc_vf_call<BuildWaveWqes>(dim3(32),reinterpret_cast<__ubuf__ uint64_t*>(raw),
             reinterpret_cast<__ubuf__ uint64_t*>(raw+kRequests),
             reinterpret_cast<__ubuf__ uint64_t*>(raw+kHeaders),pending_);
-        Fence<HardEvent::V_MTE3>(5);
+        Fence<HardEvent::V_MTE3>(EVENT_ID5);
         uint32_t slot=head%depth, first=pending_<depth-slot ? pending_ : depth-slot;
-        aclshmemi_udma_copy_wqe_from_ub_async(reinterpret_cast<__gm__ uint8_t*>(p.ctx->buf_addr+slot*kWqeBytes),scratch_,first*kWqeBytes,5);
-        aclshmemi_udma_wait_wqe_copy_from_ub(5);
+        aclshmemi_udma_copy_wqe_from_ub_async(reinterpret_cast<__gm__ uint8_t*>(p.ctx->buf_addr+slot*kWqeBytes),scratch_,first*kWqeBytes,EVENT_ID5);
+        aclshmemi_udma_wait_wqe_copy_from_ub(EVENT_ID5);
         if (first!=pending_) {
             auto tail=scratch_[first*kWqeBytes];
-            aclshmemi_udma_copy_wqe_from_ub_async(reinterpret_cast<__gm__ uint8_t*>(p.ctx->buf_addr),tail,(pending_-first)*kWqeBytes,5);
-            aclshmemi_udma_wait_wqe_copy_from_ub(5);
+            aclshmemi_udma_copy_wqe_from_ub_async(reinterpret_cast<__gm__ uint8_t*>(p.ctx->buf_addr),tail,(pending_-first)*kWqeBytes,EVENT_ID5);
+            aclshmemi_udma_wait_wqe_copy_from_ub(EVENT_ID5);
         }
         aclshmemi_udma_post_send_update_info(head+pending_,p.ctx,q);
         dirty_[p.completionOwner]=true;
@@ -154,7 +154,7 @@ private:
             reinterpret_cast<__gm__ uint64_t*>(base_+off),
             reinterpret_cast<__gm__ uint64_t*>(base_+layout_.EpochSource(core_)),
             reinterpret_cast<__ubuf__ uint64_t*>(scratch_.GetPhyAddr()+kCreditScratch),
-            1U,p.rank,qp_,5);
+            1U,p.rank,qp_,EVENT_ID5);
         dirty_[p.completionOwner]=false;
     }
     __aicore__ uint32_t Find(uint32_t peer) {

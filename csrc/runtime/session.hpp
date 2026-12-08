@@ -2,6 +2,7 @@
 
 #pragma once
 #include <acl/acl.h>
+#include "runtime/ep16_wave_expert_view.hpp"
 #include "runtime/ep16_wave_admission.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -135,6 +136,7 @@ public:
     }
     bool ep16_wave_dispatch() const { return ep16_wave_dispatch_; }
     void set_ep16_wave_dispatch(bool value) { ep16_wave_dispatch_ = value; }
+    std::shared_ptr<std::atomic<uint32_t>> wave_view_count() const { return wave_views_; }
     bool compact11() const { return compact11_; }
     void require_legacy_ht() const { ep16_wave::RequireLegacyHt(compact11_); }
     bool udma() const
@@ -176,6 +178,7 @@ private:
     WaveIdentity wave_identity_{};
     uintptr_t wave_stream_ = 0;
     bool compact11_ = false;
+    std::shared_ptr<std::atomic<uint32_t>> wave_views_ = std::make_shared<std::atomic<uint32_t>>(0);
     bool ep16_wave_dispatch_ = false;
     std::string peer_access_error_;
     bool combine_only_ = false;

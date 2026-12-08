@@ -56,7 +56,8 @@ def test_native_wave_admission_is_in_dispatch_scope(tmp_path):
 #include <cassert>
 struct Value { bool v; template<class T> T cast(){return T(v);} };
 struct Dict { bool present,value; bool contains(const char*){return present;} Value operator[](const char*){return {value};} };
-struct Session { bool compact; bool compact11(){return compact;} };
+namespace deep_ep { constexpr unsigned long long kEpServerDedupPeerBytes=8ULL<<30; }
+struct Session { bool compact; unsigned long long bytes=8ULL<<30; bool compact11(){return compact;} unsigned long long capacity(){return bytes;} };
 bool admission(Session session,Dict tensors) {
 ''' + guard + r'''
 return wave_dispatch;
@@ -64,6 +65,7 @@ return wave_dispatch;
 int main() {
 assert(!admission({false},{false,false}));
 assert(admission({true},{true,true}));
+bool small=false;try{admission({true,1ULL<<30},{true,true});}catch(const std::invalid_argument&){small=true;}assert(small);
 for (auto pair : {0,1}) {
   bool rejected=false;
   try { admission({pair==0},{true,pair!=0}); }
