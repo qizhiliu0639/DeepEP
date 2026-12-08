@@ -2,6 +2,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <memory>
+#include <torch/extension.h>
+#include <torch_npu/csrc/aten/common/from_blob.h>
 #include "runtime/session.hpp"
 #include "runtime/ep16_wave_plan_validation.hpp"
 #include "runtime/ep16_wave_inspection.hpp"
@@ -16,7 +18,7 @@ class PreparedEp16Wave {
  Session::WaveIdentity identity_{};
  uintptr_t stream_;
  std::vector<py::object> buffers_;
- py::object expert_=py::none(), output_=py::none();
+ py::object expert_=py::none(), output_=py::none(), registeredExpert_=py::none();
  int device_=0;
  uint32_t allocated_=0,active_=0;
  static uintptr_t ptr(const py::object& tensor){return tensor.attr("data_ptr")().cast<uintptr_t>();}
@@ -83,6 +85,24 @@ class PreparedEp16Wave {
   // Collective prepare: no peer may publish until every rank has reset once.
   { py::gil_scoped_release release; session_->barrier(true); }
  }
+ py::object allocate_registered_expert_view(uint64_t rows) {
+  session_->check_wave_pin(identity_,stream_);
+  const auto bytes=wave_host::ExpertViewBytes(rows,plan_.required,session_->capacity());
+  (void)bytes;
+  if(!registeredExpert_.is_none()) {
+   if(registeredExpert_.attr("size")(0).cast<uint64_t>()!=rows)
+    throw std::invalid_argument("Registered expert view row count is fixed for this plan");
+   return registeredExpert_;
+  }
+  auto lease=std::make_shared<wave_host::ExpertViewLease>(session_->wave_view_count());
+  auto* address=static_cast<uint8_t*>(session_->workspace())+plan_.required;
+  // One serialized workspace source area; plans may intentionally alias it.
+  auto view=at_npu::native::from_blob(address,{static_cast<int64_t>(rows),3584},
+      [lease](void*){(void)lease;},at::TensorOptions().dtype(at::kBFloat16));
+  registeredExpert_=py::cast(view);
+  registeredExpert_.attr("_ep16_wave_session")=sessionObject_;
+  return registeredExpert_;
+ }
  void launch(py::object expert,py::object output,uintptr_t stream) {
   if(stream!=stream_)throw std::invalid_argument("Wave launch stream differs from prepare stream");
   session_->check_wave_pin(identity_,stream);tensor(expert);tensor(output);
@@ -111,10 +131,11 @@ class PreparedEp16Wave {
 };
 inline void bind_ep16_wave(py::module_& m){
  py::class_<PreparedEp16Wave,std::shared_ptr<PreparedEp16Wave>>(m,"PreparedEp16Wave")
+  .def("allocate_registered_expert_view",&PreparedEp16Wave::allocate_registered_expert_view,py::arg("rows"))
   .def("launch",&PreparedEp16Wave::launch,py::arg("expert_out"),py::arg("output"),py::arg("stream_address"))
   .def_property_readonly("allocated_jettys",&PreparedEp16Wave::allocated)
   .def_property_readonly("active_jettys",&PreparedEp16Wave::active);
  m.def("prepare_ep16_wave",[](py::object s,py::object p,uintptr_t stream){return std::make_shared<PreparedEp16Wave>(s,p,stream);},py::arg("session"),py::arg("plan"),py::arg("stream_address"),
-  "Collective untimed preparation: all sixteen ranks must participate. URMA expert outputs require an externally constructed registered workspace view.");
+  "Collective untimed preparation: all sixteen ranks must participate. Use allocate_registered_expert_view(rows) for URMA expert output.");
 }
 }

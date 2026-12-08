@@ -23,10 +23,12 @@ The later zero-row Host admission correction was checked with a compiled product
 ## Required device gates
 
 1. Build the complete native extension and JIT kernels with target CANN and the matching SHMEM SDK.
-2. Create a valid registered-workspace BF16 view for upstream expert output, or verify and implement external-GM registration. The current API does not construct that view.
+2. Validate allocate_registered_expert_view(rows) on the target NPU, including from_blob dtype/device, GEMM output writes and alias lifetime. External-GM registration remains unsupported.
 3. Verify physical allocated/active Jettys and shared-queue ownership with Inspect.
 4. Verify all four trees on real Dispatch→expert output→Combine, including empty ranks, hotspots, bank reuse and Graph replay.
 5. Add and validate multi-slot reduction prefetch/output overlap before claiming the performance engine described in the designs is complete.
 6. Only then collect device-clock-aligned performance. Wait for occupied devices; never kill or signal other jobs.
 
 CPU results do not establish CANN compilation, remote memory ordering, NPU numerical equality, or latency.
+
+P0 review patch: **59 passed in 72.86s** on the same full command, including the new registered-source bounds/lease test. Host ops syntax passed with real pybind/Python headers and stub Torch/NPU/ACL/Session/JIT declarations; no native/CANN/device build is claimed. See p0-review-fixes.md.
