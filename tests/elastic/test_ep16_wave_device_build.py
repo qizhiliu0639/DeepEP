@@ -12,7 +12,7 @@ def test_wave_headers_cpu_api_shape(tmp_path):
         pytest.skip("g++ required for CPU signature check")
     source = tmp_path / "wave.cpp"
     source.write_text('#include <deep_ep/impls/ep/ubx_combine_ep16_wave_kernel.hpp>\n')
-    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+    subprocess.run([compiler, "-D__CCE_KT_TEST__", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
                     "-I" + str(Path(__file__).parent / "wave_device_stubs"),
                     "-I" + str(ROOT / "deep_ep/include"), str(source)], check=True,
                    capture_output=True, text=True)
@@ -51,8 +51,20 @@ int main() {
 }
 ''')
     binary = tmp_path / "quiet"
-    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+    subprocess.run([compiler, "-D__CCE_KT_TEST__", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                     "-I" + str(Path(__file__).parent / "wave_device_stubs"),
                     "-I" + str(ROOT / "deep_ep/include"), str(source), "-o", str(binary)],
                    check=True, capture_output=True, text=True)
     subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+
+
+def test_wave_header_host_pass_hides_sdk_device_types(tmp_path):
+    compiler = shutil.which("g++")
+    if compiler is None:
+        pytest.skip("g++ required")
+    source = tmp_path / "host.cpp"
+    source.write_text('#include <deep_ep/impls/ep/ubx_combine_ep16_wave_kernel.hpp>\n')
+    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                    "-I" + str(Path(__file__).parent / "wave_device_stubs"),
+                    "-I" + str(ROOT / "deep_ep/include"), str(source)], check=True,
+                   capture_output=True, text=True)

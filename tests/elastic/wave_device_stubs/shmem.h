@@ -1,6 +1,8 @@
 // Signatures pinned to SHMEM-ubx-rdma shmem_device_udma.hpp. No device semantics.
 #pragma once
 #include "kernel_operator.h"
+inline uint8_t* aclshmem_ptr(uint8_t* p,uint32_t){return p;}
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
 struct aclshmemx_udma_op_config_t {uint32_t cqe,se,fence,odr;};
 inline constexpr uint32_t ACLSHMEMX_UDMA_ODR_RO=0,ACLSHMEMX_UDMA_ODR_SO=1,ACLSHMEM_UDMA_AGGREGATE_CREDIT_GUARD=10;
 namespace shm {inline constexpr uint32_t UDMA_SQ_BASKBLK_CNT=1024;}
@@ -23,7 +25,6 @@ inline unsigned queue_index(unsigned peer){return peer/4;}
 inline aclshmemi_udma_queue_state_t& queue(unsigned peer){return queues[queue_index(peer)];}
 }
 inline state_t* aclshmemi_get_state(){return &wave_stub::state;}
-inline uint8_t* aclshmem_ptr(uint8_t* p,uint32_t){return p;}
 inline aclshmemi_aiv_udma_info_t* aclshmemi_udma_qp_info_fetch(){return &wave_stub::info;}
 inline uint32_t aclshmemi_udma_compute_slot(uint32_t p,uint32_t){return p;}
 inline aclshmemi_udma_wq_ctx_t* aclshmemi_udma_get_qp_ctx(aclshmemi_aiv_udma_info_t*,uint32_t p,uint32_t){
@@ -43,3 +44,5 @@ template<class T,aclshmemi_udma_opcode_t O,class S,const aclshmemx_udma_op_confi
 inline void aclshmemi_udma_copy_wqe_from_ub_async(uint8_t*,AscendC::LocalTensor<uint8_t>&,uint32_t,uint32_t){}
 inline void aclshmemi_udma_wait_wqe_copy_from_ub(uint32_t){}
 inline void aclshmemi_udma_post_send_update_info(uint32_t h,aclshmemi_udma_wq_ctx_t*,aclshmemi_udma_queue_state_t* q){q->sq_head=h;}
+
+#endif
