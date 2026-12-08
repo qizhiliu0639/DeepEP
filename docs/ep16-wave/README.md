@@ -1,6 +1,6 @@
 # EP16 大 BS Wave Combine
 
-这是独立 opt-in 的实验实现，支持 Direct、4×4、reduce8 和 pairfold 四种确定性归约树。默认 Dispatch/Combine 不切换到新路径。当前证据限于 CPU 契约、实际打包计划调度、C++ ABI 和设备头文件 stub 编译；没有 CANN 编译、NPU 正确性或性能结果。
+这是独立 opt-in 的实验实现，支持 Direct、4×4、reduce8 和 pairfold 四种确定性归约树。默认 Dispatch/Combine 不切换到新路径。CPU 契约验证已通过；`b638b01` 在 `.81/.79/.188` 的真实 native 与三份 JIT Device 单元编译均通过，详见 [CANN编译记录](cann-compile-validation.md)。尚无 NPU 执行、正确性或性能结果。
 
 ## 准备与调用
 
