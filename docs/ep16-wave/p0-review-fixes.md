@@ -14,3 +14,9 @@ These are source corrections and CPU evidence. CANN compilation and NPU validati
 Host ops syntax check uses real pybind11/Python headers but stub ACL/Session/JIT and stub Torch/NPU declarations. The latter do not verify the Torch caster, NPU allocator/from_blob behavior or ABI/linkage. This check must not be described as a complete native build.
 
 P1 topology specialization, descriptor batching, pipelined reduction, compact PartialDone probes and dynamic online planning are unchanged by this patch.
+
+## First real CANN compile
+
+At `a57b7f0`, native `_C` and Inspect compiled on host81 (CANN9.3) and host188 (CANN9.2.T101). Wave/Reset failed before device-code verification: their transport declared SHMEM device-only config and queue types at class/namespace scope during Bisheng's Host pass. The installed SDK does contain those types in its device include branch. `EVENT_ID6` in the default argument was also unavailable in that pass.
+
+Correction: keep only UrmaBatch device-call declarations in the Host pass; compile its queue state, WQE builders and config constants only under the same `__CCE_AICORE__ || __CCE_KT_TEST__` guard used by SHMEM and the existing shared sender. Use `EVENT_ID0` for completed synchronous helper fences. CPU tests now compile both passes, hiding SDK device types in the Host stub. This source correction still requires the next real CANN compile.
