@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
-#include "kernel_operator.h"
-#include "shmem.h"
-#include "simt_api/device_sync_functions.h"
+#include <kernel_operator.h>
+#include <shmem.h>
+#include <simt_api/device_sync_functions.h>
 #include <deep_ep/layout/ep/ubx_combine_ep16_wave_common.hpp>
 
 namespace deep_ep::ep16_wave {
