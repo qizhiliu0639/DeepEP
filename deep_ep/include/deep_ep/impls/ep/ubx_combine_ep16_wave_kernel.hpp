@@ -66,13 +66,22 @@ private:
     __aicore__ void SendWave(uint32_t stage,uint32_t wave,bool urma,
                            UrmaBatch& u,MemStream& m) {
         const auto* range=sendRanges_+RangeIndex(core_,stage,wave);
-        for (uint32_t i=0;i<range->count;++i) {
-            Read(descriptor_,reinterpret_cast<uint64_t>(sends_+range->begin+i),sizeof(Send));
-            auto* s=reinterpret_cast<__ubuf__ Send*>(descriptor_.GetPhyAddr());
-            const auto source=s->sourceIsStage ? base_+BankOffset(l_,s->source,bank_) : expert_+s->source*kRowBytes;
-            const auto destination=BankOffset(l_,s->destination,bank_);
-            if (urma) u.EnqueuePut(s->peer,destination,source,kRowBytes);
-            else m.EnqueuePut(s->peer,destination,source,kRowBytes);
+        // The 1KiB descriptor cache is separate from payload/WQE buffers and
+        // marker scratch. Each Send is 32B, including the final short batch.
+        constexpr uint32_t batchSize=32;
+        static_assert(batchSize*sizeof(Send)==1024);
+        auto* cached=reinterpret_cast<__ubuf__ Send*>(descriptor_.GetPhyAddr());
+        for (uint32_t first=0;first<range->count;first+=batchSize) {
+            const uint32_t remaining=range->count-first;
+            const uint32_t count=remaining<batchSize ? remaining : batchSize;
+            Read(descriptor_,reinterpret_cast<uint64_t>(sends_+range->begin+first),count*sizeof(Send));
+            for (uint32_t i=0;i<count;++i) {
+                const auto* s=cached+i;
+                const auto source=s->sourceIsStage ? base_+BankOffset(l_,s->source,bank_) : expert_+s->source*kRowBytes;
+                const auto destination=BankOffset(l_,s->destination,bank_);
+                if (urma) u.EnqueuePut(s->peer,destination,source,kRowBytes);
+                else m.EnqueuePut(s->peer,destination,source,kRowBytes);
+            }
         }
         const uint32_t begin=stage ? c_->outgoingCount[0] : 0;
         for (uint32_t i=0;i<c_->outgoingCount[stage];++i) {
@@ -151,7 +160,8 @@ private:
         for (uint32_t i=0;i<c_->outgoingCount[0]+c_->outgoingCount[1];++i) Acquire(outgoing_[i].peer);
         uint32_t partial=0,final=0,published=0;
         // Only join partial writers when this reducer actually publishes an
-        // S1 link (MEM_UB). Dedicated sender cores perform their own S1 join.
+        // S1 link for direct-from-UB partials. Dedicated sender cores perform
+        // their own S1 join.
         bool publisher=false;
         if (core_==c_->sendCores)
             for (uint32_t i=c_->outgoingCount[0];i<c_->outgoingCount[0]+c_->outgoingCount[1];++i)
