@@ -119,8 +119,11 @@ private:
             if (raw) break; // Preserve BF16 payload, signed zero and NaN bits.
             Fence<HardEvent::MTE2_V>();
             Cast(cast,input,RoundMode::CAST_NONE,kHidden); PipeBarrier<PIPE_V>();
-            if (k==0) Muls(sum,cast,t->inputs[k].weight,kHidden);
-            else { Muls(product,cast,t->inputs[k].weight,kHidden); PipeBarrier<PIPE_V>(); Add(sum,sum,product,kHidden); }
+            // Muls takes a scalar reference. Materialize the UB field in a
+            // scalar local before crossing that API/address-space boundary.
+            const float weight=t->inputs[k].weight;
+            if (k==0) Muls(sum,cast,weight,kHidden);
+            else { Muls(product,cast,weight,kHidden); PipeBarrier<PIPE_V>(); Add(sum,sum,product,kHidden); }
             Fence<HardEvent::V_MTE2>();
         }
         if (!raw) { PipeBarrier<PIPE_V>(); Cast(out,sum,RoundMode::CAST_RINT,kHidden); Fence<HardEvent::V_MTE3>(); }
