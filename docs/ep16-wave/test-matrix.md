@@ -24,3 +24,16 @@ torchrun --standalone --nproc-per-node=16 tests/ubx/test_combine.py \
 The runner assigns isolated SHMEM/HCCL ports and runtime environments, checks all16 devices before each process launch, and stops that host's sequence on an error or an unrecognized occupancy state. Busy machines wait up to120 seconds per admission attempt; do not launch without idle confirmation and never signal occupying processes. Saved receipts determine which work remains before continuation.
 
 Required evidence: real Dispatch metadata check, eager output plus signed-value graph replays, exact matching to each tree's BF16 reference, clock-alignment admission and per-rank samples. Report the original script's per-iteration16-rank mean and additionally slowest-rank mean, median rank mean and worst-rankP99. Retain per-case model error to unrounded FP32 golden for Wave. No performance success is claimed merely from process exit0.
+
+## Control layout ABI v2
+
+Wave and PartialDone status slots are grouped by wave for contiguous uncached
+reads. Payload offsets and total workspace size are unchanged. Rebuild the
+native extension and deploy its matching Python planner and JIT headers on all
+ranks; v1 prepared plans are rejected. Do not mix revisions within a collective.
+
+Status snapshots use UB [80,87) KiB, separate from payload, output, descriptor and
+transport scratch. ConsumerDone joins use the same snapshot; credit publication
+shares one immutable marker across peers and drains MTE3 before releasing it.
+Reducer output credits remain required for links written directly from UB.
+CPU contract tests do not establish hardware DMA ordering or performance.

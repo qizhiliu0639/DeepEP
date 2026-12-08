@@ -43,3 +43,48 @@ std::cout << t << " " << c << " " << s << " " << f << " " << l.end << "\\n";
         t,c,s,f,end=map(int,row.split())
         name=('direct','4x4','reduce8','pairfold')[t]
         assert m.Layout(name,c,bool(f),s).end==end
+
+
+def test_wave_control_snapshots_are_contiguous_and_disjoint(tmp_path):
+    cc = shutil.which('g++')
+    if cc is None:
+        pytest.skip('g++ required')
+    source = tmp_path/'control.cpp'
+    source.write_text(r'''
+#include <cassert>
+#include <set>
+#include <deep_ep/layout/ep/ubx_combine_ep16_wave_common.hpp>
+int main() {
+    using namespace deep_ep::ep16_wave;
+    Layout l(Topology::Pairfold);
+    std::set<uint64_t> used;
+    for (unsigned bank=0;bank<2;++bank) {
+        for (unsigned stage=0;stage<2;++stage) for (unsigned wave=0;wave<16;++wave) {
+            const auto start=l.Wave(bank,stage,0,0,wave);
+            for (unsigned peer=0;peer<16;++peer) for (unsigned lane=0;lane<2;++lane) {
+                const auto address=l.Wave(bank,stage,peer,lane,wave);
+                assert(address==start+(peer*2+lane)*128);
+                assert(address>=l.control && address+128<=l.control+512*1024);
+                assert(used.insert(address).second);
+            }
+        }
+        for (unsigned wave=0;wave<16;++wave) for (unsigned core=0;core<56;++core) {
+            const auto address=l.PartialDone(bank,core,wave);
+            assert(address==l.PartialDone(bank,0,wave)+core*128);
+            assert(address>=l.control+512*1024 && address+128<=l.control+kMiB);
+            assert(used.insert(address).second);
+        }
+        for (unsigned core=0;core<56;++core) {
+            const auto address=l.ConsumerDone(bank,core);
+            assert(address==l.ConsumerDone(bank,0)+core*128);
+            assert(used.insert(address).second);
+        }
+    }
+    assert(used.size()==2048+1792+112);
+}
+''')
+    root=Path(__file__).resolve().parents[2]
+    binary=tmp_path/'control'
+    subprocess.run([cc,'-std=c++17','-Wall','-Wextra','-Werror',
+                    '-I'+str(root/'deep_ep/include'),str(source),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True)

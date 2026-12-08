@@ -1,9 +1,10 @@
-"""Immutable host preparation for EP16 wave ABI v1 (no torch dependency)."""
+"""Immutable host preparation for EP16 wave ABI v2 (no torch dependency)."""
 from dataclasses import dataclass
 import math
 import struct
 
 _NAMES = {'direct': 0, '4x4': 1, 'reduce8': 2, 'pairfold': 3}
+_ABI = 2
 _MIB = 1 << 20
 _BASE = 1024 * _MIB
 
@@ -255,7 +256,7 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
         task_data,task_ranges=pack_ranges(tasks[rank])
         ins=[sorted(x) for x in incoming[rank]]
         outs=[sorted(x) for x in outgoing[rank]]
-        config=struct.pack('<24I',1,_NAMES[topology],rank,capacity,bs,stride,wave_tokens,int(fixed_owner),
+        config=struct.pack('<24I',_ABI,_NAMES[topology],rank,capacity,bs,stride,wave_tokens,int(fixed_owner),
                            nsend,int(fm=='urma'),{'mem':0,'urma':1,'mem_ub':2}[clos],nclos,
                            len(ins[0]),len(ins[1]),len(outs[0]),len(outs[1]),*([0]*8))
         result.append(Plan(config,send_data,task_data,send_ranges,task_ranges,

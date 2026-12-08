@@ -29,6 +29,8 @@ public:
         pipe_.InitBuffer(buffer_,kKernelUbBytes);
         ub_=buffer_.Get<uint8_t>(); marker_=ub_[108*1024].ReinterpretCast<uint64_t>();
         descriptor_=ub_[109*1024];
+        // Separate from output [70,77)KiB, sender lanes and descriptor cache.
+        status_=ub_[80*1024].ReinterpretCast<uint64_t>();
         Read(marker_,base_+l_.Epoch(core_),32);
         epoch_=marker_.GetValue(0)+1;
         if (!epoch_) { trap(); return; }
@@ -37,27 +39,37 @@ public:
         Marker(marker_,base_+l_.EpochSource(core_),epoch_);
         if (core_<c_->sendCores) SendLoop(); else ReduceLoop();
         if (core_==0) {
-            for (uint32_t i=c_->sendCores;i<kCores;++i)
-                while (!Ready(marker_,base_+l_.ConsumerDone(bank_,i),epoch_)) {}
+            while (!ReducersReady(base_+l_.ConsumerDone(bank_,0))) {}
             // The only credit publisher. All Fold/Relay/Final input readers and
             // all incoming wave markers have completed before reuse is granted.
+            for (uint32_t i=0;i<4;++i) marker_.SetValue(i,epoch_);
+            Fence<HardEvent::S_MTE3>();
             for (uint32_t p=0;p<kRanks;++p) if (p!=c_->rank)
-                Marker(marker_,Remote(base_,p,l_.Credit(c_->rank,bank_)),epoch_);
+                DataCopy(Gm<uint64_t>(Remote(base_,p,l_.Credit(c_->rank,bank_))),marker_,4);
+            // All stores read the same immutable marker; release it only after
+            // every peer's credit has reached GM.
+            Fence<HardEvent::MTE3_S>();
         }
     }
 private:
     __aicore__ bool IncomingReady(uint32_t stage,uint32_t wave) {
+        if (!c_->incomingCount[stage]) return true;
+        Read(status_,base_+l_.Wave(bank_,stage,0,0,wave),kRanks*kOwnerLanes*kLine);
         const uint32_t begin=stage ? c_->incomingCount[0] : 0;
         for (uint32_t i=0;i<c_->incomingCount[stage];++i) {
             const auto* p=incoming_+begin+i;
-            if (!Ready(marker_,base_+l_.Wave(bank_,stage,p->peer,p->lane,wave),epoch_)) return false;
+            if (status_.GetValue((p->peer*kOwnerLanes+p->lane)*kLine/sizeof(uint64_t))<epoch_) return false;
         }
         return true;
     }
-    __aicore__ bool PartialReady(uint32_t wave) {
+    __aicore__ bool ReducersReady(uint64_t address) {
+        Read(status_,address,kCores*kLine);
         for (uint32_t r=c_->sendCores;r<kCores;++r)
-            if (!Ready(marker_,base_+l_.PartialDone(bank_,r,wave),epoch_)) return false;
+            if (status_.GetValue(r*kLine/sizeof(uint64_t))<epoch_) return false;
         return true;
+    }
+    __aicore__ bool PartialReady(uint32_t wave) {
+        return ReducersReady(base_+l_.PartialDone(bank_,0,wave));
     }
     __aicore__ void Acquire(uint32_t peer) {
         const auto required=CreditThreshold(epoch_);
@@ -155,26 +167,27 @@ private:
         }
     }
     __aicore__ void ReduceLoop() {
-        // Partial writers may target peers with no dedicated S1 sender core.
-        // Acquire all output credits before any direct-from-UB output.
-        for (uint32_t i=0;i<c_->outgoingCount[0]+c_->outgoingCount[1];++i) Acquire(outgoing_[i].peer);
+        // Only direct-from-UB writers need remote output credits. A sender
+        // owns this dependency for every link whose owner is a send core.
+        bool directPartial=false;
+        const uint32_t begin=c_->outgoingCount[0];
+        for (uint32_t i=0;i<c_->outgoingCount[1];++i) {
+            const auto* p=outgoing_+begin+i;
+            if (p->owner==c_->sendCores) { Acquire(p->peer); directPartial=true; }
+        }
         uint32_t partial=0,final=0,published=0;
-        // Only join partial writers when this reducer actually publishes an
-        // S1 link for direct-from-UB partials. Dedicated sender cores perform
-        // their own S1 join.
-        bool publisher=false;
-        if (core_==c_->sendCores)
-            for (uint32_t i=c_->outgoingCount[0];i<c_->outgoingCount[0]+c_->outgoingCount[1];++i)
-                publisher|=outgoing_[i].owner==core_;
+        const bool publisher=core_==c_->sendCores && directPartial;
         while (partial<waves_ || final<waves_ || (publisher && published<waves_)) {
             if (partial<waves_ && IncomingReady(0,partial)) {
                 const auto* range=taskRanges_+RangeIndex(core_,0,partial);
                 for (uint32_t i=0;i<range->count;++i) Compute(range->begin+i,false);
-                Marker(marker_,base_+l_.PartialDone(bank_,core_,partial),epoch_);
+                if (c_->topology!=uint32_t(Topology::Direct))
+                    Marker(marker_,base_+l_.PartialDone(bank_,core_,partial),epoch_);
                 ++partial;
             }
             if (publisher && published<waves_ && PartialReady(published)) PublishMemPartial(published++);
-            if (final<partial && IncomingReady(0,final) && IncomingReady(1,final)) {
+            // partial already observed S0 for every wave below its cursor.
+            if (final<partial && IncomingReady(1,final)) {
                 const auto* range=taskRanges_+RangeIndex(core_,1,final);
                 for (uint32_t i=0;i<range->count;++i) Compute(range->begin+i,true);
                 ++final;
@@ -186,7 +199,7 @@ private:
     __gm__ const Range *sendRanges_,*taskRanges_; __gm__ const Link *incoming_,*outgoing_;
     uint64_t base_,expert_,output_,epoch_; uint32_t core_,bank_,waves_;
     Layout l_{Topology::Direct}; TPipe pipe_; TBuf<TPosition::VECCALC> buffer_;
-    LocalTensor<uint8_t> ub_,descriptor_; LocalTensor<uint64_t> marker_;
+    LocalTensor<uint8_t> ub_,descriptor_; LocalTensor<uint64_t> marker_,status_;
 };
 
 __aicore__ inline void Reset(uint64_t base,uint64_t control) {

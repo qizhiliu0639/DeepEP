@@ -8,7 +8,7 @@
 #endif
 namespace deep_ep::ep16_wave {
 constexpr uint32_t kRanks=16, kTopK=8, kCores=56, kHidden=3584, kRowBytes=7168;
-constexpr uint32_t kMaxWaves=16, kStages=2, kOwnerLanes=2, kAbi=1;
+constexpr uint32_t kMaxWaves=16, kStages=2, kOwnerLanes=2, kAbi=2;
 constexpr uint64_t kMiB=1ULL<<20, kBase=1024*kMiB, kLine=128;
 enum class Topology : uint32_t { Direct=0, Group4=1, Reduce8=2, Pairfold=3 };
 enum class Transport : uint32_t { Mem=0, Urma=1, MemUb=2 };
@@ -52,12 +52,13 @@ struct Layout {
                                           uint32_t token, uint32_t k) const {
         return region+bank*bankBytes+((uint64_t(sourceIndex)*capacity+token)*kTopK+k)*stride;
     }
+    // ABI v2 groups each wave's status slots into one contiguous snapshot.
     EP16_WAVE_INLINE constexpr uint64_t Wave(uint32_t bank,uint32_t stageId,uint32_t sender,
                                             uint32_t lane,uint32_t wave) const {
-        return control+(((((uint64_t(bank)*kStages+stageId)*kRanks+sender)*kOwnerLanes+lane)*kMaxWaves)+wave)*kLine;
+        return control+((((uint64_t(bank)*kStages+stageId)*kMaxWaves+wave)*kRanks+sender)*kOwnerLanes+lane)*kLine;
     }
     EP16_WAVE_INLINE constexpr uint64_t PartialDone(uint32_t bank,uint32_t core,uint32_t wave) const {
-        return control+512*1024+((uint64_t(bank)*kCores+core)*kMaxWaves+wave)*kLine;
+        return control+512*1024+((uint64_t(bank)*kMaxWaves+wave)*kCores+core)*kLine;
     }
     EP16_WAVE_INLINE constexpr uint64_t ConsumerDone(uint32_t bank,uint32_t core) const {
         return control+kMiB+(bank*kCores+core)*kLine;
