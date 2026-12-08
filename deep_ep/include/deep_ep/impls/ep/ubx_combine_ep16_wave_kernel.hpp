@@ -150,7 +150,12 @@ private:
         // Acquire all output credits before any direct-from-UB output.
         for (uint32_t i=0;i<c_->outgoingCount[0]+c_->outgoingCount[1];++i) Acquire(outgoing_[i].peer);
         uint32_t partial=0,final=0,published=0;
-        const bool publisher=core_==c_->sendCores;
+        // Only join partial writers when this reducer actually publishes an
+        // S1 link (MEM_UB). Dedicated sender cores perform their own S1 join.
+        bool publisher=false;
+        if (core_==c_->sendCores)
+            for (uint32_t i=c_->outgoingCount[0];i<c_->outgoingCount[0]+c_->outgoingCount[1];++i)
+                publisher|=outgoing_[i].owner==core_;
         while (partial<waves_ || final<waves_ || (publisher && published<waves_)) {
             if (partial<waves_ && IncomingReady(0,partial)) {
                 const auto* range=taskRanges_+RangeIndex(core_,0,partial);
