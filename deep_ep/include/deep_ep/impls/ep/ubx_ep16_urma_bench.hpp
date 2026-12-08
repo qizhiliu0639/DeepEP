@@ -266,7 +266,7 @@ __aicore__ inline void RunEp16UrmaBench(
                     ? ChunkRange{packet_off, (qp_slice.bytes-packet_off)<packet_bytes ? qp_slice.bytes-packet_off : packet_bytes}
                     : SplitBytes(qp_slice.bytes, c, num_chunks);
                 const uint32_t off = qp_slice.offset + cs.offset;
-                const uint64_t dst = is_fm ? Workspace::FmDst(task.peer, rank, off)
+                const uint64_t dst = IsFanout(kMode) ? Workspace::FanoutDst(off) : is_fm ? Workspace::FmDst(task.peer, rank, off)
                                            : Workspace::ClosDst(rank, off);
                 const uint64_t src = Workspace::kSrcPool + off;
                 const uint64_t sig = IsFanout(kMode) ? Workspace::FanoutSig(c,task.qp) : Workspace::Hop1Sig(rank,c,task.qp);

@@ -277,7 +277,14 @@ def validate_args(args: argparse.Namespace) -> argparse.Namespace:
         raise ValueError("Invalid chunk_tokens, warmup or iters")
     if not 132 <= args.workspace_mib <= 8192:
         raise ValueError("Workspace must be 132..8192 MiB")
-    limit = (16 if all(m in ("fm_single", "fm_all3") for m in args.mode_list) else 4) << 20
+    token_bytes=getattr(args,"token_bytes",0)
+    if token_bytes:
+        if token_bytes not in (4096,8192,16384) or not all(m.startswith("fanout_") for m in args.mode_list):
+            raise ValueError("token-bytes requires fanout and4/8/16KiB per token")
+        if args.bytes_override or getattr(args,"packet_bytes",0) not in (0,token_bytes):
+            raise ValueError("Token-size mode sends one packet per token; no separate byte override/chunk size")
+        args.packet_bytes=token_bytes
+    limit = (16 if all(m in ("fm_single", "fm_all3") or m.startswith("fanout_") for m in args.mode_list) else 4) << 20
     if args.bytes_override < 0 or align32(args.bytes_override) > limit:
         raise ValueError("bytes_override exceeds a selected mode's receive slot")
     if any(m.startswith("fanout_") for m in args.mode_list):
@@ -308,6 +315,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--transports", default="urma,mte", help="Comma-separated transports: urma,mte")
     p.add_argument("--qps", default="1", help="Comma-separated qps_per_peer values: 1,2")
     p.add_argument("--chunk-tokens", type=int, default=32, help="Tokens per pipeline chunk for T2/T3")
+    p.add_argument("--token-bytes",type=int,default=0,help="Fanout bytes per token; one token per PUT:4096/8192/16384")
     p.add_argument("--packet-bytes",type=int,default=0,help="Fanout transfer chunk size:4096/8192/16384B")
     p.add_argument("--bytes-override", type=int, default=0, help="Optional fixed bytes/peer override (0=Combine model)")
     p.add_argument("--warmup", type=int, default=10)
@@ -377,7 +385,7 @@ def main() -> None:
         torch.npu.synchronize()
         runtime.barrier()
         local = native.check_ep16_urma_bench_buffers(
-            runtime, mode_id, bs, args.bytes_override, case_seed)
+            runtime, mode_id, bs, case_bytes, case_seed)
         sanitized = {key: int(local[key]) for key in
                      ("checked_bytes", "mismatched_bytes", "guard_mismatches", "active")}
         results = gather(sanitized)
@@ -403,14 +411,16 @@ def main() -> None:
         for mode_name in args.mode_list:
             mode_id, group_tag, description = MODE_SPECS[mode_name]
             for bs in args.bs_list:
-                num_chunks = choose_chunks(mode_name,bs,args.chunk_tokens,getattr(args,"packet_bytes",0),args.bytes_override)
-                byte_info = mode_bytes_per_rank(mode_name, bs, args.bytes_override)
+                token_bytes=getattr(args,"token_bytes",0)
+                case_bytes=bs*token_bytes if token_bytes else args.bytes_override
+                num_chunks = choose_chunks(mode_name,bs,args.chunk_tokens,getattr(args,"packet_bytes",0),case_bytes)
+                byte_info = mode_bytes_per_rank(mode_name,bs,case_bytes)
                 for qps in args.qps_list:
                     for transport in args.transport_list:
                         case_number += 1
                         case_seed = 1009 + case_number
                         tid = TRANSPORT_IDS[transport]
-                        current_case = dict(mode=mode_name,bs=bs,qps_per_peer=qps,transport=transport,packet_bytes=getattr(args,"packet_bytes",0))
+                        current_case = dict(mode=mode_name,bs=bs,qps_per_peer=qps,transport=transport,packet_bytes=getattr(args,"packet_bytes",0),token_bytes=token_bytes,payload_semantics="one_packet_per_token" if token_bytes else "legacy_fixed_payload_chunking")
                         report["current_case"] = current_case
                         save()
                         torch.npu.synchronize()
@@ -438,7 +448,7 @@ def main() -> None:
                             nonlocal epoch
                             extra = [args.packet_bytes] if getattr(args,"packet_bytes",0) else []
                             native.run_ep16_urma_bench(runtime,timing,mode_id,tid,bs,num_chunks,
-                                qps,args.bytes_override,epoch,stream.npu_stream,*extra)
+                                qps,case_bytes,epoch,stream.npu_stream,*extra)
                             epoch += 1
 
                         # Compile and payload-check before any timing, even with --warmup=0.
@@ -454,7 +464,7 @@ def main() -> None:
                         if getattr(args, "clock_align", False):
                             from ep16_urma_clock import sample_aligned
                             raw_cycles, alignment, epoch = sample_aligned(native,runtime,stream,
-                                mode_id,tid,bs,num_chunks,qps,args.bytes_override,epoch,args,rank,gather)
+                                mode_id,tid,bs,num_chunks,qps,case_bytes,epoch,args,rank,gather)
                             all_alignment = gather(alignment)
                             if any(alignment["errors"]):
                                 if rank == 0:
@@ -492,7 +502,7 @@ def main() -> None:
                         if rank == 0:
                             row = dict(current_case, group=group_tag, description=description,
                                 status="PASS", seed=case_seed, num_chunks=num_chunks,
-                                bytes_override=args.bytes_override,
+                                bytes_override=case_bytes,
                                 timing_scope=report["timing_scope"], event_scope=report["event_scope"],
                                 cycle_metrics=summarize_ranks(all_cycles, byte_info),
                                 event_metrics=None if alignment is not None else summarize_ranks(all_events, byte_info),
@@ -504,7 +514,7 @@ def main() -> None:
                             if mode_name.startswith("fanout_"):
                                 from ep16_urma_clock import fanout_metrics
                                 row.update(fanout_metrics(all_cycles,all_raw,all_alignment,byte_info,
-                                    args.bytes_override or bs*ROW_BYTES))
+                                    case_bytes or bs*ROW_BYTES))
                             report["results"].append(row)
                             save()
                             print(f"{mode_name} {transport} BS{bs} qp{qps}: "

@@ -87,3 +87,21 @@ def test_directional_fanout_activity_packet_counts_and_completion_envelope():
     assert result['receiver_metrics']['slowest_mean_us']==4
     assert result['end_to_end_samples_us']==[4,4]
     assert result['receiver_ranks']==[4,8,12]
+
+
+def test_correct_token_size_mode_keeps_packet_count_equal_to_tokens():
+    from types import SimpleNamespace
+    runner=load(HERE/'run_ep16_urma_topology_bench.py','token_size_runner')
+    for token_bytes in (4096,8192,16384):
+        args=SimpleNamespace(modes='',suite='fanout',bs='8,16,32,64,128,256,512',
+            qps='1',transports='urma,mte',chunk_tokens=32,warmup=10,iters=50,
+            workspace_mib=256,bytes_override=0,packet_bytes=0,token_bytes=token_bytes,
+            clock_align=True,clock_align_lead_us=1000000,clock_align_interval_us=20000,
+            clock_align_max_pair_error_ns=5000,clock_align_max_start_skew_ns=10000)
+        runner.validate_args(args)
+        assert args.packet_bytes==token_bytes
+        for tokens in (8,16,32,64,128,256,512):
+            per_peer=tokens*token_bytes
+            assert runner.choose_chunks('fanout_4',tokens,32,args.packet_bytes,per_peer)==tokens
+            assert runner.mode_bytes_per_rank('fanout_4',tokens,per_peer)['total_bytes']==per_peer*12
+    assert 512*16384==8*1024*1024

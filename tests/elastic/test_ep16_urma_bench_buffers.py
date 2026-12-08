@@ -47,10 +47,16 @@ int main(){
   for(unsigned receiver:{0U,1U,4U,5U,6U,7U,8U,12U,15U}){
    fill(Workspace::kFmDstBase,Workspace::kHop1SigBase-Workspace::kFmDstBase,kReceivePoison);
    const auto incoming=IncomingPeers(mode,receiver);
-   if(incoming.count)copy_pattern(Workspace::ClosDst(0,0),8*kRowBytes,0);
+   if(incoming.count)copy_pattern(Workspace::FanoutDst(0),8*kRowBytes,0);
    auto checked=CheckBuffers(mode,receiver,8,0,seed,read);
    assert(checked.checked_bytes==incoming.count*8*kRowBytes && !checked.mismatched_bytes && !checked.guard_mismatches);
   }
+ //512tokens*16KiB=8MiB exceeds the old4MiB Clos slot: the fanout
+ // region must accept and verify every byte, with the following guard intact.
+ fill(Workspace::kFmDstBase,Workspace::kHop1SigBase-Workspace::kFmDstBase,kReceivePoison);
+ copy_pattern(Workspace::FanoutDst(0),8U*1024U*1024U,0);
+ auto large=CheckBuffers(BenchMode::Fanout4,4,512,8U*1024U*1024U,seed,read);
+ assert(large.checked_bytes==8U*1024U*1024U && !large.mismatched_bytes && !large.guard_mismatches);
  // All inactive rank slots remain poisoned and no payload is expected.
  fill(Workspace::kFmDstBase,Workspace::kHop1SigBase-Workspace::kFmDstBase,kReceivePoison);
  auto inactive=CheckBuffers(BenchMode::Clos4,1,512,0,seed,read);

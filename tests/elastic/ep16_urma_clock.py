@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import time
 import json
+import statistics
 
 
 def load_module(path, name):
@@ -148,9 +149,13 @@ def fanout_metrics(cycles, raw, alignment, byte_info, peer_bytes):
                    for r in [0]+receiver_ranks)
         if finish<=start:raise RuntimeError('Invalid calibrated fanout completion envelope')
         end_to_end.append((finish-start)/1000.0)
-    return dict(sender_metrics=runner.summarize_ranks([cycles[0]],byte_info),
+    sender=runner.summarize_ranks([cycles[0]],byte_info)
+    sender['p50_us']=statistics.median(cycles[0])
+    completion=runner.summarize_ranks([end_to_end],byte_info)
+    completion['p50_us']=statistics.median(end_to_end)
+    return dict(sender_metrics=sender,
                 receiver_metrics=runner.summarize_ranks([cycles[r] for r in receiver_ranks],
                     dict(total_bytes=peer_bytes,fm_bytes=0,clos_bytes=peer_bytes,bottleneck_fm_bytes=0)),
-                end_to_end_metrics=runner.summarize_ranks([end_to_end],byte_info),
+                end_to_end_metrics=completion,
                 end_to_end_samples_us=end_to_end,receiver_ranks=receiver_ranks,
                 sender_rank=0,peer_payload_bytes=peer_bytes)

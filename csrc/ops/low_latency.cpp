@@ -838,7 +838,7 @@ void bind_low_latency(py::module_& module)
            bytes_override>int(b::Workspace::kMaxFmLinkBytes))
             throw std::invalid_argument("Invalid benchmark validation dimensions");
         const auto m=static_cast<b::BenchMode>(mode);
-        if(m!=b::BenchMode::FmSingle && m!=b::BenchMode::FmAll3 &&
+        if(!b::IsFanout(m) && m!=b::BenchMode::FmSingle && m!=b::BenchMode::FmAll3 &&
            bytes_override>int(b::Workspace::kMaxClosLinkBytes))
             throw std::invalid_argument("Benchmark Clos payload exceeds its slot");
         auto* base=static_cast<uint8_t*>(session.workspace());

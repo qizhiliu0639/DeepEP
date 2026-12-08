@@ -48,7 +48,7 @@ inline void launch_ep16_urma_bench(
         (packet_bytes != 4096U && packet_bytes != 8192U && packet_bytes != 16384U) ||
         num_chunks != (uint64_t(bytes_override ? bytes_override : bs*b::kRowBytes)+packet_bytes-1U)/packet_bytes))
         throw std::invalid_argument("Fanout requires QP1,4/8/16KiB packets and exact chunk count");
-    const bool is_clos = bench_mode != b::BenchMode::FmSingle && bench_mode != b::BenchMode::FmAll3 &&
+    const bool is_clos = !b::IsFanout(bench_mode) && bench_mode != b::BenchMode::FmSingle && bench_mode != b::BenchMode::FmAll3 &&
                          bench_mode != b::BenchMode::Combine4x4 && bench_mode != b::BenchMode::Combine8x2;
     if ((is_clos || bench_mode==b::BenchMode::Combine4x4 || bench_mode==b::BenchMode::Combine8x2) && bytes_override > b::Workspace::kMaxClosLinkBytes)
         throw std::invalid_argument("EP16 URMA bench Clos bytes_override exceeds 4 MiB Clos slot");

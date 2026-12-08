@@ -315,6 +315,12 @@ struct Workspace {
         return kFmDstBase + uint64_t(FmSlotIndex(self, sender)) * kMaxFmLinkBytes + offset;
     }
 
+    // Onlysender0 writes fanout payload. Use the otherwise unused16MiB FM
+    // slot0, allowing512 tokens*16KiB without overlapping another sender slot.
+    UBX_URMA_BENCH_INLINE static constexpr uint64_t FanoutDst(uint32_t offset) {
+        return kFmDstBase + offset;
+    }
+
     UBX_URMA_BENCH_INLINE static constexpr uint64_t ClosDst(uint32_t sender, uint32_t offset) {
         return kClosDstBase + uint64_t(sender) * kMaxClosLinkBytes + offset;
     }

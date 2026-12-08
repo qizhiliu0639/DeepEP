@@ -147,6 +147,8 @@ int main(){for(unsigned mode=0;mode<12;++mode){
  deep_ep::Check(reinterpret_cast<void*>(1),nullptr,mode,0,0,512,16,2,bound,1,56,192*1024,reinterpret_cast<void*>(1));
  bool rejected=false;try{deep_ep::Check(reinterpret_cast<void*>(1),nullptr,mode,0,0,512,16,2,bound+1,1,56,192*1024,reinterpret_cast<void*>(1));}catch(const std::invalid_argument&){rejected=true;}assert(rejected);
 }
+ deep_ep::Check(reinterpret_cast<void*>(1),nullptr,19,0,0,512,512,1,8U<<20,1,56,192*1024,reinterpret_cast<void*>(1),16384);
+ bool bad=false;try{deep_ep::Check(reinterpret_cast<void*>(1),nullptr,19,0,0,512,511,1,8U<<20,1,56,192*1024,reinterpret_cast<void*>(1),16384);}catch(const std::invalid_argument&){bad=true;}assert(bad);
 '''+asserts+r'''
 }
 ''')
@@ -192,10 +194,14 @@ int main(){
   for(unsigned c=0;c<chunks;++c){auto data=calls[c*2],signal=calls[c*2+1];
    unsigned n=total-covered<packet?total-covered:packet;
    assert(data.peer==15 && data.qp==11 && data.bytes==n);
-   assert(data.src==uint64_t(sym.data())+covered && data.dst==uint64_t(sym.data())+Workspace::ClosDst(0,covered));
+   assert(data.src==uint64_t(sym.data())+covered && data.dst==uint64_t(sym.data())+Workspace::FanoutDst(covered));
    assert(signal.bytes==8 && signal.dst==uint64_t(sym.data())+Workspace::FanoutSig(c,0));covered+=n;
   }assert(covered==total);
  }
+ calls.clear();quiet.clear();AscendC::testCore=11;
+ RunEp16UrmaBench<BenchMode::Fanout4,BenchTransport::Urma,192*1024>(sym.data(),timing,0,512,512,1,8U<<20,1,16384);
+ assert(calls.size()==1024 && quiet.size()==1);
+ for(unsigned i=0;i<512;++i)assert(calls[2*i].bytes==16384 && calls[2*i].dst==uint64_t(sym.data())+Workspace::FanoutDst(i*16384));
  calls.clear();quiet.clear();AscendC::testCore=0;uint64_t epoch=3;
  std::memcpy(sym.data()+Workspace::FanoutSig(13,0),&epoch,8);
  RunEp16UrmaBench<BenchMode::Fanout1,BenchTransport::Urma,192*1024>(sym.data(),timing,4,8,14,1,0,epoch,4096);
