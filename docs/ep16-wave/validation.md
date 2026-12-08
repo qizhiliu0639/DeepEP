@@ -32,3 +32,5 @@ The later zero-row Host admission correction was checked with a compiled product
 CPU results do not establish CANN compilation, remote memory ordering, NPU numerical equality, or latency.
 
 P0 review patch: **59 passed in 72.86s** on the same full command, including the new registered-source bounds/lease test. Host ops syntax passed with real pybind/Python headers and stub Torch/NPU/ACL/Session/JIT declarations; no native/CANN/device build is claimed. See p0-review-fixes.md.
+
+Actual CANN/native builds subsequently passed on all three requested hosts at `b638b01`; see [the compiler evidence](cann-compile-validation.md). These are compilation results, separate from the CPU/stub evidence above. No device execution has occurred.
