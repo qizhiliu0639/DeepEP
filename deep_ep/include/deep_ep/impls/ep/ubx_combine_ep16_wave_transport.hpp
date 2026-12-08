@@ -11,7 +11,7 @@ template<class T> __aicore__ inline GlobalTensor<T> Gm(uint64_t address) {
     GlobalTensor<T> t; t.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
     t.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE); return t;
 }
-template<HardEvent E> __aicore__ inline void Fence(event_t event=EVENT_ID6) {
+template<HardEvent E> __aicore__ inline void Fence(event_t event=EVENT_ID0) {
     SetFlag<E>(event); WaitFlag<E>(event);
 }
 template<class T> __aicore__ inline void Read(LocalTensor<T> dst,uint64_t src,uint32_t bytes) {
@@ -65,12 +65,13 @@ private:
     uint64_t base_=0; uint32_t sequence_=0; LocalTensor<uint8_t> buffers_;
 };
 
-inline constexpr aclshmemx_udma_op_config_t kWaveRo{0U,0U,0U,ACLSHMEMX_UDMA_ODR_RO};
-inline constexpr aclshmemx_udma_op_config_t kWaveSo{1U,0U,0U,ACLSHMEMX_UDMA_ODR_SO};
-// A header per endpoint, not per logical token. Scratch includes the private
-// credit-SO builder; it cannot overwrite a pending payload batch.
+// The -xasc host pass does not expose SHMEM device declarations. Keep the
+// public device-call signatures visible there, but never parse SDK queue types.
 constexpr uint32_t kBatch=32, kWqeBytes=64, kRequests=2048, kHeaders=3072,
                    kCreditScratch=4096, kUrmaScratch=6144, kMaxPeersPerOwner=4;
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+inline constexpr aclshmemx_udma_op_config_t kWaveRo{0U,0U,0U,ACLSHMEMX_UDMA_ODR_RO};
+inline constexpr aclshmemx_udma_op_config_t kWaveSo{1U,0U,0U,ACLSHMEMX_UDMA_ODR_SO};
 __simt_vf__ __launch_bounds__(32) inline void BuildWaveWqes(
     __ubuf__ uint64_t* out,__ubuf__ uint64_t* requests,__ubuf__ uint64_t* headers,uint32_t count) {
     const uint32_t i=threadIdx.x;
@@ -182,4 +183,14 @@ private:
     bool dirty_[kMaxPeersPerOwner]{};
     Peer peers_[kMaxPeersPerOwner]{}; LocalTensor<uint8_t> scratch_; Layout layout_{Topology::Direct};
 };
+#else
+class UrmaBatch {
+public:
+    __aicore__ void Init(uint64_t,uint32_t,uint32_t,uint32_t,LocalTensor<uint8_t>,const Layout&);
+    __aicore__ void EnqueuePut(uint32_t,uint64_t,uint64_t,uint32_t);
+    __aicore__ void FlushBatch();
+    __aicore__ void PublishWave(uint32_t,uint64_t,uint64_t,LocalTensor<uint64_t>);
+    __aicore__ void QuietAll();
+};
+#endif
 } // namespace deep_ep::ep16_wave
