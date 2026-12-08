@@ -1,6 +1,6 @@
 #pragma once
-#include "kernel_operator.h"
-#include "shmem.h"
+#include <kernel_operator.h>
+#include <shmem.h>
 namespace deep_ep {
 // Untimed, read-only queue inspection. Each row is eight uint64 words:
 // peer, qp, SQ state, SQ buffer, CQ state, CQ buffer, SQ depth, qp_num.
