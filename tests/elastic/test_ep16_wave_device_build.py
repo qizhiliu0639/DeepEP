@@ -364,7 +364,7 @@ int main() {
     assert(wave_stub::doorbells==1 && wave_stub::unsignaled_so==1 && wave_stub::so==0);
     for(unsigned i=0;i<63;++i)u.EnqueuePut(5,8192+i*32,0x300000+i*32,kRowBytes);
     u.PublishWave(5,16384,1,{});
-    assert(wave_stub::doorbells==2 && wave_stub::unsignaled_so==2 && wave_stub::so==0);
+    assert(wave_stub::doorbells==3 && wave_stub::unsignaled_so==2 && wave_stub::so==0);
     assert(wave_stub::queue(4).cqe_cnt==0);
     // Every request, including lanes 32..63, was built and copied.
     for(unsigned i=0;i<63;++i) {
@@ -377,9 +377,11 @@ int main() {
     assert(wave_stub::so==1 && wave_stub::queue(4).cqe_cnt==1);
     u.QuietAll();assert(wave_stub::so==1);
     assert(wave_stub::queue(4).sq_tail==wave_stub::queue(4).sq_head);
-    // A full 64-RO batch drains before a final marker on an independent SQ.
+    // A full 32-RO batch rings immediately, before any later enqueue or marker.
     u.ExpectWaves(8,1);
-    for(unsigned i=0;i<64;++i)u.EnqueuePut(8,65536+i*32,0x400000+i*32,kRowBytes);
+    const unsigned bells=wave_stub::doorbells;
+    for(unsigned i=0;i<32;++i)u.EnqueuePut(8,65536+i*32,0x400000+i*32,kRowBytes);
+    assert(wave_stub::doorbells==bells+1 && wave_stub::in_flight.empty());
     assert(wave_stub::so==1);
     u.PublishWave(8,131072,1,{});u.QuietAll();assert(wave_stub::so==2);
     // Ring-storage and unsigned producer/CQE counter wrap in the same batch.
@@ -390,7 +392,7 @@ int main() {
     u.ExpectWaves(4,1);const unsigned before=wave_stub::copies;
     for(unsigned i=0;i<63;++i)u.EnqueuePut(4,262144+i*32,0x500000+i*32,kRowBytes);
     u.PublishWave(4,524288,1,{});u.QuietAll();
-    assert(wave_stub::copies==before+2 && q.sq_head==43 && q.sq_tail==43);
+    assert(wave_stub::copies==before+3 && q.sq_head==43 && q.sq_tail==43);
     assert(q.cqe_cnt==0 && q.cq_tail==0);
     // RO-only pressure still reserves a same-SQ signaled completion, drains,
     // and can continue posting without overwriting live WQEs.
@@ -398,11 +400,10 @@ int main() {
     for(unsigned i=0;i<2200;++i)u.EnqueuePut(4,i*32,0x600000,kRowBytes);
     u.QuietAll();assert(wave_stub::so>=signals+3);
     assert(q.sq_head==q.sq_tail);
-    assert(wave_stub::overlapped_builds>0);
+    assert(wave_stub::overlapped_builds==0);
+    assert(wave_stub::max_pending_copies==1); // each wrapped segment completes before the next
     assert(wave_stub::in_flight.empty());
-    bool slot4=false,slot5=false;
-    for(auto e:wave_stub::copy_events){assert(e==EVENT_ID4 || e==EVENT_ID5);slot4|=e==EVENT_ID4;slot5|=e==EVENT_ID5;}
-    assert(slot4 && slot5);
+    for(auto e:wave_stub::copy_events)assert(e==EVENT_ID5);
 }
 ''')
     binary = tmp_path / 'batch'

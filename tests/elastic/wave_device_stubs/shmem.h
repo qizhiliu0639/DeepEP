@@ -28,7 +28,7 @@ inline unsigned so=0,unsignaled_so=0,quiets=0,covered[4]{},accounted[4]{},doorbe
 inline std::vector<uint64_t> posted_headers,posted_sizes,posted_destinations;
 struct Copy {uint8_t* dst;const uint8_t* src;std::vector<uint8_t> snapshot;uint32_t event;};
 inline std::vector<Copy> in_flight;
-inline unsigned overlapped_builds=0;
+inline unsigned overlapped_builds=0,max_pending_copies=0;
 inline std::vector<uint32_t> copy_events;
 inline unsigned queue_index(unsigned peer){return peer/4;}
 inline aclshmemi_udma_queue_state_t& queue(unsigned peer){return queues[queue_index(peer)];}
@@ -53,6 +53,7 @@ template<class T,aclshmemi_udma_opcode_t O,class S,const aclshmemx_udma_op_confi
 inline void aclshmemi_udma_copy_wqe_from_ub_async(uint8_t* dst,AscendC::LocalTensor<uint8_t>& src,uint32_t bytes,uint32_t event){
     auto* p=reinterpret_cast<const uint8_t*>(src.p);
     wave_stub::in_flight.push_back({dst,p,std::vector<uint8_t>(p,p+bytes),event});
+    if(wave_stub::in_flight.size()>wave_stub::max_pending_copies)wave_stub::max_pending_copies=wave_stub::in_flight.size();
     wave_stub::copy_events.push_back(event);++wave_stub::copies;
 }
 inline void aclshmemi_udma_wait_wqe_copy_from_ub(uint32_t event){

@@ -73,10 +73,10 @@ private:
 
 // The -xasc host pass does not expose SHMEM device declarations. Keep the
 // public device-call signatures visible there, but never parse SDK queue types.
-constexpr uint32_t kBatch=64, kWqeBytes=64, kMaxPeersPerOwner=4,
+constexpr uint32_t kBatch=32, kWqeBytes=64, kMaxPeersPerOwner=4,
                    kTemplatesPerPeer=3, kRequests=kBatch*kWqeBytes,
                    kWqeSlotBytes=kRequests+kBatch*4*sizeof(uint64_t),
-                   kHeaders=2*kWqeSlotBytes,
+                   kHeaders=kWqeSlotBytes,
                    kCreditScratch=kHeaders+kMaxPeersPerOwner*kTemplatesPerPeer*kWqeBytes,
                    kUrmaScratch=kCreditScratch+2048;
 static_assert(kUrmaScratch<=108*1024, "sender scratch must not overlap epoch markers");
@@ -86,7 +86,8 @@ inline constexpr aclshmemx_udma_op_config_t kWaveSo{0U,0U,0U,ACLSHMEMX_UDMA_ODR_
 inline constexpr aclshmemx_udma_op_config_t kWaveSoCqe{1U,0U,0U,ACLSHMEMX_UDMA_ODR_SO};
 __simt_vf__ __launch_bounds__(32) inline void BuildWaveWqes(
     __ubuf__ uint64_t* out,__ubuf__ uint64_t* requests,__ubuf__ uint64_t* headers,uint32_t count) {
-    for (uint32_t i=threadIdx.x;i<count;i+=32) {
+    const uint32_t i=threadIdx.x;
+    if (i<count) {
         auto* r=requests+i*4; auto* h=headers+r[3]*8; auto* w=out+i*8;
         for (uint32_t k=0;k<5;++k) w[k]=h[k];
         w[5]=r[0]; w[6]=r[2]; w[7]=r[1];
@@ -99,7 +100,6 @@ public:
     __aicore__ void Init(uint64_t base,uint32_t rank,uint32_t core,uint32_t qp,
                         LocalTensor<uint8_t> scratch,const Layout& layout) {
         base_=base; rank_=rank; core_=core; qp_=qp; scratch_=scratch; layout_=layout;
-        for (uint32_t peer=0;peer<kRanks;++peer) peerIdx_[peer]=kMaxPeersPerOwner;
         if (aclshmemi_udma_qp_info_fetch()->qp_num!=8) trap();
     }
     // Register all stages before sending: logical peers may share one SQ.
@@ -112,17 +112,15 @@ public:
     }
     __aicore__ void FlushBatch() {
         if (!pending_) return;
-        const auto event=static_cast<event_t>(EVENT_ID4+slot_);
-        auto buffer=scratch_[slot_*kWqeSlotBytes];
+        constexpr auto event=EVENT_ID5;
+        auto buffer=scratch_;
         auto* raw=reinterpret_cast<__ubuf__ uint8_t*>(buffer.GetPhyAddr());
-        // The previous SQ DMA may still read the other slot while SIMT builds
-        // this one. Requests and WQEs both have independent storage per slot.
+        // Build and publish each batch immediately, without deferring its doorbell.
         Fence<HardEvent::S_V>(event);
         asc_vf_call<BuildWaveWqes>(dim3(32),reinterpret_cast<__ubuf__ uint64_t*>(raw),
             reinterpret_cast<__ubuf__ uint64_t*>(raw+kRequests),
             reinterpret_cast<__ubuf__ uint64_t*>(scratch_.GetPhyAddr()+kHeaders),pending_);
         Fence<HardEvent::V_MTE3>(event);
-        DrainCopy();
         auto& p=peers_[last_];
         auto* q=reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(p.state);
         uint32_t head=q->sq_head;
@@ -141,12 +139,15 @@ public:
         uint32_t slot=head%depth, first=pending_<depth-slot ? pending_ : depth-slot;
         aclshmemi_udma_copy_wqe_from_ub_async(reinterpret_cast<__gm__ uint8_t*>(p.ctx->buf_addr+slot*kWqeBytes),buffer,first*kWqeBytes,event);
         if (first!=pending_) {
+            aclshmemi_udma_wait_wqe_copy_from_ub(event);
             auto tail=buffer[first*kWqeBytes];
             aclshmemi_udma_copy_wqe_from_ub_async(reinterpret_cast<__gm__ uint8_t*>(p.ctx->buf_addr),tail,(pending_-first)*kWqeBytes,event);
         }
-        copying_=true; copySlot_=slot_; copyPeer_=last_;
-        copyHead_=head+pending_; copyCqes_=pendingCqes_;
-        slot_^=1; pending_=pendingCqes_=0;
+        aclshmemi_udma_wait_wqe_copy_from_ub(event);
+        q->cqe_cnt+=pendingCqes_;
+        aclshmemi_udma_post_send_update_info(head+pending_,p.ctx,q);
+        dirty_[p.completionOwner]=pendingCqes_==0;
+        pending_=pendingCqes_=0;
     }
     __aicore__ void PublishWave(uint32_t peer,uint64_t off,uint64_t,LocalTensor<uint64_t>,bool finalWave=true) {
         const uint32_t p=Find(peer),owner=peers_[p].completionOwner;
@@ -155,11 +156,9 @@ public:
         if (last && !finalWave) { trap(); return; }
         Append(p,off,base_+layout_.EpochSource(core_),sizeof(uint64_t),last ? 2 : 1);
         FlushBatch();
-        // A wave must reach its SQ before waiting for work dependent on it.
-        DrainCopy();
     }
     __aicore__ void QuietAll() {
-        FlushBatch(); DrainCopy();
+        FlushBatch();
         for (uint32_t i=0;i<count_;++i) {
             if (peers_[i].completionOwner!=i) continue;
             if (remaining_[i]) { trap(); return; }
@@ -170,21 +169,9 @@ public:
         }
     }
 private:
-    __aicore__ void DrainCopy() {
-        if (!copying_) return;
-        aclshmemi_udma_wait_wqe_copy_from_ub(static_cast<event_t>(EVENT_ID4+copySlot_));
-        auto& p=peers_[copyPeer_];
-        auto* q=reinterpret_cast<__gm__ aclshmemi_udma_queue_state_t*>(p.state);
-        // Queue-state publication and the doorbell follow completed SQ copies,
-        // including both halves of a wrapped batch.
-        q->cqe_cnt+=copyCqes_;
-        aclshmemi_udma_post_send_update_info(copyHead_,p.ctx,q);
-        dirty_[p.completionOwner]=copyCqes_==0;
-        copying_=false;
-    }
     __aicore__ void Append(uint32_t p,uint64_t offset,uint64_t source,uint32_t bytes,uint32_t kind) {
         if (pending_ && peers_[p].state!=peers_[last_].state) FlushBatch();
-        auto requests=scratch_[slot_*kWqeSlotBytes+kRequests].ReinterpretCast<uint64_t>();
+        auto requests=scratch_[kRequests].ReinterpretCast<uint64_t>();
         requests.SetValue(pending_*4,peers_[p].remote+offset);
         requests.SetValue(pending_*4+1,source);
         requests.SetValue(pending_*4+2,bytes);
@@ -211,7 +198,7 @@ private:
         dirty_[p.completionOwner]=false;
     }
     __aicore__ uint32_t Find(uint32_t peer) {
-        if (peerIdx_[peer]!=kMaxPeersPerOwner) return peerIdx_[peer];
+        for (uint32_t i=0;i<count_;++i) if (peers_[i].rank==peer) return i;
         if (count_==kMaxPeersPerOwner) { trap(); return 0; }
         auto* info=aclshmemi_udma_qp_info_fetch();
         const uint32_t slot=aclshmemi_udma_compute_slot(peer,static_cast<uint32_t>(-1));
@@ -228,13 +215,10 @@ private:
             completionOwner=peers_[i].completionOwner; break;
         }
         peers_[count_]={peer,slot,completionOwner,ctx->state_addr,header.GetValue(5),ctx};
-        peerIdx_[peer]=count_;
         return count_++;
     }
     uint64_t base_=0; uint32_t rank_=0,core_=0,qp_=0,count_=0,pending_=0,last_=0;
     uint32_t pendingCqes_=0,remaining_[kMaxPeersPerOwner]{};
-    uint32_t peerIdx_[kRanks]{},slot_=0,copySlot_=0,copyPeer_=0,copyHead_=0,copyCqes_=0;
-    bool copying_=false;
     bool dirty_[kMaxPeersPerOwner]{};
     Peer peers_[kMaxPeersPerOwner]{}; LocalTensor<uint8_t> scratch_; Layout layout_{Topology::Direct};
 };
