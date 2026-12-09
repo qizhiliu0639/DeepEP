@@ -47,7 +47,10 @@ public:
   auto counts=ep16_wave::ValidateInspection(rows,c.rank,owners);allocated_=counts.allocated;active_=counts.active;
   if(!initialized){auto* base=static_cast<uint8_t*>(session_->workspace());const uint64_t flags=token_host::kBase+(4ULL*512*8+6ULL*512)*7168;const uint64_t flagBytes=c.flagsCount*32ULL;
    for(uint32_t bank=0;bank<2;++bank)if(aclrtMemset(base+flags+bank*c.bankBytes,flagBytes,0,flagBytes)!=ACL_SUCCESS)throw std::runtime_error("Token flags reset failed");
-   if(aclrtMemset(base+c.controlOffset,token_host::kControlBytes,0,token_host::kControlBytes)!=ACL_SUCCESS)throw std::runtime_error("Token control reset failed");session_->remember_wave_pin(identity_,stream);
+   if(aclrtMemset(base+c.controlOffset,token_host::kControlBytes,0,token_host::kControlBytes)!=ACL_SUCCESS) {
+    throw std::runtime_error("Token control reset failed");
+   }
+   session_->remember_wave_pin(identity_,stream);
   }
   {py::gil_scoped_release release;session_->barrier(true);}
  }
@@ -58,14 +61,20 @@ public:
   auto view=at_npu::native::from_blob(address,{static_cast<int64_t>(rows),3584},[lease](void*){(void)lease;},at::TensorOptions().dtype(at::kBFloat16));registeredExpert_=py::cast(view);registeredExpert_.attr("_ep16_token_session")=sessionObject_;return registeredExpert_;
  }
  void launch(py::object expert,py::object output,uintptr_t stream){
-  if(stream!=stream_)throw std::invalid_argument("Token launch stream changed");session_->check_wave_pin(identity_,stream);tensor(expert);tensor(output);
+  if(stream!=stream_) {
+   throw std::invalid_argument("Token launch stream changed");
+  }
+  session_->check_wave_pin(identity_,stream);tensor(expert);tensor(output);
   if(output.attr("size")(0).cast<uint64_t>()!=plan_.config.bs||(plan_.hasRows&&expert.attr("size")(0).cast<uint64_t>()<=plan_.maxRow))throw std::invalid_argument("Token tensor shape does not cover plan");
   const auto base=reinterpret_cast<uint64_t>(session_->workspace()),e=ptr(expert),o=ptr(output);const uint64_t eb=expert.attr("numel")().cast<uint64_t>()*2,ob=uint64_t(plan_.config.bs)*7168;
   auto overlap=[](uint64_t a,uint64_t n,uint64_t b,uint64_t m){return n&&m&&(a<=b?b-a<n:a-b<m);};
   if(e%32||o%32||overlap(e,eb,o,ob)||overlap(o,ob,base,session_->capacity())||overlap(e,eb,base,plan_.required))throw std::invalid_argument("Token tensor alignment/overlap invalid");
   const uint64_t end=std::min<uint64_t>(session_->capacity(),4ULL<<30);
   if(overlap(e,eb,base,session_->capacity())&&(e<base||e-base<plan_.required||e-base>end||eb>end-(e-base)))throw std::invalid_argument("Token expert overlaps reserved workspace");
-  if(!expert_.is_none()&&(ptr(expert_)!=e||ptr(output_)!=o))throw std::invalid_argument("Token graph tensor binding changed");expert_=expert;output_=output;
+  if(!expert_.is_none()&&(ptr(expert_)!=e||ptr(output_)!=o)) {
+   throw std::invalid_argument("Token graph tensor binding changed");
+  }
+  expert_=expert;output_=output;
   std::array<void*,4> pointers{};for(size_t i=0;i<4;++i)pointers[i]=reinterpret_cast<void*>(ptr(buffers_[i]));
   py::gil_scoped_release release;deep_ep::launch_ep16_token(base,e,o,pointers[0],pointers[1],pointers[2],pointers[3],reinterpret_cast<void*>(stream));
  }
