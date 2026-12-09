@@ -262,6 +262,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         for index in checks:
             torch.testing.assert_close(captured[index][0].cpu(), expected, **tolerance)
         samples.extend(graph_kernel_durations(reference, directory, args.iters,
+                       "ep16_token" if args.combine_version == "token-4x4" else
                        "ep16_wave" if wave is not None else "combine_put_jit"))
 
     reference.agree_check(read_samples, args, rank)
