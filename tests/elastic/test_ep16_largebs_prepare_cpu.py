@@ -73,7 +73,7 @@ class PrepareTests(unittest.TestCase):
     def test_packed_plans_all_trees_transports(self):
         r,w,rows,expert,values=fixture(8)
         for topology in ('direct','4x4','reduce8','pairfold'):
-            choices=[('urma','urma'),('mem','mem')]
+            choices=[('urma','urma'),('mem','mem'),('mem','urma')]
             if topology=='4x4': choices.append(('urma','mem_ub'))
             for fm,clos in choices:
                 for fixed in (True,False) if topology=='4x4' else (True,):

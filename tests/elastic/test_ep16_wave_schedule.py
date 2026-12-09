@@ -101,7 +101,7 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
 class ScheduleTests(unittest.TestCase):
     def test_production_random_progress(self):
         for topology in ('direct','4x4','reduce8','pairfold'):
-            for fm,clos in (('urma','urma'),('mem','mem')):
+            for fm,clos in (('urma','urma'),('mem','mem'),('mem','urma')):
                 memory=None
                 # capacity remains512 while actualBS changes; old data retained
                 # and tagged, making stale reads detectable after sparse replay.

@@ -38,8 +38,9 @@ def test_tree_terms_matches_independent_scalar_oracle(monkeypatch):
                 assert bf16(accum(terms)) == oracle(topology,source,ranks,values,weights)
 
 
+@pytest.mark.parametrize('fm,wave_tokens',[('urma',32),('mem',32),('urma',64),('mem',64)])
 @pytest.mark.parametrize('topology,owners',[('4x4',3),('direct',6),('reduce8',6),('pairfold',6)])
-def test_prepare_copies_only_real_rows_and_close_drops_pins(monkeypatch, topology, owners):
+def test_prepare_copies_only_real_rows_and_close_drops_pins(monkeypatch, topology, owners, fm, wave_tokens):
     from deep_ep import ep16_wave, _runtime, _native
     calls = []
     stream = SimpleNamespace(npu_stream=99,synchronize=lambda:calls.append('sync'))
@@ -57,7 +58,7 @@ def test_prepare_copies_only_real_rows_and_close_drops_pins(monkeypatch, topolog
     wave=Wave()
     def from_dispatch(native, session, used_stream, selected, handle, gather, **options):
         assert selected==topology and used_stream is stream
-        assert options == dict(capacity=512,wave_tokens=32,clos_owners=owners,fm='urma',clos='urma')
+        assert options == dict(capacity=512,wave_tokens=wave_tokens,clos_owners=owners,fm=fm,clos='urma')
         assert gather({'rank':0}) == ['gathered']
         return wave
     monkeypatch.setattr(ep16_wave.WaveCombine,'from_dispatch',from_dispatch)
@@ -70,7 +71,7 @@ def test_prepare_copies_only_real_rows_and_close_drops_pins(monkeypatch, topolog
     counts.detach=lambda:counts; counts.cpu=lambda:counts; counts.sum=lambda:counts; counts.item=lambda:7
     handle=SimpleNamespace(rank=0,num_tokens=128,expert_recv_counts=counts)
     reference=SimpleNamespace(host_gather=lambda args,snapshot,label:['gathered'])
-    adapter=fixture.prepare_wave(None,handle,Tensor(),128,topology,reference,[[[]]*128]*16,None,0)
+    adapter=fixture.prepare_wave(None,handle,Tensor(),128,topology,reference,[[[]]*128]*16,SimpleNamespace(wave_fm=fm,wave_tokens=wave_tokens),0)
     assert ('allocate',7) in calls and ('slice',7) in calls
     assert adapter.invoke()==('output',None,None)
     adapter.close(); adapter.close()

@@ -32,8 +32,22 @@ reads. Payload offsets and total workspace size are unchanged. Rebuild the
 native extension and deploy its matching Python planner and JIT headers on all
 ranks; v1 prepared plans are rejected. Do not mix revisions within a collective.
 
-Status snapshots use UB [80,87) KiB, separate from payload, output, descriptor and
+Status snapshots use UB [84,91) KiB, separate from payload, output, descriptor and
 transport scratch. ConsumerDone joins use the same snapshot; credit publication
 shares one immutable marker across peers and drains MTE3 before releasing it.
 Reducer output credits remain required for links written directly from UB.
 CPU contract tests do not establish hardware DMA ordering or performance.
+
+## Compute pipeline and transport comparison
+
+The reducer batches eight immutable Task descriptors and uses four 7KiB input
+slots plus two 7KiB output slots. Output completion tokens are drained before
+PartialDone/ConsumerDone publication. Raw one-input partials preserve BF16 bits;
+weighted paths retain separate FP32 multiply/add and BF16 rounding. Task metadata
+and local expert rows use normal L2 policy; remote inbox/status reads stay uncached.
+
+`tests/ubx/test_combine.py` accepts `--wave-fm urma|mem` and
+`--wave-tokens 32|64`; defaults remain URMA/32 and Clos remains URMA. Results record
+both options. Compare each setting independently at BS256 with the same routes,
+capacity, clocks, exact tree check and Graph sign-flip replay. CPU DMA/token tests
+do not simulate target pipeline timing or prove a device speedup.

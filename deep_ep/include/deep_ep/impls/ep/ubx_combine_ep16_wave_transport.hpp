@@ -7,16 +7,17 @@
 
 namespace deep_ep::ep16_wave {
 using namespace AscendC;
-template<class T> __aicore__ inline GlobalTensor<T> Gm(uint64_t address) {
+template<class T> __aicore__ inline GlobalTensor<T> Gm(uint64_t address,bool bypassL2=true) {
     GlobalTensor<T> t; t.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(address));
-    t.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE); return t;
+    if (bypassL2) t.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    return t;
 }
 template<HardEvent E> __aicore__ inline void Fence(event_t event=EVENT_ID0) {
     SetFlag<E>(event); WaitFlag<E>(event);
 }
-template<class T> __aicore__ inline void Read(LocalTensor<T> dst,uint64_t src,uint32_t bytes) {
+template<class T> __aicore__ inline void Read(LocalTensor<T> dst,uint64_t src,uint32_t bytes,bool bypassL2=true) {
     Fence<HardEvent::S_MTE2>();
-    DataCopy(dst,Gm<T>(src),bytes / sizeof(T));
+    DataCopy(dst,Gm<T>(src,bypassL2),bytes / sizeof(T));
     Fence<HardEvent::MTE2_S>();
 }
 __aicore__ inline void Store(LocalTensor<uint8_t> src,uint64_t dst,uint32_t bytes) {

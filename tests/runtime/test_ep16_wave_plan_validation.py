@@ -46,7 +46,7 @@ int main(int argc,char**argv){
                 path=tmp/'plan';path.write_bytes(data)
                 subprocess.run([str(tmp/'test'),str(path)]+(['bad'] if bad else []),check=True)
             for topology in ('direct','4x4','reduce8','pairfold'):
-                for fm,clos in [('urma','urma'),('mem','mem')]:
+                for fm,clos in [('urma','urma'),('mem','mem'),('mem','urma')]:
                     for p in plan.prepare(topology,ranks,weights,rows,fm=fm,clos=clos):run(p)
             for fixed in (True,False):
                 for stride in (7168,8192):

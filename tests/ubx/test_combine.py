@@ -21,6 +21,8 @@ __test__ = False
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--combine-version", choices=["baseline", "direct", "4x4", "reduce8", "pairfold"], default="baseline")
+    result.add_argument("--wave-fm", choices=["urma", "mem"], default="urma")
+    result.add_argument("--wave-tokens", type=int, choices=[32, 64], default=32)
     result.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 32, 48, 64, 256])
     result.add_argument("--hidden", type=int, default=3584)
     result.add_argument("--topk", type=int, default=8)
@@ -289,6 +291,8 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
     correctness = dict(
         correctness="PASS", combine_version=args.combine_version, rank=rank, world=world, bs=bs, route=args.route, route_sha256=route_hash,
         handle_format=args.handle_format, capacity=capacity,
+        wave_fm=args.wave_fm if args.combine_version!="baseline" else None,
+        wave_tokens=args.wave_tokens if args.combine_version!="baseline" else None,
         received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
         model_error=getattr(args, "model_error", None),
     )
@@ -301,7 +305,10 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         tails = [times[-args.perf_tail:] for times in gathered]
         means = [statistics.mean(times) for times in tails]
         slow_p99 = max(sorted(times)[max(0, math.ceil(.99 * len(times))-1)] for times in tails)
-        row = dict(combine_version=args.combine_version, slow_mean_us=max(means),
+        row = dict(combine_version=args.combine_version,
+                   wave_fm=args.wave_fm if args.combine_version!="baseline" else None,
+                   wave_tokens=args.wave_tokens if args.combine_version!="baseline" else None,
+                   slow_mean_us=max(means),
                    med_mean_us=statistics.median(means), slow_p99_us=slow_p99,
                    bs=bs, capacity=capacity, timer=args.timer, route=args.route, handle_format=args.handle_format, world=world, route_sha256=route_hash, clock_quality=args.clock_quality,
                    **{key: value for key, value in report.items() if key != "iterations_us"})

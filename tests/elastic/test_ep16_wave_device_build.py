@@ -121,3 +121,102 @@ int main() {
                     '-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),str(source),'-o',str(binary)],
                    check=True,capture_output=True,text=True)
     subprocess.run([str(binary)],check=True,capture_output=True,text=True)
+
+
+def test_compute_pipeline_reuses_slots_and_drains_before_return(tmp_path):
+    """Execute production ComputeRange; defer GM stores until their completion token."""
+    compiler=shutil.which('g++')
+    if compiler is None:
+        pytest.skip('g++ required')
+    stubs=tmp_path/'pipeline-stubs'
+    shutil.copytree(Path(__file__).parent/'wave_device_stubs',stubs)
+    header=stubs/'kernel_operator.h'
+    text=header.read_text().replace('#include <cstdlib>', r'''#include <cstdlib>
+#include <cassert>
+#include <cstring>
+#include <vector>
+struct PendingWrite {void* dst;const void* src;size_t bytes;};
+inline std::vector<PendingWrite> stores;
+inline size_t flushed=0, targets[32][8]{};
+inline bool tokens[32][8]{};
+inline unsigned metadata_reads=0, remote_reads=0;
+inline void complete(size_t n) {
+    for(;flushed<n;++flushed)std::memcpy(stores[flushed].dst,stores[flushed].src,stores[flushed].bytes);
+}
+''')
+    text=text.replace('void SetGlobalBuffer(T*,uint32_t=0){} void SetL2CacheHint(CacheMode){}',
+                      'T* p=nullptr;bool bypass=false;void SetGlobalBuffer(T* q,uint32_t=0){p=q;}void SetL2CacheHint(CacheMode){bypass=true;}')
+    text=text.replace('template<HardEvent> void SetFlag(event_t){} template<HardEvent> void WaitFlag(event_t){}',r'''
+template<HardEvent E> void SetFlag(event_t id){assert(!tokens[int(E)][id]);tokens[int(E)][id]=true;targets[int(E)][id]=stores.size();}
+template<HardEvent E> void WaitFlag(event_t id){assert(tokens[int(E)][id]);if constexpr(E==HardEvent::MTE3_S)complete(targets[int(E)][id]);tokens[int(E)][id]=false;}
+''')
+    text=text.replace('void DataCopy(GlobalTensor<T>,LocalTensor<T>,uint32_t){}',
+                      'void DataCopy(GlobalTensor<T> dst,LocalTensor<T> src,uint32_t n){stores.push_back({dst.p,reinterpret_cast<void*>(src.p),n*sizeof(T)});}')
+    text=text.replace('void DataCopy(LocalTensor<T>,GlobalTensor<T>,uint32_t){}',r'''void DataCopy(LocalTensor<T> dst,GlobalTensor<T> src,uint32_t n){
+    if(n*sizeof(T)==8*160 || n*sizeof(T)==2*160){++metadata_reads;assert(!src.bypass);}
+    else {assert(n*sizeof(T)==7168);remote_reads+=src.bypass;}
+    std::memcpy(reinterpret_cast<void*>(dst.p),src.p,n*sizeof(T));}''')
+    text=text.replace('void Duplicate(LocalTensor<T>,T,uint32_t){}',
+                      'void Duplicate(LocalTensor<T> dst,T x,uint32_t n){for(unsigned i=0;i<n;++i)dst.SetValue(i,x);}')
+    text=text.replace('void Muls(LocalTensor<T>,LocalTensor<T>,T,uint32_t){}',
+                      'void Muls(LocalTensor<T> dst,LocalTensor<T> src,T x,uint32_t n){for(unsigned i=0;i<n;++i)dst.SetValue(i,src.GetValue(i)*x);}')
+    text=text.replace('void Add(LocalTensor<T>,LocalTensor<T>,LocalTensor<T>,uint32_t){}',
+                      'void Add(LocalTensor<T> dst,LocalTensor<T> a,LocalTensor<T> b,uint32_t n){for(unsigned i=0;i<n;++i)dst.SetValue(i,a.GetValue(i)+b.GetValue(i));}')
+    text+=r'''
+namespace AscendC {
+inline float widen(uint16_t x){uint32_t bits=uint32_t(x)<<16;float f;std::memcpy(&f,&bits,4);return f;}
+inline uint16_t narrow(float x){uint32_t bits;std::memcpy(&bits,&x,4);return uint16_t((bits+0x7fff+((bits>>16)&1))>>16);}
+inline void Cast(LocalTensor<float> dst,LocalTensor<bfloat16_t> src,RoundMode,uint32_t n){for(unsigned i=0;i<n;++i)dst.SetValue(i,widen(src.GetValue(i).value));}
+inline void Cast(LocalTensor<bfloat16_t> dst,LocalTensor<float> src,RoundMode,uint32_t n){for(unsigned i=0;i<n;++i)dst.SetValue(i,{narrow(src.GetValue(i))});}
+}
+'''
+    header.write_text(text)
+    source=tmp_path/'pipeline.cpp'
+    source.write_text(r'''
+#include <cassert>
+#include <cstring>
+#include <vector>
+#define private public
+#include <deep_ep/impls/ep/ubx_combine_ep16_wave_kernel.hpp>
+#undef private
+using namespace deep_ep::ep16_wave;
+int main() {
+    alignas(128) static uint8_t ub[kKernelUbBytes]{},memory[512*1024]{};
+    std::vector<bfloat16_t> expert(8*kHidden),output(10*kHidden);
+    std::vector<Task> tasks(10);
+    Kernel k;k.ub_={reinterpret_cast<uintptr_t>(ub)};k.taskDescriptor_=k.ub_[kTaskUb];
+    k.base_=reinterpret_cast<uint64_t>(memory);k.expert_=reinterpret_cast<uint64_t>(expert.data());
+    k.output_=reinterpret_cast<uint64_t>(output.data());k.bank_=1;
+    k.l_.direct=128;k.l_.directBank=8*kRowBytes;k.l_.relayBank=0;k.l_.foldBank=0;k.l_.returnBank=0;
+    k.l_.stage=128+2*k.l_.directBank;k.l_.stageBank=10*kRowBytes;
+    auto fill=[&](){
+        for(unsigned r=0;r<8;++r)for(unsigned j=0;j<kHidden;++j)
+            expert[r*kHidden+j]={narrow((int(j%13)-6)*.25f+r*.125f)};
+        std::memcpy(memory+k.l_.direct+k.l_.directBank,expert.data(),8*kRowBytes);
+    };
+    auto clean=[](){assert(flushed==stores.size());for(auto& row:tokens)for(bool token:row)assert(!token);};
+    Range range{0,10};k.tasks_=tasks.data();fill();
+    // Ten raw tasks cross the 8-descriptor tail and repeatedly reuse both
+    // pending output slots. Preserve all BF16 bits, including zero and NaN.
+    for(unsigned r=0;r<8;++r){expert[r*kHidden]={0x8000};expert[r*kHidden+1]={uint16_t(0x7fc1+r)};}
+    std::memcpy(memory+k.l_.direct+k.l_.directBank,expert.data(),8*kRowBytes);
+    for(unsigned i=0;i<10;++i){auto& t=tasks[i];t.count=1;t.inputs[0]={i%2?k.l_.direct+(i%8)*kRowBytes:i%8,1.f,unsigned(!(i%2))};t.destination=k.l_.stage+i*kRowBytes;}
+    k.ComputeRange(&range,false);clean();
+    for(unsigned i=0;i<10;++i)assert(!std::memcmp(memory+k.l_.stage+k.l_.stageBank+i*kRowBytes,expert.data()+(i%8)*kHidden,kRowBytes));
+    // Exact ordered FP32 mul/add, count zero, all ring tails and refill paths.
+    fill();const unsigned counts[10]={0,1,3,4,5,8,1,8,3,5};
+    for(unsigned i=0;i<10;++i){auto& t=tasks[i];t.count=counts[i];t.destination=i;
+        for(unsigned n=0;n<t.count;++n)t.inputs[n]={n%2?k.l_.direct+n*kRowBytes:n,float(n+1)/32.f,unsigned(!(n%2))};}
+    k.ComputeRange(&range,true);clean();
+    for(unsigned i=0;i<10;++i)for(unsigned j=0;j<kHidden;++j){float sum=0;
+        for(unsigned n=0;n<counts[i];++n){const float product=widen(expert[n*kHidden+j].value)*float(n+1)/32.f;sum=n?sum+product:product;}
+        assert(output[i*kHidden+j].value==narrow(sum));}
+    assert(metadata_reads==4 && remote_reads>0);
+    Range empty{0,0};k.ComputeRange(&empty,true);clean();assert(metadata_reads==4);
+}
+''')
+    binary=tmp_path/'pipeline'
+    subprocess.run([compiler,'-D__CCE_KT_TEST__','-std=c++17','-Wall','-Wextra','-Werror','-ffp-contract=off',
+                    '-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),str(source),'-o',str(binary)],
+                   check=True,capture_output=True,text=True)
+    subprocess.run([str(binary)],check=True,capture_output=True,text=True)
