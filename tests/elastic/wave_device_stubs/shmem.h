@@ -40,6 +40,26 @@ template<class T,int P,const aclshmemx_udma_op_config_t& C> void aclshmemx_udma_
     static_assert(C.cqe==1); auto& q=wave_stub::queue(peer);++q.sq_head;++q.cqe_cnt;
     wave_stub::covered[wave_stub::queue_index(peer)]=q.sq_head;++wave_stub::so;
 }
+// Action overload shape pinned to the active SDK; state/coverage only, no DMA.
+struct aclshmemx_submit_state_t {uint32_t pending_count=0,reserved=0;};
+struct aclshmemx_defer_t {aclshmemx_submit_state_t& state;explicit aclshmemx_defer_t(aclshmemx_submit_state_t& s):state(s){}};
+struct aclshmemx_submit_t {aclshmemx_submit_state_t& state;explicit aclshmemx_submit_t(aclshmemx_submit_state_t& s):state(s){}};
+namespace token_stub {inline unsigned deferred=0,submitted=0,marker_bytes=0,payload_bytes=0,last_qp=0;}
+template<class T,int P,const aclshmemx_udma_op_config_t& C>
+void aclshmemx_udma_qp_put_nbi(T*,T*,T*,uint32_t count,int peer,uint32_t qp,uint32_t,aclshmemx_defer_t action){
+ static_assert(C.cqe==0 && C.odr==ACLSHMEMX_UDMA_ODR_RO);
+ ++action.state.pending_count;++wave_stub::queue(peer).sq_head;
+ ++token_stub::deferred;token_stub::payload_bytes=count*sizeof(T);token_stub::last_qp=qp;
+}
+template<class T,int P,const aclshmemx_udma_op_config_t& C>
+void aclshmemx_udma_qp_put_nbi(T*,T*,T*,uint32_t count,int peer,uint32_t qp,uint32_t,aclshmemx_submit_t action){
+ static_assert(C.cqe==1);
+ if(action.state.pending_count && qp!=token_stub::last_qp)trap();
+ auto& q=wave_stub::queue(peer);++q.sq_head;++q.cqe_cnt;
+ wave_stub::covered[wave_stub::queue_index(peer)]=q.sq_head;
+ action.state.pending_count=0;++wave_stub::so;++token_stub::submitted;
+ token_stub::marker_bytes=count*sizeof(T);
+}
 template<class T,aclshmemi_udma_opcode_t O,class S,const aclshmemx_udma_op_config_t& C> void aclshmemi_udma_fill_sqe_base_ctx(S dst,uint8_t*,aclshmemi_ubmem_info_t*,uint32_t,const aclshmemi_udma_addr_ctx_t&){for(auto& w:dst->w)w=0;}
 inline void aclshmemi_udma_copy_wqe_from_ub_async(uint8_t*,AscendC::LocalTensor<uint8_t>&,uint32_t,uint32_t){}
 inline void aclshmemi_udma_wait_wqe_copy_from_ub(uint32_t){}
