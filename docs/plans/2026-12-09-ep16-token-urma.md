@@ -42,3 +42,15 @@ and performance screening must keep those two conclusions separate.
 The CPU schedule test covers numerical order and retained banks; the separate
 rank-skew lifecycle model covers five asynchronous epochs and delayed NIC source
 retirement. Neither replaces device visibility/replay evidence.
+
+
+## SDK action transport revision
+
+All Clos WQEs now use aclshmemx_udma_qp_put_nbi action overloads. Each
+ready token contributes a 7168B RO/CQE0 defer and a 32B SO/CQE1 submit
+on one fixed owner QP, sharing initialized submit state, UB scratch base and
+sync ID. The two-operation batch needs128B scratch; SDK owns SQ wrap and
+Doorbell. Payload sources and immutable epoch sources remain live until the
+owner's tail QP Quiet. No token scheduler or bank Credit changes accompany
+this transport comparison. Hardware compilation, exact replays and timing
+must establish SDK compatibility and benefit; no ns/WQE rate is assumed.
