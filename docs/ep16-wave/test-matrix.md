@@ -109,3 +109,19 @@ kernels; do not reuse an ABI3 wheel. Use BS256 and historical baseline data only
 Summary-publish timings include pipeline effects; predicted savings and a
 116.88us target are hypotheses until device runs establish them. WQE batch64 is
 outside this change: its existing builder has32 lanes.
+
+### Clock exchange v2 after P3
+
+P3 `f70dcf5` did not produce accepted latency: `.79` failed during initial
+HCCL initialization; `.81` rejected rank 8/9 held-out clock residuals with both
+20-second and 2-second calibration spans. These failures remain preserved.
+
+The clock exchange now timestamps sends before publication and receives after
+the matching uncached read completes. Transfer midpoints could exclude the true
+offset from the computed RTT uncertainty even with identical clocks. A CPU test
+executes the actual Publish/Poll bodies against such a causal transfer trace.
+Native capability v2 requires a matching wheel on all ranks. The model fit,
+75% valid-sample requirement, holdout validation and strict alignment gate are
+unchanged. Full native/AOT rebuilding and device validation are still required;
+the CPU regression does not prove that all prior calibration failures share this
+cause. Reuse the historical BS256 baseline and disclose its older clock version.
