@@ -3,9 +3,9 @@
 #include <deep_ep/impls/ep/ubx_combine_ep16_wave_transport.hpp>
 
 namespace deep_ep::ep16_wave {
-// Controlled Ready-path experiments. Defaults retain the original shared slot.
+// Ready fanout: sixteen independent slots; the publish-completion fence stays disabled.
 #ifndef DEEPEP_WAVE_READY_REPLICAS
-#define DEEPEP_WAVE_READY_REPLICAS 1
+#define DEEPEP_WAVE_READY_REPLICAS 16
 #endif
 #ifndef DEEPEP_WAVE_READY_PUBLISH_FENCE
 #define DEEPEP_WAVE_READY_PUBLISH_FENCE 0

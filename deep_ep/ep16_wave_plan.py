@@ -66,7 +66,10 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
     """
     if stride not in (7168,8192) or relay_dtype != 'bf16':
         raise ValueError('supported layout: stride 7168/8192, BF16 relay only')
-    if topology not in _NAMES or capacity not in (128,256,512) or wave_tokens not in ((32,64,128,256) if topology=='direct' else (32,64)):
+    supported_waves = (32,64,128,256) if topology=='direct' else (32,64)
+    if topology=='4x4':
+        supported_waves = (16,32,64)
+    if topology not in _NAMES or capacity not in (128,256,512) or wave_tokens not in supported_waves:
         raise ValueError('unsupported topology/capacity/wave')
     if fm not in ('urma','mem') or clos not in ('urma','mem','mem_ub'):
         raise ValueError('unsupported transport')
@@ -77,6 +80,8 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
     bs = len(expert_ranks[0])
     if not 0 < bs <= capacity or any(len(rows) != bs for rows in expert_ranks):
         raise ValueError('invalid batch shape')
+    if (bs+wave_tokens-1)//wave_tokens > 16 or (wave_tokens==16 and bs!=256):
+        raise ValueError('w16 is a BS256-only experiment; at most sixteen waves')
     if any(len(rows) != bs for rows in original_weights):
         raise ValueError('weight batch shape mismatch')
     for s in range(16):

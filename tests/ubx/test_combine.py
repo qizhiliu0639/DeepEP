@@ -20,9 +20,10 @@ __test__ = False
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--eager-profile", action="store_true", required=True, help="Eager-only profiler; Graph disabled")
     result.add_argument("--combine-version", choices=["baseline", "direct", "4x4", "reduce8", "pairfold"], default="baseline")
     result.add_argument("--wave-fm", choices=["urma", "mem"], default="urma")
-    result.add_argument("--wave-tokens", type=int, choices=[32, 64, 128, 256], default=32)
+    result.add_argument("--wave-tokens", type=int, choices=[16, 32, 64, 128, 256], default=32)
     result.add_argument("--wave-clos-owners", type=int, choices=[3, 6, 8], help="Topology-dependent compact11 owner budget")
     result.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 32, 48, 64, 256])
     result.add_argument("--hidden", type=int, default=3584)
@@ -77,7 +78,7 @@ def rank_mean_report(gathered, tail):
                 first_iteration=len(iterations) - len(selected) + 1, iterations_us=iterations)
 
 
-def graph_kernel_durations(reference, directory, iterations, entry="combine_put_jit"):
+def combine_kernel_durations(reference, directory, iterations, entry="combine_put_jit"):
     rows = reference.profiler_kernel_records(directory, ("clock_wait_table", entry))
     if [row["entry"] for row in rows] != ["clock_wait_table", entry] * iterations:
         raise ValueError("Expected one device wait and one PUT Combine per measured iteration")
@@ -121,55 +122,35 @@ def check_put_destinations(entries, types, destinations, rank, world, bs, capaci
             row += 1
 
 
-def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, directory, wave=None):
+def benchmark_eager(buffer, expert, handle, expected, args, reference, rank, directory, wave=None):
     import torch
     import torch.distributed as dist
     import torch_npu
 
     stream = buffer.get_comm_stream()
+    tolerance = dict(rtol=0, atol=0) if handle.world_size == 16 else dict(rtol=0.01, atol=0.03125)
 
     def boundary():
         torch.npu.synchronize()
         dist.barrier()
-
-    tolerance = dict(rtol=0, atol=0) if handle.world_size == 16 else dict(rtol=0.01, atol=0.03125)
 
     def invoke():
         if wave is not None:
             return wave.invoke()
         return buffer.combine(expert, handle, allocate_on_comm_stream=True, async_with_compute_stream=True)
 
-    # Compile and upload immutable tiling outside capture. Keep all captured
-    # resources (including completion events and the borrowed output) alive.
     boundary()
     with torch.npu.stream(stream):
-        eager, _, done = invoke()
-        if done is not None:
-            done.current_stream_wait(release_handle=True)
-    boundary()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph, stream=stream):
-        output, _, captured_event = invoke()
-    reference.agree_check(lambda: torch.testing.assert_close(eager.cpu(), expected, **tolerance), args, rank)
-    # Change actual expert values across both inbox banks. Every rank finishes
-    # the preceding replay before any rank reuses its symmetric workspace.
-    for sign in (-1, 1, -1, 1):
-        boundary()
-        with torch.npu.stream(stream):
-            expert.neg_()
-            graph.replay()
-        stream.synchronize()
-        reference.agree_check(lambda: torch.testing.assert_close(output.cpu(), expected * sign,
-                              **tolerance), args, rank)
-    if args.check_only:
-        return None
-    state = reference.clock_alignment_state(buffer)
-    native, session = state["native"], state["runtime"].native
+        eager = invoke()
+    stream.synchronize()
+    reference.agree_check(lambda: torch.testing.assert_close(eager[0].cpu(), expected, **tolerance), args, rank)
     for _ in range(args.warmup):
         boundary()
         with torch.npu.stream(stream):
-            graph.replay()
-    boundary()
+            invoke()
+        stream.synchronize()
+    state = reference.clock_alignment_state(buffer)
+    native, session = state["native"], state["runtime"].native
     words, stride = reference.clock_wait_table_contract(native)
     cores = native.low_latency_core_config()["active_aiv"]
     table = torch.zeros(args.iters, dtype=torch.int64, device=expert.device)
@@ -180,23 +161,14 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         native.low_latency_clock_wait_table(session, table, args.iters, index, records, batch, True,
                                             stream.npu_stream)
 
-    # Compile the wait kernel before graph capture. The deadline table has a
-    # fixed address and is populated only after all ranks have captured.
     boundary()
     clock_wait(0)
     stream.synchronize()
     records.fill_(-1)
-    boundary()
-    measured = torch.npu.NPUGraph()
-    captured = []
-    with torch.npu.graph(measured, stream=stream):
-        for i in range(args.iters):
-            clock_wait(i)
-            captured.append(invoke())
-    boundary()
     model, _, _ = reference.calibrate_clock_model(state, args, "combine")
     record = torch.empty(1, dtype=torch.int64, device=expert.device)
     target = torch.empty_like(record)
+    captured = []
     with torch_npu.profiler.profile(
         activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
         on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(directory)),
@@ -215,7 +187,9 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
                      for i in range(args.iters)]
         with torch.npu.stream(stream):
             table.copy_(torch.tensor(deadlines, dtype=torch.int64))
-            measured.replay()
+            for i in range(args.iters):
+                clock_wait(i)
+                captured.append(invoke())
         stream.synchronize()
 
     samples, windows = [], []
@@ -244,8 +218,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         checks = range(args.iters) if local_hierarchy else (0, args.iters - 1)
         for index in checks:
             torch.testing.assert_close(captured[index][0].cpu(), expected, **tolerance)
-        samples.extend(graph_kernel_durations(reference, directory, args.iters,
-                       "ep16_wave" if wave is not None else "combine_put_jit"))
+        samples.extend(combine_kernel_durations(reference, directory, args.iters, entry="ep16_wave" if wave is not None else "combine_put_jit"))
 
     reference.agree_check(read_samples, args, rank)
     peers = reference.host_gather(args, windows, "combine.clock.windows")
@@ -262,7 +235,6 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
     if args.require_clock_alignment and args.clock_quality != "aligned":
         raise RuntimeError("Clock alignment is unverified; performance samples are not accepted")
     return samples
-
 
 def reference_output(torch, reference, tokens, rank, hidden, experts, w):
     # Independent of emitted words, inbox ordinals and the device owner table.
@@ -307,7 +279,7 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         tails = [times[-args.perf_tail:] for times in gathered]
         means = [statistics.mean(times) for times in tails]
         slow_p99 = max(sorted(times)[max(0, math.ceil(.99 * len(times))-1)] for times in tails)
-        row = dict(combine_version=args.combine_version,
+        row = dict(execution_mode="eager", combine_version=args.combine_version,
                    wave_fm=args.wave_fm if args.combine_version!="baseline" else None,
                    wave_tokens=args.wave_tokens if args.combine_version!="baseline" else None,
                    wave_clos_owners=args.wave_clos_owners if args.combine_version!="baseline" else None,
@@ -330,6 +302,8 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.check_only:
+        raise ValueError("This harness is eager profiling only")
     if args.warmup < 0 or min(args.iters, args.perf_tail, args.clock_lead_us, args.clock_interval_us) < 1:
         raise ValueError("Invalid warmup/iteration count")
     wave_mode = args.combine_version != "baseline"
@@ -409,7 +383,7 @@ def main(argv=None):
     if rank == 0:
         print(
             f"V2 UBX Combine EP={world} BS={args.tokens} warmup={args.warmup} iters={args.iters} "
-            f"timer={args.timer} gate=device-clock graph=ACLGraph "
+            f"timer={args.timer} gate=device-clock graph=off "
             f"stats=per-iteration-rank-mean tail={args.perf_tail}",
             flush=True,
         )
@@ -478,7 +452,7 @@ def main(argv=None):
                 expected = reference.expected_combine(routes, rank, args.hidden, dtype)
             torch.npu.synchronize()
 
-            samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
+            samples = benchmark_eager(buffer, expert, handle, expected, args, reference, rank,
                                       rank_dir / f"bs-{bs}-profile", wave=wave)
             if wave is not None:
                 actual = wave.output.detach().cpu().float().reshape(-1)
