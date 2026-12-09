@@ -85,7 +85,7 @@ private:
     __aicore__ void ProgressReady() {
         for (uint32_t stage=0;stage<kStages;++stage) {
             auto& wave=readyWaves_[stage];
-            if (c_->incomingCount[stage]<=1) { wave=waves_; continue; }
+            if (!c_->incomingCount[stage]) { wave=waves_; continue; }
             if (wave<waves_ && ScanIncoming(stage,wave)) {
                 PublishEpoch(base_+l_.WaveReady(bank_,stage,wave));
                 ++wave;
@@ -99,10 +99,6 @@ private:
     }
     __aicore__ bool IncomingReady(uint32_t stage,uint32_t wave) {
         if (!c_->incomingCount[stage]) return true;
-        if (c_->incomingCount[stage]==1) {
-            const auto* p=incoming_+(stage ? c_->incomingCount[0] : 0);
-            return Ready(marker_,base_+l_.Wave(bank_,stage,p->peer,p->lane,wave),epoch_);
-        }
         if (core_==c_->sendCores) return wave<readyWaves_[stage];
         return Ready(marker_,base_+l_.WaveReady(bank_,stage,wave),epoch_);
     }

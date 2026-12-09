@@ -135,15 +135,16 @@ int main() {
     assert(wide_reads==wide);  // followers use 32B reads, never 4/7KiB snapshots
     k.epoch_=9;
     assert(!k.IncomingReady(1,0) && !k.PartialReady(0));
-    // A single incoming Link bypasses even a newer coordinator summary.
+    // Single-Link stages retain the coordinator ordering path.
     config.incomingCount[1]=1;config.topology=uint32_t(Topology::Direct);
-    set(k.l_.WaveReady(1,1,0),100);
-    set(k.l_.Wave(1,1,4,1,0),7);
+    set(k.l_.WaveReady(1,1,0),7);
+    set(k.l_.Wave(1,1,4,1,0),9);
     wide=wide_reads;assert(!k.IncomingReady(1,0));
-    set(k.l_.Wave(1,1,4,1,0),9);assert(k.IncomingReady(1,0));
     assert(wide_reads==wide);
+    for(unsigned i=0;i<4;++i) k.epochMarker_.SetValue(i,9);
     k.core_=9;k.readyWaves_[1]=0;k.ProgressReady();
-    assert(k.readyWaves_[1]==1 && wide_reads==wide);
+    assert(k.readyWaves_[1]==1 && wide_reads>wide);
+    k.core_=3;assert(k.IncomingReady(1,0));
 }
 ''')
     binary=tmp_path/'ready'
