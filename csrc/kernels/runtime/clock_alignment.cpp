@@ -23,11 +23,6 @@ __aicore__ inline uint64_t Clock()
     return static_cast<uint64_t>(AscendC::GetSystemCycle());
 }
 
-__aicore__ inline uint64_t Midpoint(uint64_t first, uint64_t last)
-{
-    return first + (last - first) / 2U;
-}
-
 __aicore__ inline bool Difference(uint64_t lhs, uint64_t rhs, int64_t* result)
 {
     constexpr uint64_t kMax = uint64_t(0x7fffffffffffffffULL);
@@ -84,6 +79,8 @@ __aicore__ inline uint64_t Publish(const comm::TransportView& args, uint32_t pee
                                    __ubuf__ Protocol* protocol, __ubuf__ uint8_t* scratch)
 {
     comm::Check(args, peer, offset, sizeof(Protocol));
+    // Timestamp before publication: the peer may observe a write before
+    // our completion fence returns. A transfer midpoint is not a send bound.
     const uint64_t begin = Clock();
     if (args.remote_write(peer)) {
         // Calibration is isolated from Dispatch. QP0 owns the first 64B of its
@@ -95,14 +92,13 @@ __aicore__ inline uint64_t Publish(const comm::TransportView& args, uint32_t pee
         const uint64_t postedBegin = Clock();
         comm::Put(args, peer, comm::RemoteAddress(args, peer, offset),
                          stage, sizeof(Protocol), scratch, 7U);
-        const uint64_t postedEnd = Clock();
         comm::Quiet(peer, scratch, 7U);
-        return Midpoint(postedBegin, postedEnd);
+        return postedBegin;
     }
     asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(comm::Address(args, peer, offset)), reinterpret_cast<__ubuf__ uint8_t*>(protocol), 1U, sizeof(Protocol), asc_store_l2_cache_mode::NOTALLOC_CLEAN, sizeof(Protocol) + 0U, math::align<uint32_t>(sizeof(Protocol), 32U) + 0U);
     asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    return Midpoint(begin, Clock());
+    return begin;
 }
 
 __aicore__ inline bool Poll(const comm::TransportView& args, uint64_t offset, uint64_t magic,
@@ -112,14 +108,14 @@ __aicore__ inline bool Poll(const comm::TransportView& args, uint64_t offset, ui
     const uint64_t begin = Clock();
     auto* local = args.local_ptr() + offset;
     while (true) {
-        const uint64_t readBegin = Clock();
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(snapshot), reinterpret_cast<__gm__ uint8_t*>(local), 1U, sizeof(Protocol), 0U, 0U, false, asc_load_l2_cache_mode::NOTALLOC_CLEAN, sizeof(Protocol) + 0U, math::align<uint32_t>(sizeof(Protocol), 32U) + 0U);
         asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
         asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
         const uint64_t readEnd = Clock();
         if (snapshot->magic == magic && snapshot->sequence == sequence &&
             snapshot->state == uint64_t(state)) {
-            if (matched) *matched = Midpoint(readBegin, readEnd);
+            // Timestamp after observation, enclosing transfer uncertainty in RTT.
+            if (matched) *matched = readEnd;
             return true;
         }
         if (timeout_cycles && Clock() - begin >= timeout_cycles) return false;
