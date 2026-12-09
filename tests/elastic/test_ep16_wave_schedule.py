@@ -14,6 +14,11 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
     waves=(configs[0][4]+configs[0][6]-1)//configs[0][6]
     signals=set(); partial_done=set(); final_done=set(); sent=set(); published=set()
     raw_writers=set(); outputs={}
+    ready_cursor=[[0,0] for _ in range(16)]; partial_cursor=[0]*16
+    def summary(rank,kind,stage,wave):
+        return memory[rank].get((((epoch-1)&1),kind,stage,wave),0)>=epoch
+    def mark_summary(rank,kind,stage,wave):
+        memory[rank][(((epoch-1)&1),kind,stage,wave)]=epoch
     def entries(rank,core,stage,wave,kind):
         p=plans[rank]
         data,ranges,size=(p.sends,p.send_ranges,32) if kind=='send' else (p.tasks,p.task_ranges,160)
@@ -65,7 +70,8 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
             if core<nsend:
                 for stage in (1,0):
                     key=(rank,core,stage,wave)
-                    if key in sent or (stage==1 and not partial_join(rank,wave)):
+                    has_second=any(owner==core for _,_,owner,_ in links(rank,1,True))
+                    if key in sent or (stage==1 and has_second and not summary(rank,'partial',0,wave)):
                         continue
                     for data in entries(rank,core,stage,wave,'send'):
                         dest,src,peer,isstage,lane,_=struct.unpack('<QQIIII',data)
@@ -73,21 +79,34 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
                     publish(rank,core,stage,wave)
                     sent.add(key); progress=True
             else:
+                if core==nsend:
+                    # The same actor computes and aggregates; delaying it must
+                    # never create a wait on its own unpublished partial row.
+                    for stage in (0,1):
+                        cursor=ready_cursor[rank][stage]
+                        if cursor<waves and ready(rank,stage,cursor):
+                            mark_summary(rank,'incoming',stage,cursor)
+                            ready_cursor[rank][stage]+=1;progress=True
+                    cursor=partial_cursor[rank]
+                    if configs[rank][1]!=0 and cursor<waves and partial_join(rank,cursor):
+                        mark_summary(rank,'partial',0,cursor)
+                        partial_cursor[rank]+=1;progress=True
                 key=(rank,core,wave)
-                if key not in partial_done and ready(rank,0,wave):
+                if key not in partial_done and summary(rank,'incoming',0,wave):
                     for data in entries(rank,core,0,wave,'task'): task(rank,data,False)
                     partial_done.add(key); progress=True
                 # Sole MEM_UB publisher must observe ALL partial writers.
-                if core==nsend and (rank,wave) not in published and partial_join(rank,wave):
+                if core==nsend and (rank,wave) not in published and summary(rank,'partial',0,wave):
                     publish(rank,core,1,wave)
                     published.add((rank,wave)); progress=True
-                if key not in final_done and ready(rank,0,wave) and ready(rank,1,wave):
+                if key not in final_done and key in partial_done and summary(rank,'incoming',1,wave):
                     for data in entries(rank,core,1,wave,'task'): task(rank,data,True)
                     final_done.add(key); progress=True
         rounds+=1
         expected_final=sum((56-cfg[8])*waves for cfg in configs)
         expected_send=sum(cfg[8]*2*waves for cfg in configs)
-        remaining=len(final_done)!=expected_final or len(sent)!=expected_send or len(partial_done)!=expected_final
+        remaining=(len(final_done)!=expected_final or len(sent)!=expected_send or len(partial_done)!=expected_final
+                   or any(cfg[1]!=0 and partial_cursor[r]!=waves for r,cfg in enumerate(configs)))
         if remaining and not progress: raise AssertionError('production-plan deadlock')
         if rounds>100: raise AssertionError('unbounded progress')
     for rank in range(16):
@@ -122,6 +141,18 @@ class ScheduleTests(unittest.TestCase):
                     outputs,memory,rounds=schedule(plans,expert,epoch,memory,epoch)
                     for (s,t),vs in values.items():
                         self.assertEqual(outputs[s,t],oracle(topology,s,r[s][t],vs,w[s][t]))
+
+    def test_direct_large_waves_and_stale_summary_replay(self):
+        for wave_tokens in (128,256):
+            memory=None
+            for epoch in range(1,5):
+                r,w,rows,expert,values=fixture(257,seed=100+epoch)
+                plans=m.prepare('direct',r,w,rows,capacity=512,wave_tokens=wave_tokens,clos_owners=8)
+                outputs,memory,_=schedule(plans,expert,epoch,memory,epoch)
+                for (source,token),vs in values.items():
+                    self.assertEqual(outputs[source,token],oracle('direct',source,r[source][token],vs,w[source][token]))
+        with self.assertRaises(ValueError):
+            m.prepare('4x4',r,w,rows,wave_tokens=128)
 
     def test_memub_any_owner(self):
         r,w,rows,expert,values=fixture(128,seed=21)

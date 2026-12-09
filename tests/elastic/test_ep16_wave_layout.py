@@ -74,13 +74,23 @@ int main() {
             assert(address>=l.control+512*1024 && address+128<=l.control+kMiB);
             assert(used.insert(address).second);
         }
+        for (unsigned wave=0;wave<16;++wave) {
+            for (unsigned stage=0;stage<2;++stage) {
+                auto address=l.WaveReady(bank,stage,wave);
+                assert(address>=l.control+kMiB+192*1024 && address+128<=l.control+kMiB+200*1024);
+                assert(used.insert(address).second);
+            }
+            auto address=l.PartialWaveReady(bank,wave);
+            assert(address>=l.control+kMiB+200*1024 && address+128<=l.control+kMiB+204*1024);
+            assert(used.insert(address).second);
+        }
         for (unsigned core=0;core<56;++core) {
             const auto address=l.ConsumerDone(bank,core);
             assert(address==l.ConsumerDone(bank,0)+core*128);
             assert(used.insert(address).second);
         }
     }
-    assert(used.size()==2048+1792+112);
+    assert(used.size()==2048+1792+112+96);
 }
 ''')
     root=Path(__file__).resolve().parents[2]

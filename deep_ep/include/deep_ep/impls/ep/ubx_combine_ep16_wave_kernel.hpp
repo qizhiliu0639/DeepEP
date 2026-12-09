@@ -3,11 +3,16 @@
 #include <deep_ep/impls/ep/ubx_combine_ep16_wave_transport.hpp>
 
 namespace deep_ep::ep16_wave {
-constexpr uint32_t kKernelUbBytes=112*1024, kInputSlots=4, kOutputSlots=2, kTaskBatch=8;
+constexpr uint32_t kKernelUbBytes=192*1024, kInputSlots=4, kOutputSlots=2;
 constexpr uint32_t kCastUb=kInputSlots*kRowBytes, kProductUb=kCastUb+kHidden*sizeof(float),
                    kSumUb=kProductUb+kHidden*sizeof(float), kOutputUb=kSumUb+kHidden*sizeof(float),
-                   kStatusUb=kOutputUb+kOutputSlots*kRowBytes, kTaskUb=92*1024;
-static_assert(kStatusUb+kCores*kLine<=kTaskUb && kTaskUb+kTaskBatch*sizeof(Task)<=108*1024);
+                   kStatusUb=kOutputUb+kOutputSlots*kRowBytes, kTaskUb=128*1024,
+                   kDescriptorBytes=kKernelUbBytes-kTaskUb, kTaskBatch=kDescriptorBytes/sizeof(Task),
+                   kSendBatch=kDescriptorBytes/sizeof(Send), kConfigUb=112*1024,
+                   kIncomingUb=113*1024, kOutgoingUb=114*1024, kRangesUb=115*1024;
+static_assert(kStatusUb+kCores*kLine<=108*1024);
+static_assert(kConfigUb+sizeof(Config)<=kIncomingUb && kOutgoingUb+64*sizeof(Link)<=kRangesUb);
+static_assert(kRangesUb+2*kMaxWaves*sizeof(Range)<=kTaskUb);
 // Bank-0 offsets in a plan are translated against immutable capacity-based
 // regions. The control plane rejects offsets outside these payload regions.
 __aicore__ inline uint64_t BankOffset(const Layout& l,uint64_t off,uint32_t bank) {
@@ -25,23 +30,28 @@ public:
                         __gm__ const Task* tasks,__gm__ const Range* sendRanges,
                         __gm__ const Range* taskRanges,__gm__ const Link* incoming,
                         __gm__ const Link* outgoing) {
-        c_=config; base_=base; expert_=expert; output_=output;
-        sends_=sends; tasks_=tasks; sendRanges_=sendRanges; taskRanges_=taskRanges;
-        incoming_=incoming; outgoing_=outgoing; core_=GetBlockIdx();
-        l_=Layout(static_cast<Topology>(c_->topology),c_->capacity,c_->stride,c_->fixedOwner!=0);
-        if (c_->abi!=kAbi || core_>=56 || c_->bs>c_->capacity) { trap(); return; }
+        base_=base; expert_=expert; output_=output;
+        sends_=sends; tasks_=tasks; core_=GetBlockIdx();
         pipe_.InitBuffer(buffer_,kKernelUbBytes);
         ub_=buffer_.Get<uint8_t>(); marker_=ub_[108*1024].ReinterpretCast<uint64_t>();
-        descriptor_=ub_[109*1024];
-        // Per-core status and Task cache are separate from all pipeline slots.
         status_=ub_[kStatusUb].ReinterpretCast<uint64_t>();
-        taskDescriptor_=ub_[kTaskUb];
+        descriptor_=ub_[kTaskUb]; taskDescriptor_=descriptor_;
+        Read(ub_[kConfigUb],reinterpret_cast<uint64_t>(config),sizeof(Config),false);
+        c_=reinterpret_cast<__ubuf__ const Config*>(ub_[kConfigUb].GetPhyAddr());
+        l_=Layout(static_cast<Topology>(c_->topology),c_->capacity,c_->stride,c_->fixedOwner!=0);
+        if (c_->abi!=kAbi || core_>=kCores || c_->bs>c_->capacity) { trap(); return; }
+        incoming_=CacheLinks(incoming,c_->incomingCount[0]+c_->incomingCount[1],kIncomingUb);
+        outgoing_=CacheLinks(outgoing,c_->outgoingCount[0]+c_->outgoingCount[1],kOutgoingUb);
+        const auto* ranges=(core_<c_->sendCores ? sendRanges : taskRanges)+RangeIndex(core_,0,0);
+        Read(ub_[kRangesUb],reinterpret_cast<uint64_t>(ranges),2*kMaxWaves*sizeof(Range),false);
+        ranges_=reinterpret_cast<__ubuf__ const Range*>(ub_[kRangesUb].GetPhyAddr());
         Read(marker_,base_+l_.Epoch(core_),32);
         epoch_=marker_.GetValue(0)+1;
         if (!epoch_) { trap(); return; }
         bank_=Bank(epoch_); waves_=(c_->bs+c_->waveTokens-1)/c_->waveTokens;
         Marker(marker_,base_+l_.Epoch(core_),epoch_);
         Marker(marker_,base_+l_.EpochSource(core_),epoch_);
+        CacheDescriptors();
         if (core_<c_->sendCores) SendLoop(); else ReduceLoop();
         if (core_==0) {
             while (!ReducersReady(base_+l_.ConsumerDone(bank_,0))) {}
@@ -57,7 +67,7 @@ public:
         }
     }
 private:
-    __aicore__ bool IncomingReady(uint32_t stage,uint32_t wave) {
+    __aicore__ bool ScanIncoming(uint32_t stage,uint32_t wave) {
         if (!c_->incomingCount[stage]) return true;
         Read(status_,base_+l_.Wave(bank_,stage,0,0,wave),kRanks*kOwnerLanes*kLine);
         const uint32_t begin=stage ? c_->incomingCount[0] : 0;
@@ -73,8 +83,79 @@ private:
             if (status_.GetValue(r*kLine/sizeof(uint64_t))<epoch_) return false;
         return true;
     }
+    // A single reducer scans the wide tables. It never blocks on a join:
+    // its own partial computation may be the work that makes that join ready.
+    __aicore__ void ProgressReady() {
+        for (uint32_t stage=0;stage<kStages;++stage) {
+            auto& wave=readyWaves_[stage];
+            if (wave<waves_ && ScanIncoming(stage,wave)) {
+                Marker(marker_,base_+l_.WaveReady(bank_,stage,wave),epoch_);
+                ++wave;
+            }
+        }
+        if (c_->topology!=uint32_t(Topology::Direct) && partialWaves_<waves_ &&
+            ReducersReady(base_+l_.PartialDone(bank_,0,partialWaves_))) {
+            Marker(marker_,base_+l_.PartialWaveReady(bank_,partialWaves_),epoch_);
+            ++partialWaves_;
+        }
+    }
+    __aicore__ bool IncomingReady(uint32_t stage,uint32_t wave) {
+        if (core_==c_->sendCores) return wave<readyWaves_[stage];
+        return Ready(marker_,base_+l_.WaveReady(bank_,stage,wave),epoch_);
+    }
     __aicore__ bool PartialReady(uint32_t wave) {
-        return ReducersReady(base_+l_.PartialDone(bank_,0,wave));
+        if (core_==c_->sendCores) return wave<partialWaves_;
+        return Ready(marker_,base_+l_.PartialWaveReady(bank_,wave),epoch_);
+    }
+    __aicore__ __ubuf__ const Link* CacheLinks(__gm__ const Link* source,uint32_t count,uint32_t offset) {
+        auto buffer=ub_[offset];
+        // Link is 16B; DataCopy requires 32B units. Read a possible final Link
+        // with four scalar loads once at startup, without reading past GM.
+        if (count>=2) Read(buffer,reinterpret_cast<uint64_t>(source),(count/2)*32,false);
+        if (count&1) {
+            auto tail=buffer[(count-1)*sizeof(Link)].ReinterpretCast<uint32_t>();
+            tail.SetValue(0,source[count-1].peer); tail.SetValue(1,source[count-1].lane);
+            tail.SetValue(2,source[count-1].owner); tail.SetValue(3,source[count-1].transport);
+        }
+        return reinterpret_cast<__ubuf__ const Link*>(buffer.GetPhyAddr());
+    }
+    __aicore__ void NormalizeSends(__ubuf__ Send* entries,uint32_t count) {
+        for (uint32_t i=0;i<count;++i) {
+            auto& s=entries[i];
+            s.source=s.sourceIsStage ? base_+BankOffset(l_,s.source,bank_) : expert_+s.source*kRowBytes;
+            s.destination=BankOffset(l_,s.destination,bank_);
+        }
+    }
+    __aicore__ void NormalizeTasks(__ubuf__ Task* entries,uint32_t count,bool final) {
+        for (uint32_t i=0;i<count;++i) {
+            auto& t=entries[i];
+            for (uint32_t k=0;k<t.count;++k) {
+                auto& in=t.inputs[k];
+                in.address=in.local ? expert_+in.address*kRowBytes : base_+BankOffset(l_,in.address,bank_);
+            }
+            if (final) t.destination=output_+t.destination*kRowBytes;
+            else {
+                const uint64_t offset=BankOffset(l_,t.destination,bank_);
+                t.destination=t.remote ? Remote(base_,t.peer,offset) : base_+offset;
+            }
+        }
+    }
+    __aicore__ void CacheDescriptors() {
+        descriptorBegin_=ranges_[0].begin;
+        const auto& last=ranges_[2*kMaxWaves-1];
+        const uint32_t count=last.begin+last.count-descriptorBegin_;
+        const bool sender=core_<c_->sendCores;
+        descriptorsCached_=count<=(sender ? kSendBatch : kTaskBatch);
+        if (!count || !descriptorsCached_) return;
+        if (sender) {
+            Read(descriptor_,reinterpret_cast<uint64_t>(sends_+descriptorBegin_),count*sizeof(Send),false);
+            NormalizeSends(reinterpret_cast<__ubuf__ Send*>(descriptor_.GetPhyAddr()),count);
+        } else {
+            Read(taskDescriptor_,reinterpret_cast<uint64_t>(tasks_+descriptorBegin_),count*sizeof(Task),false);
+            auto* entries=reinterpret_cast<__ubuf__ Task*>(taskDescriptor_.GetPhyAddr());
+            const uint32_t split=ranges_[kMaxWaves].begin-descriptorBegin_;
+            NormalizeTasks(entries,split,false); NormalizeTasks(entries+split,count-split,true);
+        }
     }
     __aicore__ void Acquire(uint32_t peer) {
         const auto required=CreditThreshold(epoch_);
@@ -82,22 +163,20 @@ private:
     }
     __aicore__ void SendWave(uint32_t stage,uint32_t wave,bool urma,
                            UrmaBatch& u,MemStream& m) {
-        const auto* range=sendRanges_+RangeIndex(core_,stage,wave);
-        // The 1KiB descriptor cache is separate from payload/WQE buffers and
-        // marker scratch. Each Send is 32B, including the final short batch.
-        constexpr uint32_t batchSize=32;
-        static_assert(batchSize*sizeof(Send)==1024);
+        const auto* range=ranges_+stage*kMaxWaves+wave;
         auto* cached=reinterpret_cast<__ubuf__ Send*>(descriptor_.GetPhyAddr());
-        for (uint32_t first=0;first<range->count;first+=batchSize) {
+        for (uint32_t first=0;first<range->count;first+=kSendBatch) {
             const uint32_t remaining=range->count-first;
-            const uint32_t count=remaining<batchSize ? remaining : batchSize;
-            Read(descriptor_,reinterpret_cast<uint64_t>(sends_+range->begin+first),count*sizeof(Send));
+            const uint32_t count=remaining<kSendBatch ? remaining : kSendBatch;
+            auto* entries=cached+(descriptorsCached_ ? range->begin+first-descriptorBegin_ : 0);
+            if (!descriptorsCached_) {
+                Read(descriptor_,reinterpret_cast<uint64_t>(sends_+range->begin+first),count*sizeof(Send),false);
+                NormalizeSends(entries,count);
+            }
             for (uint32_t i=0;i<count;++i) {
-                const auto* s=cached+i;
-                const auto source=s->sourceIsStage ? base_+BankOffset(l_,s->source,bank_) : expert_+s->source*kRowBytes;
-                const auto destination=BankOffset(l_,s->destination,bank_);
-                if (urma) u.EnqueuePut(s->peer,destination,source,kRowBytes);
-                else m.EnqueuePut(s->peer,destination,source,kRowBytes);
+                const auto* s=entries+i;
+                if (urma) u.EnqueuePut(s->peer,s->destination,s->source,kRowBytes);
+                else m.EnqueuePut(s->peer,s->destination,s->source,kRowBytes,!s->sourceIsStage);
             }
         }
         const uint32_t begin=stage ? c_->outgoingCount[0] : 0;
@@ -129,21 +208,24 @@ private:
         if (urma) u.QuietAll(); else m.QuietAll();
     }
     __aicore__ void CopyInput(LocalTensor<bfloat16_t> buffer,__ubuf__ const Input* in) {
-        const uint64_t source=in->local ? expert_+in->address*kRowBytes :
-            base_+BankOffset(l_,in->address,bank_);
+        const uint64_t source=in->address;
         // Remote DMA can bypass L2. Only local, immutable expert rows use the
         // normal policy; the epoch-protected inbox must stay uncached.
         DataCopy(buffer,Gm<bfloat16_t>(source,!in->local),kHidden);
     }
     __aicore__ void Prefetch(__ubuf__ const Task* task,uint32_t k) {
         const auto lane=static_cast<event_t>(k%kInputSlots);
+        if (k>=kInputSlots) WaitFlag<HardEvent::V_MTE2>(lane);
         CopyInput(ub_[uint32_t(lane)*kRowBytes].ReinterpretCast<bfloat16_t>(),task->inputs+k);
         SetFlag<HardEvent::MTE2_V>(lane);
     }
     __aicore__ void Compute(__ubuf__ const Task* t,bool final,uint32_t ordinal) {
-        // Tokens 2/3 are distinct from Marker/Read's scalar completion token 0.
+        // Both consumers wait on the previous store: Vector may overwrite a
+        // weighted output, while MTE2 may overwrite a raw passthrough output.
+        // These waits do not block Scalar while it prepares other metadata.
         const auto completion=static_cast<event_t>(2+ordinal%kOutputSlots);
-        WaitFlag<HardEvent::MTE3_S>(completion);
+        WaitFlag<HardEvent::MTE3_V>(completion);
+        WaitFlag<HardEvent::MTE3_MTE2>(completion);
         auto cast=ub_[kCastUb].ReinterpretCast<float>();
         auto product=ub_[kProductUb].ReinterpretCast<float>();
         auto sum=ub_[kSumUb].ReinterpretCast<float>();
@@ -162,39 +244,53 @@ private:
                 auto input=ub_[uint32_t(lane)*kRowBytes].ReinterpretCast<bfloat16_t>();
                 WaitFlag<HardEvent::MTE2_V>(lane);
                 Cast(cast,input,RoundMode::CAST_NONE,kHidden); PipeBarrier<PIPE_V>();
+                // Cast is the last reader of this input slot. Its refill need
+                // not wait for the subsequent FP32 multiply/add operations.
+                SetFlag<HardEvent::V_MTE2>(lane);
                 // Keep the scalar local and the separate multiply/add tree.
                 const float weight=t->inputs[k].weight;
                 if (k==0) Muls(sum,cast,weight,kHidden);
                 else { Muls(product,cast,weight,kHidden); PipeBarrier<PIPE_V>(); Add(sum,sum,product,kHidden); }
-                Fence<HardEvent::V_MTE2>(lane);
                 if (k+kInputSlots<t->count) Prefetch(t,k+kInputSlots);
             }
+            for (uint32_t lane=0;lane<ahead;++lane)
+                WaitFlag<HardEvent::V_MTE2>(static_cast<event_t>(lane));
             PipeBarrier<PIPE_V>(); Cast(out,sum,RoundMode::CAST_RINT,kHidden);
             Fence<HardEvent::V_MTE3>();
         }
-        uint64_t destination;
-        if (final) destination=output_+t->destination*kRowBytes;
-        else {
-            const uint64_t off=BankOffset(l_,t->destination,bank_);
-            destination=t->remote ? Remote(base_,t->peer,off) : base_+off;
-        }
-        Store(out.template ReinterpretCast<uint8_t>(),destination,kRowBytes);
-        SetFlag<HardEvent::MTE3_S>(completion);
+        Store(out.template ReinterpretCast<uint8_t>(),t->destination,kRowBytes);
+        SetFlag<HardEvent::MTE3_V>(completion);
+        SetFlag<HardEvent::MTE3_MTE2>(completion);
     }
-    __aicore__ void ComputeRange(__gm__ const Range* range,bool final) {
+    __aicore__ void ComputeRange(__ubuf__ const Range* range,bool final) {
         if (!range->count) return;
-        for (uint32_t slot=0;slot<kOutputSlots;++slot)
-            SetFlag<HardEvent::MTE3_S>(static_cast<event_t>(2+slot));
         auto* cached=reinterpret_cast<__ubuf__ Task*>(taskDescriptor_.GetPhyAddr());
         for (uint32_t first=0;first<range->count;first+=kTaskBatch) {
             const uint32_t remaining=range->count-first;
             const uint32_t count=remaining<kTaskBatch ? remaining : kTaskBatch;
-            Read(taskDescriptor_,reinterpret_cast<uint64_t>(tasks_+range->begin+first),count*sizeof(Task),false);
-            for (uint32_t i=0;i<count;++i) Compute(cached+i,final,first+i);
+            auto* entries=cached+(descriptorsCached_ ? range->begin+first-descriptorBegin_ : 0);
+            if (!descriptorsCached_) {
+                Read(taskDescriptor_,reinterpret_cast<uint64_t>(tasks_+range->begin+first),count*sizeof(Task),false);
+                NormalizeTasks(entries,count,final);
+            }
+            for (uint32_t i=0;i<count;++i) Compute(entries+i,final,outputOrdinal_++);
         }
-        // PartialDone/ConsumerDone may not precede any pending payload store.
-        for (uint32_t slot=0;slot<kOutputSlots;++slot)
-            WaitFlag<HardEvent::MTE3_S>(static_cast<event_t>(2+slot));
+        // Output tokens remain live across ranges/waves. Marker publication
+        // is on the same MTE3 queue and drains it before announcing readiness.
+    }
+    __aicore__ void InitOutputs() {
+        outputOrdinal_=0;
+        for (uint32_t slot=0;slot<kOutputSlots;++slot) {
+            SetFlag<HardEvent::MTE3_V>(static_cast<event_t>(2+slot));
+            SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(2+slot));
+        }
+    }
+    __aicore__ void FinishOutputs() {
+        for (uint32_t slot=0;slot<kOutputSlots;++slot) {
+            WaitFlag<HardEvent::MTE3_V>(static_cast<event_t>(2+slot));
+            WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(2+slot));
+        }
+        Fence<HardEvent::MTE3_S>();
     }
     __aicore__ void PublishMemPartial(uint32_t wave) {
         for (uint32_t i=c_->outgoingCount[0];i<c_->outgoingCount[0]+c_->outgoingCount[1];++i) {
@@ -203,6 +299,7 @@ private:
         }
     }
     __aicore__ void ReduceLoop() {
+        InitOutputs();
         // Only direct-from-UB writers need remote output credits. A sender
         // owns this dependency for every link whose owner is a send core.
         bool directPartial=false;
@@ -213,9 +310,13 @@ private:
         }
         uint32_t partial=0,final=0,published=0;
         const bool publisher=core_==c_->sendCores && directPartial;
-        while (partial<waves_ || final<waves_ || (publisher && published<waves_)) {
+        const bool aggregator=core_==c_->sendCores;
+        const bool joinPartials=aggregator && c_->topology!=uint32_t(Topology::Direct);
+        while (partial<waves_ || final<waves_ || (publisher && published<waves_) ||
+               (joinPartials && partialWaves_<waves_)) {
+            if (aggregator) ProgressReady();
             if (partial<waves_ && IncomingReady(0,partial)) {
-                const auto* range=taskRanges_+RangeIndex(core_,0,partial);
+                const auto* range=ranges_+partial;
                 ComputeRange(range,false);
                 if (c_->topology!=uint32_t(Topology::Direct))
                     Marker(marker_,base_+l_.PartialDone(bank_,core_,partial),epoch_);
@@ -224,15 +325,18 @@ private:
             if (publisher && published<waves_ && PartialReady(published)) PublishMemPartial(published++);
             // partial already observed S0 for every wave below its cursor.
             if (final<partial && IncomingReady(1,final)) {
-                const auto* range=taskRanges_+RangeIndex(core_,1,final);
+                const auto* range=ranges_+kMaxWaves+final;
                 ComputeRange(range,true);
                 ++final;
             }
         }
+        FinishOutputs();
         Marker(marker_,base_+l_.ConsumerDone(bank_,core_),epoch_);
     }
-    __gm__ const Config* c_; __gm__ const Send* sends_; __gm__ const Task* tasks_;
-    __gm__ const Range *sendRanges_,*taskRanges_; __gm__ const Link *incoming_,*outgoing_;
+    __ubuf__ const Config* c_; __gm__ const Send* sends_; __gm__ const Task* tasks_;
+    __ubuf__ const Range* ranges_; __ubuf__ const Link *incoming_,*outgoing_;
+    uint32_t readyWaves_[kStages]{},partialWaves_=0,descriptorBegin_=0,outputOrdinal_=0;
+    bool descriptorsCached_=false;
     uint64_t base_,expert_,output_,epoch_; uint32_t core_,bank_,waves_;
     Layout l_{Topology::Direct}; TPipe pipe_; TBuf<TPosition::VECCALC> buffer_;
     LocalTensor<uint8_t> ub_,descriptor_,taskDescriptor_; LocalTensor<uint64_t> marker_,status_;

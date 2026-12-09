@@ -8,7 +8,7 @@
 #endif
 namespace deep_ep::ep16_wave {
 constexpr uint32_t kRanks=16, kTopK=8, kCores=56, kHidden=3584, kRowBytes=7168;
-constexpr uint32_t kMaxWaves=16, kStages=2, kOwnerLanes=2, kAbi=2;
+constexpr uint32_t kMaxWaves=16, kStages=2, kOwnerLanes=2, kAbi=3;
 constexpr uint64_t kMiB=1ULL<<20, kBase=1024*kMiB, kLine=128;
 enum class Topology : uint32_t { Direct=0, Group4=1, Reduce8=2, Pairfold=3 };
 enum class Transport : uint32_t { Mem=0, Urma=1, MemUb=2 };
@@ -62,6 +62,13 @@ struct Layout {
     }
     EP16_WAVE_INLINE constexpr uint64_t ConsumerDone(uint32_t bank,uint32_t core) const {
         return control+kMiB+(bank*kCores+core)*kLine;
+    }
+    // ABI v3: rank-local, single-writer summaries, disjoint from CQ scratch.
+    EP16_WAVE_INLINE constexpr uint64_t WaveReady(uint32_t bank,uint32_t stageId,uint32_t wave) const {
+        return control+kMiB+192*1024+((bank*kStages+stageId)*kMaxWaves+wave)*kLine;
+    }
+    EP16_WAVE_INLINE constexpr uint64_t PartialWaveReady(uint32_t bank,uint32_t wave) const {
+        return control+kMiB+200*1024+(bank*kMaxWaves+wave)*kLine;
     }
     EP16_WAVE_INLINE constexpr uint64_t Credit(uint32_t peer,uint32_t bank) const {
         return control+kMiB+32*1024+(peer*2+bank)*kLine;

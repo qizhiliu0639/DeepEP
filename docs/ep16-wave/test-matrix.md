@@ -25,29 +25,60 @@ The runner assigns isolated SHMEM/HCCL ports and runtime environments, checks al
 
 Required evidence: real Dispatch metadata check, eager output plus signed-value graph replays, exact matching to each tree's BF16 reference, clock-alignment admission and per-rank samples. Report the original script's per-iteration16-rank mean and additionally slowest-rank mean, median rank mean and worst-rankP99. Retain per-case model error to unrounded FP32 golden for Wave. No performance success is claimed merely from process exit0.
 
-## Control layout ABI v2
+## Control layout ABI v3
 
 Wave and PartialDone status slots are grouped by wave for contiguous uncached
 reads. Payload offsets and total workspace size are unchanged. Rebuild the
 native extension and deploy its matching Python planner and JIT headers on all
-ranks; v1 prepared plans are rejected. Do not mix revisions within a collective.
+ranks; v1/v2 prepared plans are rejected. Do not mix revisions within a collective.
 
-Status snapshots use UB [84,91) KiB, separate from payload, output, descriptor and
-transport scratch. ConsumerDone joins use the same snapshot; credit publication
+The first reducer alone scans incoming Wave and PartialDone tables and publishes
+32B epoch summaries in unused control space (+192/200 KiB after the first MiB).
+It interleaves scans with its own computation; no blocking join waits for its own
+partial output. Followers poll only those uncached 32B summaries. Two-bank epoch
+checks and ConsumerDone credits still protect reuse.
+
+Status snapshots use UB [84,91) KiB, separate from payload, output, descriptors and
+transport scratch. The kernel allocates 192 KiB. Config, links and per-core ranges
+are cached in [112,116) KiB. Immutable descriptors use [128,192) KiB: an entire
+core's Send/Task slice when it fits, otherwise bounded chunks. Bank/address
+translation runs once at descriptor load, not inside the input/send hot loop.
+Extreme skew still supports chunking; no assumption limits supported route size. ConsumerDone joins use the same snapshot; credit publication
 shares one immutable marker across peers and drains MTE3 before releasing it.
 Reducer output credits remain required for links written directly from UB.
 CPU contract tests do not establish hardware DMA ordering or performance.
 
 ## Compute pipeline and transport comparison
 
-The reducer batches eight immutable Task descriptors and uses four 7KiB input
-slots plus two 7KiB output slots. Output completion tokens are drained before
-PartialDone/ConsumerDone publication. Raw one-input partials preserve BF16 bits;
+The reducer uses four 7KiB input slots plus two 7KiB output slots. Output slots
+retain MTE3_V/MTE3_MTE2 completion tokens across ranges; both Vector and raw
+MTE2 writes respect the previous store. PartialDone marker publication shares the
+MTE3 queue with payload stores and drains it before declaring readiness;
+ConsumerDone additionally follows an explicit final token drain. Input refill
+waits on the event emitted immediately after Cast releases the BF16 slot. Raw one-input partials preserve BF16 bits;
 weighted paths retain separate FP32 multiply/add and BF16 rounding. Task metadata
 and local expert rows use normal L2 policy; remote inbox/status reads stay uncached.
 
 `tests/ubx/test_combine.py` accepts `--wave-fm urma|mem` and
-`--wave-tokens 32|64`; defaults remain URMA/32 and Clos remains URMA. Results record
-both options. Compare each setting independently at BS256 with the same routes,
+`--wave-tokens 32|64|128|256` (128/256 only for Direct), and
+`--wave-clos-owners 3|6|8` (4x4: 3/6; other trees: 6/8). Defaults remain URMA/32
+and 3 owners for 4x4, 6 otherwise; Clos remains URMA. Results record all options.
+MEM senders cache mapped peer bases; immutable local expert rows use default L2,
+while staged payloads remain uncached. Compare each setting independently at BS256 with the same routes,
 capacity, clocks, exact tree check and Graph sign-flip replay. CPU DMA/token tests
 do not simulate target pipeline timing or prove a device speedup.
+
+## BS256 P2 validation order
+
+First build CANN kernel/reset and the native ABI3 extension without launching
+NPUs. Then admit one idle 16-device host and run baseline plus Direct URMA/32,
+4x4 URMA/32 and Reduce8 MEM/32 at original owner counts. These isolate the P2
+implementation from owner/wave parameter changes. Once exact eager/Graph checks
+and aligned timing pass, compare Direct URMA/128 and /256 with 8 owners,
+4x4 URMA/32 with 6 owners and Pairfold URMA/32 with 8 owners. Do not attribute an
+owner or wave change to the kernel alone. Collect new BS256 stage timing on the
+three original-parameter cases; old 772ff7d BS128 timers do not describe P2.
+
+The failed P1 Pairfold URMA/64 case reached an AICPU exception during the initial
+HCCL all_reduce, before SHMEM/Wave initialization. It has no P1 Combine result.
+Preserve its logs and the 12 passing P1 results; do not relaunch its old matrix.

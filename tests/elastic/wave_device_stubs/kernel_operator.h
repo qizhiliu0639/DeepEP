@@ -13,7 +13,7 @@ struct dim3 { explicit dim3(unsigned){} };
 template<auto F,class... T> void asc_vf_call(dim3,T... args){ F(args...); }
 enum event_t {EVENT_ID0,EVENT_ID1,EVENT_ID2,EVENT_ID3,EVENT_ID4,EVENT_ID5,EVENT_ID6,EVENT_ID7};
 namespace AscendC {
-enum class HardEvent { S_MTE2,MTE2_S,S_MTE3,MTE3_S,MTE3_MTE2,MTE2_MTE3,S_V,V_MTE3,MTE2_V,V_MTE2,V_S };
+enum class HardEvent { S_MTE2,MTE2_S,S_MTE3,MTE3_S,MTE3_MTE2,MTE2_MTE3,S_V,V_MTE3,MTE2_V,V_MTE2,V_S,MTE3_V };
 enum class CacheMode {CACHE_MODE_DISABLE}; enum class RoundMode {CAST_NONE,CAST_RINT}; enum class TPosition {VECCALC};
 struct bfloat16_t { uint16_t value; }; inline constexpr int PIPE_MTE3=3,PIPE_V=2;
 template<class T> struct LocalTensor { uintptr_t p=0; LocalTensor operator[](uint64_t i)const{return {p+i*sizeof(T)};} template<class U> LocalTensor<U> ReinterpretCast()const{return {p};} uintptr_t GetPhyAddr()const{return p;} void SetValue(unsigned i,T v){reinterpret_cast<T*>(p)[i]=v;} T GetValue(unsigned i)const{return reinterpret_cast<T*>(p)[i];} };

@@ -78,10 +78,12 @@ def test_batched_ready_checks_use_only_required_epoch_slots(tmp_path):
     stubs=tmp_path/'stubs'
     shutil.copytree(Path(__file__).parent/'wave_device_stubs',stubs)
     header=stubs/'kernel_operator.h'
-    text=header.read_text().replace('#include <cstdlib>', '#include <cstdlib>\n#include <cstring>\ninline unsigned dma_reads=0;')
+    text=header.read_text().replace('#include <cstdlib>', '#include <cstdlib>\n#include <cstring>\ninline unsigned dma_reads=0, wide_reads=0;')
     text=text.replace('void SetGlobalBuffer(T*,uint32_t=0){}', 'T* p=nullptr; void SetGlobalBuffer(T* q,uint32_t=0){p=q;}')
     text=text.replace('void DataCopy(LocalTensor<T>,GlobalTensor<T>,uint32_t){}',
-                      'void DataCopy(LocalTensor<T> dst,GlobalTensor<T> src,uint32_t n){++dma_reads;std::memcpy(reinterpret_cast<void*>(dst.p),src.p,n*sizeof(T));}')
+                      'void DataCopy(LocalTensor<T> dst,GlobalTensor<T> src,uint32_t n){++dma_reads;wide_reads+=n*sizeof(T)>32;std::memcpy(reinterpret_cast<void*>(dst.p),src.p,n*sizeof(T));}')
+    text=text.replace('void DataCopy(GlobalTensor<T>,LocalTensor<T>,uint32_t){}',
+                      'void DataCopy(GlobalTensor<T> dst,LocalTensor<T> src,uint32_t n){std::memcpy(dst.p,reinterpret_cast<void*>(src.p),n*sizeof(T));}')
     header.write_text(text)
     source=tmp_path/'ready.cpp'
     source.write_text(r'''
@@ -101,19 +103,35 @@ int main() {
     // Ignore unrelated peers/lanes; reject an epoch-2 slot even when another
     // required slot is already newer. One immutable snapshot per predicate.
     set(k.l_.Wave(1,1,4,1,15),8);set(k.l_.Wave(1,1,15,0,15),5);
-    assert(!k.IncomingReady(1,15) && dma_reads==1);
+    assert(!k.ScanIncoming(1,15) && dma_reads==1);
     set(k.l_.Wave(1,1,15,0,15),7);
-    assert(k.IncomingReady(1,15) && dma_reads==2);
-    assert(k.IncomingReady(0,15) && dma_reads==2);
+    assert(k.ScanIncoming(1,15) && dma_reads==2);
+    assert(k.ScanIncoming(0,15) && dma_reads==2);
     // Sender slots are unused and stay zero; every reducer slot is required.
     for(unsigned core=9;core<56;++core)set(k.l_.PartialDone(1,core,15),7);
-    assert(k.PartialReady(15) && dma_reads==3);
+    assert(k.ReducersReady(k.base_+k.l_.PartialDone(1,0,15)) && dma_reads==3);
     set(k.l_.PartialDone(1,55,15),6);
-    assert(!k.PartialReady(15) && dma_reads==4);
+    assert(!k.ReducersReady(k.base_+k.l_.PartialDone(1,0,15)) && dma_reads==4);
     for(unsigned core=9;core<56;++core)set(k.l_.ConsumerDone(1,core),7);
     assert(k.ReducersReady(k.base_+k.l_.ConsumerDone(1,0)) && dma_reads==5);
     set(k.l_.ConsumerDone(1,9),5);
     assert(!k.ReducersReady(k.base_+k.l_.ConsumerDone(1,0)) && dma_reads==6);
+    alignas(32) uint64_t marker[4]{};
+    k.marker_={reinterpret_cast<uintptr_t>(marker)}; k.core_=9;k.waves_=1;
+    config.topology=uint32_t(Topology::Group4);
+    set(k.l_.Wave(1,1,4,1,0),7);set(k.l_.Wave(1,1,15,0,0),7);
+    for(unsigned core=10;core<56;++core)set(k.l_.PartialDone(1,core,0),7);
+    // Epoch-2 summary values cannot authorize a new replay. The aggregator
+    // must return even while it is the final outstanding partial writer.
+    set(k.l_.PartialWaveReady(1,0),5);
+    k.ProgressReady();
+    assert(k.IncomingReady(0,0) && k.IncomingReady(1,0) && !k.PartialReady(0));
+    set(k.l_.PartialDone(1,9,0),7);k.ProgressReady();assert(k.PartialReady(0));
+    unsigned wide=wide_reads; k.core_=3;
+    assert(k.IncomingReady(0,0) && k.IncomingReady(1,0) && k.PartialReady(0));
+    assert(wide_reads==wide);  // followers use 32B reads, never 4/7KiB snapshots
+    k.epoch_=9;
+    assert(!k.IncomingReady(0,0) && !k.PartialReady(0));
 }
 ''')
     binary=tmp_path/'ready'
@@ -123,7 +141,7 @@ int main() {
     subprocess.run([str(binary)],check=True,capture_output=True,text=True)
 
 
-def test_compute_pipeline_reuses_slots_and_drains_before_return(tmp_path):
+def test_compute_pipeline_reuses_slots_across_ranges_and_drains_before_publish(tmp_path):
     """Execute production ComputeRange; defer GM stores until their completion token."""
     compiler=shutil.which('g++')
     if compiler is None:
@@ -148,12 +166,12 @@ inline void complete(size_t n) {
                       'T* p=nullptr;bool bypass=false;void SetGlobalBuffer(T* q,uint32_t=0){p=q;}void SetL2CacheHint(CacheMode){bypass=true;}')
     text=text.replace('template<HardEvent> void SetFlag(event_t){} template<HardEvent> void WaitFlag(event_t){}',r'''
 template<HardEvent E> void SetFlag(event_t id){assert(!tokens[int(E)][id]);tokens[int(E)][id]=true;targets[int(E)][id]=stores.size();}
-template<HardEvent E> void WaitFlag(event_t id){assert(tokens[int(E)][id]);if constexpr(E==HardEvent::MTE3_S)complete(targets[int(E)][id]);tokens[int(E)][id]=false;}
+template<HardEvent E> void WaitFlag(event_t id){assert(tokens[int(E)][id]);if constexpr(E==HardEvent::MTE3_S || E==HardEvent::MTE3_V || E==HardEvent::MTE3_MTE2)complete(targets[int(E)][id]);tokens[int(E)][id]=false;}
 ''')
     text=text.replace('void DataCopy(GlobalTensor<T>,LocalTensor<T>,uint32_t){}',
                       'void DataCopy(GlobalTensor<T> dst,LocalTensor<T> src,uint32_t n){stores.push_back({dst.p,reinterpret_cast<void*>(src.p),n*sizeof(T)});}')
     text=text.replace('void DataCopy(LocalTensor<T>,GlobalTensor<T>,uint32_t){}',r'''void DataCopy(LocalTensor<T> dst,GlobalTensor<T> src,uint32_t n){
-    if(n*sizeof(T)==8*160 || n*sizeof(T)==2*160){++metadata_reads;assert(!src.bypass);}
+    if(n*sizeof(T)==(64*1024/160)*160 || n*sizeof(T)==3*160){++metadata_reads;assert(!src.bypass);}
     else {assert(n*sizeof(T)==7168);remote_reads+=src.bypass;}
     std::memcpy(reinterpret_cast<void*>(dst.p),src.p,n*sizeof(T));}''')
     text=text.replace('void Duplicate(LocalTensor<T>,T,uint32_t){}',
@@ -181,38 +199,66 @@ inline void Cast(LocalTensor<bfloat16_t> dst,LocalTensor<float> src,RoundMode,ui
 #undef private
 using namespace deep_ep::ep16_wave;
 int main() {
-    alignas(128) static uint8_t ub[kKernelUbBytes]{},memory[512*1024]{};
-    std::vector<bfloat16_t> expert(8*kHidden),output(10*kHidden);
-    std::vector<Task> tasks(10);
+    alignas(128) static uint8_t ub[kKernelUbBytes]{},memory[8*1024*1024]{};
+    const unsigned nTasks=kTaskBatch+3;
+    std::vector<bfloat16_t> expert(8*kHidden),output(nTasks*kHidden);
+    std::vector<Task> tasks(nTasks);
     Kernel k;k.ub_={reinterpret_cast<uintptr_t>(ub)};k.taskDescriptor_=k.ub_[kTaskUb];
     k.base_=reinterpret_cast<uint64_t>(memory);k.expert_=reinterpret_cast<uint64_t>(expert.data());
     k.output_=reinterpret_cast<uint64_t>(output.data());k.bank_=1;
     k.l_.direct=128;k.l_.directBank=8*kRowBytes;k.l_.relayBank=0;k.l_.foldBank=0;k.l_.returnBank=0;
-    k.l_.stage=128+2*k.l_.directBank;k.l_.stageBank=10*kRowBytes;
+    k.l_.stage=128+2*k.l_.directBank;k.l_.stageBank=nTasks*kRowBytes;
     auto fill=[&](){
         for(unsigned r=0;r<8;++r)for(unsigned j=0;j<kHidden;++j)
             expert[r*kHidden+j]={narrow((int(j%13)-6)*.25f+r*.125f)};
         std::memcpy(memory+k.l_.direct+k.l_.directBank,expert.data(),8*kRowBytes);
     };
     auto clean=[](){assert(flushed==stores.size());for(auto& row:tokens)for(bool token:row)assert(!token);};
-    Range range{0,10};k.tasks_=tasks.data();fill();
-    // Ten raw tasks cross the 8-descriptor tail and repeatedly reuse both
+    Range range{0,nTasks};k.tasks_=tasks.data();fill();
+    // Raw tasks cross the bounded descriptor-cache tail and repeatedly reuse both
     // pending output slots. Preserve all BF16 bits, including zero and NaN.
     for(unsigned r=0;r<8;++r){expert[r*kHidden]={0x8000};expert[r*kHidden+1]={uint16_t(0x7fc1+r)};}
     std::memcpy(memory+k.l_.direct+k.l_.directBank,expert.data(),8*kRowBytes);
-    for(unsigned i=0;i<10;++i){auto& t=tasks[i];t.count=1;t.inputs[0]={i%2?k.l_.direct+(i%8)*kRowBytes:i%8,1.f,unsigned(!(i%2))};t.destination=k.l_.stage+i*kRowBytes;}
-    k.ComputeRange(&range,false);clean();
-    for(unsigned i=0;i<10;++i)assert(!std::memcmp(memory+k.l_.stage+k.l_.stageBank+i*kRowBytes,expert.data()+(i%8)*kHidden,kRowBytes));
+    for(unsigned i=0;i<nTasks;++i){auto& t=tasks[i];t.count=1;t.inputs[0]={i%2?k.l_.direct+(i%8)*kRowBytes:i%8,1.f,unsigned(!(i%2))};t.destination=k.l_.stage+i*kRowBytes;}
+    k.InitOutputs();k.ComputeRange(&range,false);k.FinishOutputs();clean();
+    for(unsigned i=0;i<nTasks;++i)assert(!std::memcmp(memory+k.l_.stage+k.l_.stageBank+i*kRowBytes,expert.data()+(i%8)*kHidden,kRowBytes));
     // Exact ordered FP32 mul/add, count zero, all ring tails and refill paths.
     fill();const unsigned counts[10]={0,1,3,4,5,8,1,8,3,5};
-    for(unsigned i=0;i<10;++i){auto& t=tasks[i];t.count=counts[i];t.destination=i;
+    for(unsigned i=0;i<nTasks;++i){auto& t=tasks[i];t.count=counts[i%10];t.destination=i;
         for(unsigned n=0;n<t.count;++n)t.inputs[n]={n%2?k.l_.direct+n*kRowBytes:n,float(n+1)/32.f,unsigned(!(n%2))};}
-    k.ComputeRange(&range,true);clean();
-    for(unsigned i=0;i<10;++i)for(unsigned j=0;j<kHidden;++j){float sum=0;
-        for(unsigned n=0;n<counts[i];++n){const float product=widen(expert[n*kHidden+j].value)*float(n+1)/32.f;sum=n?sum+product:product;}
+    k.InitOutputs();k.ComputeRange(&range,true);k.FinishOutputs();clean();
+    for(unsigned i=0;i<nTasks;++i)for(unsigned j=0;j<kHidden;++j){float sum=0;
+        for(unsigned n=0;n<counts[i%10];++n){const float product=widen(expert[n*kHidden+j].value)*float(n+1)/32.f;sum=n?sum+product:product;}
         assert(output[i*kHidden+j].value==narrow(sum));}
     assert(metadata_reads==4 && remote_reads>0);
-    Range empty{0,0};k.ComputeRange(&empty,true);clean();assert(metadata_reads==4);
+    Range empty{0,0};k.InitOutputs();k.ComputeRange(&empty,true);k.FinishOutputs();clean();assert(metadata_reads==4);
+    // A partial range can alternate raw BF16 passthrough and weighted rows.
+    // Reusing an output slot changes its writer from MTE2 to Vector and back.
+    for(unsigned i=0;i<nTasks;++i){auto& t=tasks[i];t.count=(i%3==0 ? 1 : 3);t.destination=k.l_.stage+i*kRowBytes;
+        for(unsigned n=0;n<t.count;++n)t.inputs[n]={n%2?k.l_.direct+n*kRowBytes:n,t.count==1?1.f:float(n+1)/32.f,unsigned(!(n%2))};}
+    k.InitOutputs();k.ComputeRange(&range,false);k.FinishOutputs();clean();
+    for(unsigned i=0;i<nTasks;++i)for(unsigned j=0;j<kHidden;++j){float sum=0;
+        for(unsigned n=0;n<tasks[i].count;++n){float product=widen(expert[n*kHidden+j].value)*tasks[i].inputs[n].weight;sum=n?sum+product:product;}
+        assert(reinterpret_cast<bfloat16_t*>(memory+k.l_.stage+k.l_.stageBank+i*kRowBytes)[j].value==narrow(sum));}
+    assert(metadata_reads==6);
+    // Restore three final tasks before exercising the immutable whole cache.
+    for(unsigned i=0;i<3;++i){auto& t=tasks[i];t.count=counts[i];t.destination=i;
+        for(unsigned n=0;n<t.count;++n)t.inputs[n]={n%2?k.l_.direct+n*kRowBytes:n,float(n+1)/32.f,unsigned(!(n%2))};}
+    // A fitting whole-core descriptor set is normalized once, then reused
+    // across ranges without another GM read or another bank translation.
+    Config config{};config.sendCores=9;k.c_=&config;k.core_=9;
+    Range ranges[32]{};
+    for(unsigned i=17;i<32;++i)ranges[i]={3,0};
+    ranges[16]={0,3};k.ranges_=ranges;k.CacheDescriptors();
+    assert(k.descriptorsCached_ && metadata_reads==7);
+    k.InitOutputs();
+    for(unsigned repeat=0;repeat<2;++repeat)k.ComputeRange(ranges+16,true);
+    k.FinishOutputs();clean();
+    assert(metadata_reads==7);
+    for(unsigned i=0;i<3;++i)for(unsigned j=0;j<kHidden;++j){float sum=0;
+        for(unsigned n=0;n<counts[i];++n){float product=widen(expert[n*kHidden+j].value)*float(n+1)/32.f;sum=n?sum+product:product;}
+        assert(output[i*kHidden+j].value==narrow(sum));}
+
 }
 ''')
     binary=tmp_path/'pipeline'

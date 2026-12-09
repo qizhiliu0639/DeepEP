@@ -46,23 +46,28 @@ public:
         base_=base; buffers_=scratch;
         for (uint32_t i=0;i<8;++i) SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
     }
-    __aicore__ void EnqueuePut(uint32_t peer,uint64_t off,uint64_t source,uint32_t bytes) {
+    __aicore__ void EnqueuePut(uint32_t peer,uint64_t off,uint64_t source,uint32_t bytes,bool localSource=false) {
         const uint32_t lane=sequence_++%8;
         WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(lane));
         auto buffer=buffers_[lane*kRowBytes];
-        DataCopy(buffer,Gm<uint8_t>(source),bytes);
+        DataCopy(buffer,Gm<uint8_t>(source,!localSource),bytes);
         Fence<HardEvent::MTE2_MTE3>(static_cast<event_t>(lane));
-        Store(buffer,Remote(base_,peer,off),bytes);
+        Store(buffer,Mapped(peer)+off,bytes);
         SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(lane));
     }
     __aicore__ void FlushBatch() { Fence<HardEvent::MTE3_S>(); }
     __aicore__ void PublishWave(uint32_t peer,uint64_t off,uint64_t epoch,LocalTensor<uint64_t> marker) {
-        FlushBatch(); Marker(marker,Remote(base_,peer,off),epoch);
+        FlushBatch(); Marker(marker,Mapped(peer)+off,epoch);
     }
     __aicore__ void QuietAll() {
         for (uint32_t i=0;i<8;++i) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
     }
 private:
+    __aicore__ uint64_t Mapped(uint32_t peer) {
+        if (!mapped_[peer]) mapped_[peer]=Remote(base_,peer,0);
+        return mapped_[peer];
+    }
+    uint64_t mapped_[kRanks]{};
     uint64_t base_=0; uint32_t sequence_=0; LocalTensor<uint8_t> buffers_;
 };
 

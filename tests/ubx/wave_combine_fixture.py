@@ -43,7 +43,7 @@ def prepare_wave(buffer, handle, expert, output_bs, topology, reference, routes,
     wave = WaveCombine.from_dispatch(
         native, runtime.native, runtime.stream, topology, handle,
         lambda snapshot: reference.host_gather(args, snapshot, 'wave.metadata'),
-        capacity=512, wave_tokens=args.wave_tokens, clos_owners=3 if topology == '4x4' else 6,
+        capacity=512, wave_tokens=args.wave_tokens, clos_owners=args.wave_clos_owners,
         fm=args.wave_fm, clos='urma')
     try:
         # from_dispatch synchronized metadata. This is a prepare-only readback.

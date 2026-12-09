@@ -1,10 +1,10 @@
-"""Immutable host preparation for EP16 wave ABI v2 (no torch dependency)."""
+"""Immutable host preparation for EP16 wave ABI v3 (no torch dependency)."""
 from dataclasses import dataclass
 import math
 import struct
 
 _NAMES = {'direct': 0, '4x4': 1, 'reduce8': 2, 'pairfold': 3}
-_ABI = 2
+_ABI = 3
 _MIB = 1 << 20
 _BASE = 1024 * _MIB
 
@@ -66,7 +66,7 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
     """
     if stride not in (7168,8192) or relay_dtype != 'bf16':
         raise ValueError('supported layout: stride 7168/8192, BF16 relay only')
-    if topology not in _NAMES or capacity not in (128,256,512) or wave_tokens not in (32,64):
+    if topology not in _NAMES or capacity not in (128,256,512) or wave_tokens not in ((32,64,128,256) if topology=='direct' else (32,64)):
         raise ValueError('unsupported topology/capacity/wave')
     if fm not in ('urma','mem') or clos not in ('urma','mem','mem_ub'):
         raise ValueError('unsupported transport')

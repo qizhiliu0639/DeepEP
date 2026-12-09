@@ -51,10 +51,12 @@ int main(int argc,char**argv){
             for fixed in (True,False):
                 for stride in (7168,8192):
                     for p in plan.prepare('4x4',ranks,weights,rows,fm='mem',clos='mem_ub',fixed_owner=fixed,stride=stride,capacity=128):run(p)
+            for wave in (128,256):
+                for p in plan.prepare('direct',ranks,weights,rows,wave_tokens=wave,clos_owners=8):run(p)
             p=plan.prepare('direct',ranks,weights,rows)[0]
-            self.assertEqual(struct.unpack_from('<I',p.config)[0],2)
-            # ABI v1 has different control offsets and must fail admission.
-            for abi in (1,999):
+            self.assertEqual(struct.unpack_from('<I',p.config)[0],3)
+            # ABI v1/v2 lack the new status-summary contract and must fail admission.
+            for abi in (1,2,999):
                 config=bytearray(p.config);struct.pack_into('<I',config,0,abi);run(p,True,(0,config))
             ranges=bytearray(p.send_ranges);struct.pack_into('<I',ranges,0,1);run(p,True,(3,ranges))
             tasks=bytearray(p.tasks);struct.pack_into('<I',tasks,136,9);run(p,True,(2,tasks))
