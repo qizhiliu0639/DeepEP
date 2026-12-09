@@ -103,6 +103,7 @@ private:
   }
   if(!raw){
    if(!task->count){Duplicate(sum,0.0f,kHidden);PipeBarrier<PIPE_V>();}
+   PipeBarrier<PIPE_V>();
    Cast(out,sum,RoundMode::CAST_RINT,kHidden);Fence<HardEvent::V_MTE3>();
    Store(out.ReinterpretCast<uint8_t>(),task->final?output_+task->destination*kRowBytes:Address(task->destination),kRowBytes);
    Fence<HardEvent::MTE3_S>();
