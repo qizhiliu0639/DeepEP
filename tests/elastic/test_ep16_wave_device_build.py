@@ -18,7 +18,7 @@ def test_wave_headers_cpu_api_shape(tmp_path):
                    capture_output=True, text=True)
 
 
-def test_quiet_covers_ro_tail_once_per_shared_queue(tmp_path):
+def test_sdk_submit_covers_ro_tail_and_peer_switch(tmp_path):
     """Execute actual UrmaBatch control flow against a counting SDK stub."""
     compiler = shutil.which("g++")
     if compiler is None:
@@ -32,22 +32,18 @@ int main() {
     alignas(64) uint8_t scratch[kUrmaScratch]{};
     UrmaBatch u;
     u.Init(0x100000,0,3,0,{reinterpret_cast<uintptr_t>(scratch)},Layout(Topology::Direct));
-    // Different endpoints alias one physical SQ: exactly one tail SO.
+    for(unsigned n=0;n<65;++n)u.EnqueuePut(4,n*7168,0x200000,kRowBytes);
+    u.PublishWave(4,128,1,{});u.QuietAll();
+    assert(token_stub::deferred==62 && token_stub::submitted==3);
+    assert(wave_stub::so==4 && wave_stub::quiets==1);
     u.EnqueuePut(4,0,0x200000,kRowBytes);
     u.EnqueuePut(5,0,0x200000,kRowBytes);
-    u.QuietAll(); assert(wave_stub::so==1 && wave_stub::quiets==1);
-    u.QuietAll(); assert(wave_stub::so==1);
-    // A Wave SO through an alias already covers all prior shared-SQ RO.
-    u.EnqueuePut(4,0,0x200000,kRowBytes);
-    u.PublishWave(5,128,1,{});
-    u.QuietAll(); assert(wave_stub::so==2);
-    // Re-dirty that same SQ after the Wave and add an independent SQ.
-    u.EnqueuePut(5,0,0x200000,kRowBytes);
-    u.EnqueuePut(8,0,0x200000,kRowBytes);
-    u.QuietAll(); assert(wave_stub::so==4);
-    // Wrap the SQ and exercise the credit SO while accumulating RO only.
-    for(unsigned n=0;n<1100;++n) u.EnqueuePut(4,0,0x200000,kRowBytes);
-    u.QuietAll(); assert(wave_stub::so>=6);
+    u.QuietAll();
+    assert(token_stub::submitted==5 && wave_stub::quiets==3);
+    // A short, empty-payload wave must still publish its ready marker.
+    u.PublishWave(8,128,2,{});u.QuietAll();
+    assert(wave_stub::so==7 && wave_stub::quiets==6);
+
 }
 ''')
     binary = tmp_path / "quiet"
