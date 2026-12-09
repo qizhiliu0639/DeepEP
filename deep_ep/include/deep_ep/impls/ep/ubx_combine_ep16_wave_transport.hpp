@@ -42,8 +42,12 @@ __aicore__ inline bool Ready(LocalTensor<uint64_t> scratch,uint64_t address,uint
 // finish before its next MTE2 load. No per-token remote flag is published.
 class MemStream {
 public:
-    __aicore__ void Init(uint64_t base,LocalTensor<uint8_t> scratch) {
-        base_=base; buffers_=scratch;
+    __aicore__ void Init(uint64_t base,LocalTensor<uint8_t> scratch,
+                        __ubuf__ const Link* links,uint32_t count,uint32_t core) {
+        buffers_=scratch;
+        for (uint32_t i=0;i<count;++i)
+            if (links[i].owner==core && !mapped_[links[i].peer])
+                mapped_[links[i].peer]=Remote(base,links[i].peer,0);
         for (uint32_t i=0;i<8;++i) SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
     }
     __aicore__ void EnqueuePut(uint32_t peer,uint64_t off,uint64_t source,uint32_t bytes,bool localSource=false) {
@@ -52,23 +56,19 @@ public:
         auto buffer=buffers_[lane*kRowBytes];
         DataCopy(buffer,Gm<uint8_t>(source,!localSource),bytes);
         Fence<HardEvent::MTE2_MTE3>(static_cast<event_t>(lane));
-        Store(buffer,Mapped(peer)+off,bytes);
+        Store(buffer,mapped_[peer]+off,bytes);
         SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(lane));
     }
     __aicore__ void FlushBatch() { Fence<HardEvent::MTE3_S>(); }
     __aicore__ void PublishWave(uint32_t peer,uint64_t off,uint64_t epoch,LocalTensor<uint64_t> marker) {
-        FlushBatch(); Marker(marker,Mapped(peer)+off,epoch);
+        FlushBatch(); Marker(marker,mapped_[peer]+off,epoch);
     }
     __aicore__ void QuietAll() {
         for (uint32_t i=0;i<8;++i) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(i));
     }
 private:
-    __aicore__ uint64_t Mapped(uint32_t peer) {
-        if (!mapped_[peer]) mapped_[peer]=Remote(base_,peer,0);
-        return mapped_[peer];
-    }
     uint64_t mapped_[kRanks]{};
-    uint64_t base_=0; uint32_t sequence_=0; LocalTensor<uint8_t> buffers_;
+    uint32_t sequence_=0; LocalTensor<uint8_t> buffers_;
 };
 
 // The -xasc host pass does not expose SHMEM device declarations. Keep the

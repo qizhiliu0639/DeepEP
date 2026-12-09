@@ -11,6 +11,7 @@ constexpr uint32_t kCastUb=kInputSlots*kRowBytes, kProductUb=kCastUb+kHidden*siz
                    kSendBatch=kDescriptorBytes/sizeof(Send), kConfigUb=112*1024,
                    kIncomingUb=113*1024, kOutgoingUb=114*1024, kRangesUb=115*1024;
 static_assert(kStatusUb+kCores*kLine<=108*1024);
+static_assert(kStatusUb+kRanks*kOwnerLanes*kLine<=108*1024);
 static_assert(kConfigUb+sizeof(Config)<=kIncomingUb && kOutgoingUb+64*sizeof(Link)<=kRangesUb);
 static_assert(kRangesUb+2*kMaxWaves*sizeof(Range)<=kTaskUb);
 class Kernel {
@@ -167,10 +168,11 @@ private:
         }
     }
     __aicore__ void SendLoop() {
-        bool urma=(core_<3 ? c_->fmTransport : c_->closTransport)==uint32_t(Transport::Urma);
+        const uint32_t fmCores=3*c_->fmOwnersPerPeer;
+        bool urma=(core_<fmCores ? c_->fmTransport : c_->closTransport)==uint32_t(Transport::Urma);
         UrmaBatch u; MemStream m;
-        if (urma) u.Init(base_,c_->rank,core_,core_<3 ? 0 : core_-3,ub_,l_);
-        else m.Init(base_,ub_);
+        if (urma) u.Init(base_,c_->rank,core_,core_<fmCores ? 0 : core_-fmCores,ub_,l_);
+        else m.Init(base_,ub_,outgoing_,c_->outgoingCount[0]+c_->outgoingCount[1],core_);
         for (uint32_t i=0;i<c_->outgoingCount[0]+c_->outgoingCount[1];++i)
             if (outgoing_[i].owner==core_) Acquire(outgoing_[i].peer);
         uint32_t first=0,second=0;

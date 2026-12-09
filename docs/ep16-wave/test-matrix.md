@@ -25,12 +25,12 @@ The runner assigns isolated SHMEM/HCCL ports and runtime environments, checks al
 
 Required evidence: real Dispatch metadata check, eager output plus signed-value graph replays, exact matching to each tree's BF16 reference, clock-alignment admission and per-rank samples. Report the original script's per-iteration16-rank mean and additionally slowest-rank mean, median rank mean and worst-rankP99. Retain per-case model error to unrounded FP32 golden for Wave. No performance success is claimed merely from process exit0.
 
-## Control layout ABI v4
+## Control layout ABI v5
 
 Wave and PartialDone status slots are grouped by wave for contiguous uncached
 reads. Payload offsets and total workspace size are unchanged. Rebuild the
 native extension and deploy its matching Python planner and JIT headers on all
-ranks; v1/v2/v3 prepared plans are rejected. Do not mix revisions within a collective.
+ranks; v1/v2/v3/v4 prepared plans are rejected. Do not mix revisions within a collective.
 
 The first reducer is a pure coordinator: it owns no Tasks, scans incoming Wave
 and compute-core PartialDone tables, and publishes
@@ -125,3 +125,24 @@ Native capability v2 requires a matching wheel on all ranks. The model fit,
 unchanged. Full native/AOT rebuilding and device validation are still required;
 the CPU regression does not prove that all prior calibration failures share this
 cause. Reuse the historical BS256 baseline and disclose its older clock version.
+
+## FM MEM owner scaling
+
+ABI v5 adds `fm_owners_per_peer` (benchmark flag
+`--wave-fm-owners-per-peer`), default 1. MEM accepts 1, 2, 3, or 4; URMA
+requires 1. Tokens are split across independent owner lanes, and consumers
+wait for every registered lane before reading a wave. Four lanes fit exactly
+in the first 512 KiB of the existing control region; payload addresses and
+workspace capacity do not grow.
+
+For 4x4 MEM with six Clos owners, 3/4 FM owners per peer use 9/12 FM cores,
+six Clos sender cores, one coordinator, and 40/37 compute cores. The native
+inspection must show six active URMA queues with one writer each. The unchanged
+compact11 Session may still allocate eleven queues; active and allocated counts
+are distinct.
+
+Screen the 1/3/4-owner configurations at BS256 and BS512 against same-host P3
+and baseline results. Require eager and signed Graph replay exactness, aligned
+clocks, and process-occupancy evidence before accepting latency. This change
+does not include grouped PartialDone, token-level readiness, or P4-A transport
+optimizations.

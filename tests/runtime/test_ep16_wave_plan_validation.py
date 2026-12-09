@@ -53,12 +53,21 @@ int main(int argc,char**argv){
                     for p in plan.prepare('4x4',ranks,weights,rows,fm='mem',clos='mem_ub',fixed_owner=fixed,stride=stride,capacity=128):run(p)
             for wave in (128,256):
                 for p in plan.prepare('direct',ranks,weights,rows,wave_tokens=wave,clos_owners=8):run(p)
+            for owners in (1,2,3,4):
+                for topology in ('direct','4x4','reduce8','pairfold'):
+                    for multi in plan.prepare(topology,ranks,weights,rows,fm='mem',fm_owners_per_peer=owners):run(multi)
             p=plan.prepare('direct',ranks,weights,rows)[0]
-            self.assertEqual(struct.unpack_from('<I',p.config)[0],4)
+            self.assertEqual(struct.unpack_from('<I',p.config)[0],5)
             # ABI v1/v2/v3 lack the new status-summary contract and must fail admission.
-            for abi in (1,2,3,999):
+            for abi in (1,2,3,4,999):
                 config=bytearray(p.config);struct.pack_into('<I',config,0,abi);run(p,True,(0,config))
             config=bytearray(p.config);struct.pack_into('<I',config,16*4,1);run(p,True,(0,config))
+            for owners in (0,2,5):
+                config=bytearray(p.config);struct.pack_into('<I',config,18*4,owners);run(p,True,(0,config))
+            for part in (5,6):
+                damaged=bytearray(p.incoming if part==5 else p.outgoing)
+                struct.pack_into('<I',damaged,4,3)  # URMA cannot use FM lanes 1..3.
+                run(p,True,(part,damaged))
             # A continuous range table that assigns a final task to the reserved
             # coordinator is rejected even though its descriptors are valid.
             cfg=struct.unpack('<24I',p.config);ranges=bytearray(p.task_ranges)

@@ -25,7 +25,7 @@ int main() {
  p.taskRanges[16]={1,1};for(unsigned i=17;i<32;++i)p.taskRanges[i]={2,0};
  std::array<uint64_t,16> peers{};peers[2]=peer;
  const auto bound=BindBanks(p,l,base,peers);
- assert(bound.config.abi==4 && bound.config.sendCount==2 && bound.config.taskCount==2);
+ assert(bound.config.abi==5 && bound.config.sendCount==2 && bound.config.taskCount==2);
  assert(bound.sends.size()==4 && bound.tasks.size()==4);
  for(unsigned bank=0;bank<2;++bank) {
   const uint64_t rawBytes=128ULL*8*7168,oneBytes=128ULL*7168;

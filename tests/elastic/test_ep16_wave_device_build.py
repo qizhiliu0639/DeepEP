@@ -94,15 +94,15 @@ def test_batched_ready_checks_use_only_required_epoch_slots(tmp_path):
 using namespace deep_ep::ep16_wave;
 int main() {
     alignas(128) static uint8_t memory[2*1024*1024]{};
-    alignas(128) uint64_t snapshot[56*128/8]{};
+    alignas(128) uint64_t snapshot[64*128/8]{};
     Config config{}; config.sendCores=9; config.incomingCount[1]=2;
-    Link incoming[2]={{4,1,3,1},{15,0,8,1}};
+    Link incoming[2]={{4,3,3,0},{15,0,8,1}};
     Kernel k; k.c_=&config; k.incoming_=incoming; k.base_=reinterpret_cast<uint64_t>(memory);
     k.l_.control=0; k.status_={reinterpret_cast<uintptr_t>(snapshot)}; k.epoch_=7; k.bank_=1;
     auto set=[&](uint64_t address,uint64_t value){*reinterpret_cast<uint64_t*>(memory+address)=value;};
     // Ignore unrelated peers/lanes; reject an epoch-2 slot even when another
     // required slot is already newer. One immutable snapshot per predicate.
-    set(k.l_.Wave(1,1,4,1,15),8);set(k.l_.Wave(1,1,15,0,15),5);
+    set(k.l_.Wave(1,1,4,3,15),8);set(k.l_.Wave(1,1,15,0,15),5);
     assert(!k.ScanIncoming(1,15) && dma_reads==1);
     set(k.l_.Wave(1,1,15,0,15),7);
     assert(k.ScanIncoming(1,15) && dma_reads==2);
@@ -121,7 +121,7 @@ int main() {
     for(unsigned i=0;i<4;++i)marker[i]=7;
     k.core_=9;k.waves_=1;
     config.topology=uint32_t(Topology::Group4);
-    set(k.l_.Wave(1,1,4,1,0),7);set(k.l_.Wave(1,1,15,0,0),7);
+    set(k.l_.Wave(1,1,4,3,0),7);set(k.l_.Wave(1,1,15,0,0),7);
     for(unsigned core=11;core<56;++core)set(k.l_.PartialDone(1,core,0),7);
     // The coordinator has no partial slot. Only actual compute writers join;
     // stale summaries do not authorize another replay.
@@ -330,3 +330,41 @@ int main(){
     binary=tmp_path/'epoch'
     subprocess.run([compiler,'-D__CCE_KT_TEST__','-std=c++17','-Wall','-Wextra','-Werror','-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),str(source),'-o',str(binary)],check=True,capture_output=True,text=True)
     subprocess.run([str(binary)],check=True,capture_output=True,text=True)
+
+
+def test_mem_stream_resolves_owned_peers_before_payload_loop(tmp_path):
+    """Repeated rows and duplicate stage links reuse the startup mappings."""
+    cc = shutil.which('g++')
+    if cc is None:
+        pytest.skip('g++ required')
+    stubs = tmp_path/'mem-stubs'
+    shutil.copytree(Path(__file__).parent/'wave_device_stubs', stubs)
+    header = stubs/'shmem.h'
+    text = header.read_text().replace(
+        'inline uint8_t* aclshmem_ptr(uint8_t* p,uint32_t){return p;}',
+        'inline unsigned mappings=0,peer_mask=0;\n'
+        'inline uint8_t* aclshmem_ptr(uint8_t* p,uint32_t peer){'
+        '++mappings;peer_mask|=1U<<peer;return p;}')
+    header.write_text(text)
+    source = tmp_path/'mem.cpp'
+    source.write_text(r'''
+#include <cassert>
+#include <deep_ep/impls/ep/ubx_combine_ep16_wave_transport.hpp>
+using namespace deep_ep::ep16_wave;
+int main() {
+    alignas(32) uint8_t buffers[8*kRowBytes]{};
+    alignas(32) uint64_t marker[4]{};
+    Link links[]={{1,2,5,0},{1,2,5,0},{2,2,5,0},{3,0,6,0}};
+    MemStream m;
+    m.Init(0x100000,{reinterpret_cast<uintptr_t>(buffers)},links,4,5);
+    assert(mappings==2 && peer_mask==((1U<<1)|(1U<<2)));
+    for(unsigned i=0;i<20;++i)m.EnqueuePut(1,0,0x200000,kRowBytes,true);
+    m.PublishWave(2,0,7,{reinterpret_cast<uintptr_t>(marker)});
+    m.QuietAll();assert(mappings==2);
+}
+''')
+    binary = tmp_path/'mem'
+    subprocess.run([cc, '-D__CCE_KT_TEST__', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-I'+str(stubs), '-I'+str(ROOT/'deep_ep/include'),
+                    str(source), '-o', str(binary)], check=True, capture_output=True, text=True)
+    subprocess.run([str(binary)], check=True, capture_output=True, text=True)

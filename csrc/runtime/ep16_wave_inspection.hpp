@@ -8,8 +8,9 @@ namespace deepep::ep16_wave {
 using InspectionRow = std::array<uint64_t,8>;
 struct InspectionCounts { uint32_t allocated, active; };
 inline InspectionCounts ValidateInspection(const std::array<InspectionRow,128>& rows,
-                                           uint32_t rank, const std::array<int,128>& owners)
+                                           uint32_t rank, const std::array<int,128>& owners, uint32_t fmOwnersPerPeer=1)
 {
+    if(fmOwnersPerPeer<1 || fmOwnersPerPeer>4) throw std::invalid_argument("Invalid FM owner count");
     if(rank>=16) throw std::invalid_argument("Invalid inspection rank");
     std::set<uint64_t> allocated,active;
     std::array<std::map<uint64_t,int>,4> writer;
@@ -33,8 +34,8 @@ inline InspectionCounts ValidateInspection(const std::array<InspectionRow,128>& 
         if(owner<0) continue;
         const uint32_t peer=i/8, qp=i%8;
         const bool fm=peer/4==rank/4;
-        const int expected=fm ? int((peer^rank)-1) : int(3+qp);
-        if(peer==rank || owner!=expected || (fm && qp!=0) || !r[2])
+        const int expected=fm ? int((peer^rank)-1) : int(3*fmOwnersPerPeer+qp);
+        if(peer==rank || owner!=expected || (fm && (qp!=0 || fmOwnersPerPeer!=1)) || !r[2])
             throw std::runtime_error("Invalid or unallocated active queue owner");
         active.insert(r[2]);
         for(unsigned j=0;j<4;++j) {

@@ -23,6 +23,7 @@ def parser():
     result.add_argument("--combine-version", choices=["baseline", "direct", "4x4", "reduce8", "pairfold"], default="baseline")
     result.add_argument("--wave-fm", choices=["urma", "mem"], default="urma")
     result.add_argument("--wave-tokens", type=int, choices=[32, 64, 128, 256], default=32)
+    result.add_argument("--wave-fm-owners-per-peer", type=int, choices=[1,2,3,4], default=1)
     result.add_argument("--wave-clos-owners", type=int, choices=[3, 6, 8], help="Topology-dependent compact11 owner budget")
     result.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 32, 48, 64, 256])
     result.add_argument("--hidden", type=int, default=3584)
@@ -294,6 +295,7 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         handle_format=args.handle_format, capacity=capacity,
         wave_fm=args.wave_fm if args.combine_version!="baseline" else None,
         wave_tokens=args.wave_tokens if args.combine_version!="baseline" else None,
+        wave_fm_owners_per_peer=args.wave_fm_owners_per_peer if args.combine_version!="baseline" else None,
         wave_clos_owners=args.wave_clos_owners if args.combine_version!="baseline" else None,
         received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
         model_error=getattr(args, "model_error", None),
@@ -310,6 +312,7 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         row = dict(combine_version=args.combine_version,
                    wave_fm=args.wave_fm if args.combine_version!="baseline" else None,
                    wave_tokens=args.wave_tokens if args.combine_version!="baseline" else None,
+                   wave_fm_owners_per_peer=args.wave_fm_owners_per_peer if args.combine_version!="baseline" else None,
                    wave_clos_owners=args.wave_clos_owners if args.combine_version!="baseline" else None,
                    slow_mean_us=max(means),
                    med_mean_us=statistics.median(means), slow_p99_us=slow_p99,

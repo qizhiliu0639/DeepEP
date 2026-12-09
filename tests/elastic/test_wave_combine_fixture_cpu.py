@@ -58,7 +58,7 @@ def test_prepare_copies_only_real_rows_and_close_drops_pins(monkeypatch, topolog
     wave=Wave()
     def from_dispatch(native, session, used_stream, selected, handle, gather, **options):
         assert selected==topology and used_stream is stream
-        assert options == dict(capacity=512,wave_tokens=wave_tokens,clos_owners=owners,fm=fm,clos='urma')
+        assert options == dict(capacity=512,wave_tokens=wave_tokens,clos_owners=owners,fm=fm,clos='urma',fm_owners_per_peer=1)
         assert gather({'rank':0}) == ['gathered']
         return wave
     monkeypatch.setattr(ep16_wave.WaveCombine,'from_dispatch',from_dispatch)
@@ -71,7 +71,7 @@ def test_prepare_copies_only_real_rows_and_close_drops_pins(monkeypatch, topolog
     counts.detach=lambda:counts; counts.cpu=lambda:counts; counts.sum=lambda:counts; counts.item=lambda:7
     handle=SimpleNamespace(rank=0,num_tokens=128,expert_recv_counts=counts)
     reference=SimpleNamespace(host_gather=lambda args,snapshot,label:['gathered'])
-    adapter=fixture.prepare_wave(None,handle,Tensor(),128,topology,reference,[[[]]*128]*16,SimpleNamespace(wave_fm=fm,wave_tokens=wave_tokens,wave_clos_owners=owners),0)
+    adapter=fixture.prepare_wave(None,handle,Tensor(),128,topology,reference,[[[]]*128]*16,SimpleNamespace(wave_fm=fm,wave_tokens=wave_tokens,wave_clos_owners=owners,wave_fm_owners_per_peer=1),0)
     assert ('allocate',7) in calls and ('slice',7) in calls
     assert adapter.invoke()==('output',None,None)
     adapter.close(); adapter.close()

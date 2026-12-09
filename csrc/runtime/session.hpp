@@ -123,7 +123,7 @@ public:
         dispatch_control_layout_ = layout;
         dispatch_controls_valid_ = true;
     }
-    using WaveIdentity = std::array<uint64_t, 9>;
+    using WaveIdentity = std::array<uint64_t, 10>;
     bool check_wave_pin(const WaveIdentity& identity, uintptr_t stream) const {
         check_context();
         if (wave_pinned_ && (wave_identity_ != identity || wave_stream_ != stream))

@@ -25,6 +25,13 @@ int main() {
  fails([&]{ValidateInspection(rows,0,owners);}); rows[16]=saved;
  rows[32][7]=32; fails([&]{ValidateInspection(rows,0,owners);}); rows[32][7]=8;
  owners[32]=4; fails([&]{ValidateInspection(rows,0,owners);}); owners[32]=3;
+ auto memOwners=owners;
+ for(unsigned p=1;p<16;++p)for(unsigned q=0;q<8;++q)
+  memOwners[p*8+q]=(p<4 || q>=6)?-1:int(9+q);
+ auto memCounts=ValidateInspection(rows,0,memOwners,3);
+ assert(memCounts.allocated==11 && memCounts.active==6);
+ fails([&]{ValidateInspection(rows,0,memOwners,1);});
+ memOwners[32]=10;fails([&]{ValidateInspection(rows,0,memOwners,3);});
  rows[32][2]=999999; fails([&]{ValidateInspection(rows,0,owners);});
 }
 '''

@@ -61,9 +61,9 @@ int main() {
     for (unsigned bank=0;bank<2;++bank) {
         for (unsigned stage=0;stage<2;++stage) for (unsigned wave=0;wave<16;++wave) {
             const auto start=l.Wave(bank,stage,0,0,wave);
-            for (unsigned peer=0;peer<16;++peer) for (unsigned lane=0;lane<2;++lane) {
+            for (unsigned peer=0;peer<16;++peer) for (unsigned lane=0;lane<4;++lane) {
                 const auto address=l.Wave(bank,stage,peer,lane,wave);
-                assert(address==start+(peer*2+lane)*128);
+                assert(address==start+(peer*4+lane)*128);
                 assert(address>=l.control && address+128<=l.control+512*1024);
                 assert(used.insert(address).second);
             }
@@ -90,7 +90,7 @@ int main() {
             assert(used.insert(address).second);
         }
     }
-    assert(used.size()==2048+1792+112+96);
+    assert(used.size()==4096+1792+112+96);
 }
 ''')
     root=Path(__file__).resolve().parents[2]

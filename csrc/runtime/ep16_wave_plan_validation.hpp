@@ -32,7 +32,9 @@ inline void Validate(Plan& p,uint32_t rank,uint64_t capacity) {
  require((c.stride==7168||c.stride==8192)&&(c.waveTokens==32||c.waveTokens==64||(c.topology==0&&(c.waveTokens==128||c.waveTokens==256)))&&c.fixedOwner<=1,"Unsupported wave stride/options");
  require(c.fmTransport<=1&&c.closTransport<=2,"Invalid wave transport");
  require(c.closTransport!=2||c.topology==1,"MEM UB requires group4");
- require(c.sendCores==3+c.closOwners && ((c.closTransport==2&&c.closOwners==0)||
+ require(c.fmOwnersPerPeer>=1&&c.fmOwnersPerPeer<=4&&(!c.fmTransport||c.fmOwnersPerPeer==1),"Wave FM owner count invalid");
+ const uint32_t fmCores=3*c.fmOwnersPerPeer;
+ require(c.sendCores==fmCores+c.closOwners && ((c.closTransport==2&&c.closOwners==0)||
   (c.topology==1?(c.closOwners==3||c.closOwners==6):(c.closOwners==6||c.closOwners==8))),"Wave owner count invalid");
  require(c.sendCount==0&&c.taskCount==0,"Original plan must not contain bound descriptor counts");
  for(auto x:c.reserved)require(x==0,"Reserved config words nonzero");
@@ -47,7 +49,7 @@ inline void Validate(Plan& p,uint32_t rank,uint64_t capacity) {
  auto row=[&](uint64_t x){require(x<65536,"Wave local row exceeds Dispatch domain");p.hasRows=true;p.maxRow=std::max(p.maxRow,x);};
  require(uint64_t(c.incomingCount[0])+c.incomingCount[1]==p.incoming.size()&&uint64_t(c.outgoingCount[0])+c.outgoingCount[1]==p.outgoing.size(),"Wave link counts mismatch");
  for(const auto* links:{&p.incoming,&p.outgoing})for(const auto& l:*links)
-  require(l.peer<16&&l.peer!=rank&&l.lane<2&&l.owner<56&&l.transport<=1,"Wave link out of range");
+  require(l.peer<16&&l.peer!=rank&&l.lane<w::kOwnerLanes&&l.owner<56&&l.transport<=1,"Wave link out of range");
  for(const auto* links:{&p.incoming,&p.outgoing}) {
   size_t first=0;
   for(unsigned stage=0;stage<2;++stage){
@@ -57,11 +59,17 @@ inline void Validate(Plan& p,uint32_t rank,uint64_t capacity) {
    first=last;
   }
  }
+ for(const auto& l:p.incoming) {
+  const bool fm=l.peer/4==rank/4;
+  require(l.transport==(fm?c.fmTransport:uint32_t(c.closTransport==1)),"Wave incoming transport mismatch");
+  if(l.owner<c.sendCores)require(fm?(l.lane<c.fmOwnersPerPeer&&l.owner==((l.peer^rank)-1)*c.fmOwnersPerPeer+l.lane):(l.owner>=fmCores&&l.lane<2),"Wave incoming sender owner invalid");
+  else require(l.owner==c.sendCores&&l.transport==0&&l.lane==0,"Wave incoming MEM publisher owner invalid");
+ }
  for(auto& l:p.outgoing) {
   const bool fm=l.peer/4==rank/4;
   require(l.transport==(fm?c.fmTransport:uint32_t(c.closTransport==1)),"Wave outgoing transport mismatch");
-  if(l.owner<c.sendCores)require(fm?l.owner==(l.peer^rank)-1:l.owner>=3,"Wave sender owner invalid");
-  else require(l.owner==c.sendCores && l.transport==0,"Wave MEM publisher owner invalid");
+  if(l.owner<c.sendCores)require(fm?(l.lane<c.fmOwnersPerPeer&&l.owner==((l.peer^rank)-1)*c.fmOwnersPerPeer+l.lane):(l.owner>=fmCores&&l.lane<2),"Wave sender owner invalid");
+  else require(l.owner==c.sendCores && l.transport==0 && l.lane==0,"Wave MEM publisher owner invalid");
  }
 
  auto ranges=[&](const std::vector<w::Range>& rs,size_t count,bool sends) {
@@ -71,7 +79,7 @@ inline void Validate(Plan& p,uint32_t rank,uint64_t capacity) {
    require(r.begin==next&&uint64_t(r.begin)+r.count<=count,"Wave range overlap or overflow");next+=r.count;
    require(!r.count||(wave<(c.bs+c.waveTokens-1)/c.waveTokens&&(sends?core<c.sendCores:core>c.sendCores)),"Wave range core/wave invalid");
    for(uint32_t j=0;j<r.count;++j)if(sends){const auto& s=p.sends[r.begin+j];
-    require(s.peer<16&&s.peer!=rank&&s.sourceIsStage==stage&&s.ownerLane<2&&s.reserved==0&&address(s.destination),"Wave send descriptor invalid");
+    require(s.peer<16&&s.peer!=rank&&s.sourceIsStage==stage&&s.ownerLane<w::kOwnerLanes&&s.reserved==0&&address(s.destination),"Wave send descriptor invalid");
     if(stage)require(layout.stageBank&&s.source>=layout.stage&&s.source-layout.stage<=layout.stageBank-w::kRowBytes&&address(s.source),"Wave staged source invalid");else row(s.source);
     bool found=false;size_t first=stage?c.outgoingCount[0]:0,last=first+c.outgoingCount[stage];
     for(size_t n=first;n<last;++n){const auto& l=p.outgoing[n];if(l.peer==s.peer&&l.owner==core&&l.lane==s.ownerLane){found=true;if(!stage&&l.transport==1)p.urmaExpert=true;}}

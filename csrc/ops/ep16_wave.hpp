@@ -51,7 +51,7 @@ class PreparedEp16Wave {
   plan_.required=plan.attr("required_bytes").cast<uint64_t>();
   wave_host::Validate(plan_,session_->rank(),session_->capacity());
   const auto& c=plan_.config;
-  identity_={c.topology,c.capacity,c.stride,c.fixedOwner,c.waveTokens,c.sendCores,c.fmTransport,c.closTransport,c.closOwners};
+  identity_={c.topology,c.capacity,c.stride,c.fixedOwner,c.waveTokens,c.sendCores,c.fmTransport,c.closTransport,c.closOwners,c.fmOwnersPerPeer};
   const bool initialized=session_->check_wave_pin(identity_,stream);
   auto torch=py::module_::import("torch");
   auto device=py::str("npu:"+std::to_string(device_));
@@ -79,7 +79,7 @@ class PreparedEp16Wave {
    const auto data=bytes(name);copy(data.data(),data.size());
   }
   std::array<int,128> owners; owners.fill(-1);
-  for(const auto& l:plan_.outgoing)if(l.transport==1){const auto qp=l.peer/4==c.rank/4?0:l.owner-3;auto& owner=owners[l.peer*8+qp];
+  for(const auto& l:plan_.outgoing)if(l.transport==1){const auto qp=l.peer/4==c.rank/4?0:l.owner-3*c.fmOwnersPerPeer;auto& owner=owners[l.peer*8+qp];
    if(owner!=-1&&owner!=int(l.owner))throw std::invalid_argument("Conflicting wave QP owners");
    owner=l.owner;
   }
@@ -92,7 +92,7 @@ class PreparedEp16Wave {
   }
   if(aclrtMemcpy(rows.data(),sizeof(rows),reinterpret_cast<void*>(ptr(inspection)),sizeof(rows),ACL_MEMCPY_DEVICE_TO_HOST)!=ACL_SUCCESS)
    throw std::runtime_error("Wave inspection readback failed");
-  const auto counts=ep16_wave::ValidateInspection(rows,c.rank,owners); allocated_=counts.allocated;active_=counts.active;
+  const auto counts=ep16_wave::ValidateInspection(rows,c.rank,owners,c.fmOwnersPerPeer); allocated_=counts.allocated;active_=counts.active;
   if(!initialized){
    const deep_ep::ep16_wave::Layout layout(static_cast<deep_ep::ep16_wave::Topology>(c.topology),c.capacity,c.stride,c.fixedOwner);
    deep_ep::reset_wave(reinterpret_cast<uintptr_t>(session_->workspace()),layout.control,reinterpret_cast<void*>(stream));

@@ -158,6 +158,18 @@ class ScheduleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.prepare('4x4',r,w,rows,wave_tokens=128)
 
+    def test_multi_mem_owners_dual_bank_numerics(self):
+        for topology in ('direct','4x4','reduce8','pairfold'):
+            for owners in (2,3,4):
+                memory=None
+                for epoch in (1,2,3):
+                    r,w,rows,expert,values=fixture(35,seed=epoch+owners)
+                    plans=m.prepare(topology,r,w,rows,capacity=128,fm='mem',
+                                    fm_owners_per_peer=owners,clos_owners=6)
+                    outputs,memory,_=schedule(plans,expert,seed=epoch,memory=memory,epoch=epoch)
+                    for (source,token),vs in values.items():
+                        self.assertEqual(outputs[source,token],oracle(topology,source,r[source][token],vs,w[source][token]))
+
     def test_memub_any_owner(self):
         r,w,rows,expert,values=fixture(128,seed=21)
         for fixed in (False,True):

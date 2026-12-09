@@ -1,10 +1,10 @@
-"""Immutable host preparation for EP16 wave ABI v4 (no torch dependency)."""
+"""Immutable host preparation for EP16 wave ABI v5 (no torch dependency)."""
 from dataclasses import dataclass
 import math
 import struct
 
 _NAMES = {'direct': 0, '4x4': 1, 'reduce8': 2, 'pairfold': 3}
-_ABI = 4
+_ABI = 5
 _MIB = 1 << 20
 _BASE = 1024 * _MIB
 
@@ -58,7 +58,7 @@ def _remote_group(group, own):
 
 def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity=512,
             wave_tokens=32, fm='urma', clos='urma', clos_owners=6, fixed_owner=True,
-            stride=7168, relay_dtype='bf16'):
+            stride=7168, relay_dtype='bf16', fm_owners_per_peer=1):
     """Validate real Dispatch rows and pack sixteen plans for the native ABI.
 
     Invalid TopK entries use -1; weights are the original, uncompressed FP32
@@ -96,7 +96,10 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
     elif clos_owners not in (6,8):
         raise ValueError('requires 6 or 8 Clos owners')
     nclos = 0 if clos == 'mem_ub' else clos_owners
-    nsend = 3+nclos
+    if type(fm_owners_per_peer) is not int or fm_owners_per_peer not in (1,2,3,4) or (fm=='urma' and fm_owners_per_peer!=1):
+        raise ValueError('FM MEM requires 1..4 owners per peer; URMA requires one')
+    nfm = 3*fm_owners_per_peer
+    nsend = nfm+nclos
     layout = Layout(topology,capacity,fixed_owner,stride)
     rows = {}
     for rank, entries in enumerate(expanded_rows):
@@ -126,7 +129,8 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
 
     def owner(sender,peer,token):
         if sender//4 == peer//4:
-            return (sender ^ peer)-1,0
+            lane = token%fm_owners_per_peer
+            return ((sender ^ peer)-1)*fm_owners_per_peer+lane,lane
         if not nclos:
             raise ValueError('unexpected Clos stage0 in mem_ub mode')
         if topology == '4x4' and fixed_owner:
@@ -138,12 +142,12 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
         index = peers.index(peer)
         if topology == '4x4' and fixed_owner and nclos == 6:
             lane = token%2
-            return 3+2*index+lane,lane
+            return nfm+2*index+lane,lane
         if topology == 'pairfold' and nclos == 8:
             heavy = [p for p in peers if p%4 == sender%4][:2]
             if peer in heavy and token%2:
-                return 9+heavy.index(peer),1
-        return 3+index%nclos,0
+                return nfm+6+heavy.index(peer),1
+        return nfm+index%nclos,0
 
     def link(sender,peer,stage,core,lane,transport):
         record = (peer,lane,core,transport)
@@ -258,7 +262,7 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
         outs=[sorted(x) for x in outgoing[rank]]
         config=struct.pack('<24I',_ABI,_NAMES[topology],rank,capacity,bs,stride,wave_tokens,int(fixed_owner),
                            nsend,int(fm=='urma'),{'mem':0,'urma':1,'mem_ub':2}[clos],nclos,
-                           len(ins[0]),len(ins[1]),len(outs[0]),len(outs[1]),*([0]*8))
+                           len(ins[0]),len(ins[1]),len(outs[0]),len(outs[1]),0,0,fm_owners_per_peer,*([0]*5))
         result.append(Plan(config,send_data,task_data,send_ranges,task_ranges,
                            b''.join(struct.pack('<4I',*x) for stage in ins for x in stage),
                            b''.join(struct.pack('<4I',*x) for stage in outs for x in stage),layout.end))

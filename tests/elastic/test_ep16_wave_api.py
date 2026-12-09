@@ -48,3 +48,30 @@ def test_real_snapshot_key_mapping(monkeypatch):
     monkeypatch.setattr(api.WaveCombine,'from_metadata',classmethod(lambda cls,*a,**kw:captured.append((a,kw))))
     api.WaveCombine.from_dispatch(None,None,types.SimpleNamespace(synchronize=lambda:None),'reduce8',snapshots[0],lambda s:snapshots)
     assert captured[0][0][4:]==(r,w,rows)
+
+
+def test_mem_owner_partition_preserves_payloads_and_tasks():
+    import struct
+    import pytest
+    from collections import Counter
+    r,w,rows,_,_=fixture(35)
+    for topology in ('direct','4x4','reduce8','pairfold'):
+        reference=m.prepare(topology,r,w,rows,fm='mem',clos_owners=6)
+        for n in (1,2,3,4):
+            plans=m.prepare(topology,r,w,rows,fm='mem',clos_owners=6,fm_owners_per_peer=n)
+            for rank,(base,p) in enumerate(zip(reference,plans)):
+                cfg=struct.unpack('<24I',p.config)
+                assert cfg[0]==5 and cfg[8]==3*n+6 and cfg[18]==n
+                assert p.required_bytes==base.required_bytes
+                def sends(plan):
+                    return Counter(struct.unpack_from('<QQII',plan.sends,i) for i in range(0,len(plan.sends),32))
+                assert sends(p)==sends(base)
+                assert Counter(p.tasks[i:i+160] for i in range(0,len(p.tasks),160))==Counter(base.tasks[i:i+160] for i in range(0,len(base.tasks),160))
+                for i in range(0,len(p.outgoing),16):
+                    peer,lane,owner,transport=struct.unpack_from('<4I',p.outgoing,i)
+                    if owner<cfg[8] and peer//4==rank//4:
+                        assert lane<n and owner==((peer^rank)-1)*n+lane and transport==0
+                    elif owner<cfg[8]: assert owner>=3*n
+    for invalid in (0,5,True,1.5):
+        with pytest.raises(ValueError):m.prepare('4x4',r,w,rows,fm='mem',fm_owners_per_peer=invalid)
+    with pytest.raises(ValueError):m.prepare('4x4',r,w,rows,fm='urma',fm_owners_per_peer=2)
