@@ -16,7 +16,9 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
     raw_writers=set(); outputs={}
     ready_cursor=[[0,0] for _ in range(16)]; partial_cursor=[0]*16
     def summary(rank,kind,stage,wave):
-        if kind=='incoming' and not links(rank,stage,False):return True
+        if kind=='incoming':
+            if not links(rank,stage,False):return True
+            if len(links(rank,stage,False))==1:return ready(rank,stage,wave)
         return memory[rank].get((((epoch-1)&1),kind,stage,wave),0)>=epoch
     def mark_summary(rank,kind,stage,wave):
         memory[rank][(((epoch-1)&1),kind,stage,wave)]=epoch
@@ -85,7 +87,7 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
                     # and MEM publication independently from all compute cores.
                     for stage in (0,1):
                         cursor=ready_cursor[rank][stage]
-                        if cursor<waves and not links(rank,stage,False):
+                        if cursor<waves and len(links(rank,stage,False))<=1:
                             ready_cursor[rank][stage]=waves;progress=True
                         elif cursor<waves and ready(rank,stage,cursor):
                             mark_summary(rank,'incoming',stage,cursor)

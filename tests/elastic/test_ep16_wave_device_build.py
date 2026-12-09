@@ -38,6 +38,7 @@ int main() {
     u.QuietAll(); assert(wave_stub::so==1 && wave_stub::quiets==1);
     u.QuietAll(); assert(wave_stub::so==1);
     // A Wave SO through an alias already covers all prior shared-SQ RO.
+    u.ExpectWaves(5,1);
     u.EnqueuePut(4,0,0x200000,kRowBytes);
     u.PublishWave(5,128,1,{});
     u.QuietAll(); assert(wave_stub::so==2);
@@ -134,6 +135,15 @@ int main() {
     assert(wide_reads==wide);  // followers use 32B reads, never 4/7KiB snapshots
     k.epoch_=9;
     assert(!k.IncomingReady(1,0) && !k.PartialReady(0));
+    // A single incoming Link bypasses even a newer coordinator summary.
+    config.incomingCount[1]=1;config.topology=uint32_t(Topology::Direct);
+    set(k.l_.WaveReady(1,1,0),100);
+    set(k.l_.Wave(1,1,4,1,0),7);
+    wide=wide_reads;assert(!k.IncomingReady(1,0));
+    set(k.l_.Wave(1,1,4,1,0),9);assert(k.IncomingReady(1,0));
+    assert(wide_reads==wide);
+    k.core_=9;k.readyWaves_[1]=0;k.ProgressReady();
+    assert(k.readyWaves_[1]==1 && wide_reads==wide);
 }
 ''')
     binary=tmp_path/'ready'
@@ -329,4 +339,74 @@ int main(){
 ''')
     binary=tmp_path/'epoch'
     subprocess.run([compiler,'-D__CCE_KT_TEST__','-std=c++17','-Wall','-Wextra','-Werror','-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),str(source),'-o',str(binary)],check=True,capture_output=True,text=True)
+    subprocess.run([str(binary)],check=True,capture_output=True,text=True)
+
+
+def test_wave_batches_cover_aliases_last_cqe_and_counter_wrap(tmp_path):
+    """Execute production WQE builder/ring control, not network ordering semantics."""
+    source = tmp_path / 'batch.cpp'
+    source.write_text(r'''
+#include <cassert>
+#include <cstdint>
+#include <deep_ep/impls/ep/ubx_combine_ep16_wave_transport.hpp>
+using namespace deep_ep::ep16_wave;
+int main() {
+    alignas(64) uint8_t scratch[kUrmaScratch]{};
+    wave_vf_observer=[](){if(!wave_stub::in_flight.empty())++wave_stub::overlapped_builds;};
+    UrmaBatch u;
+    u.Init(0x100000,0,3,0,{reinterpret_cast<uintptr_t>(scratch)},Layout(Topology::Direct));
+    // Multiple logical Links/stages alias one physical SQ. Only the last
+    // marker across all of them requests a CQE.
+    u.ExpectWaves(4,2);u.ExpectWaves(5,1);
+    for(unsigned i=0;i<31;++i)u.EnqueuePut(4,128+i*32,0x200000+i*32,kRowBytes);
+    u.PublishWave(4,4096,1,{});
+    assert(wave_stub::doorbells==1 && wave_stub::unsignaled_so==1 && wave_stub::so==0);
+    for(unsigned i=0;i<63;++i)u.EnqueuePut(5,8192+i*32,0x300000+i*32,kRowBytes);
+    u.PublishWave(5,16384,1,{});
+    assert(wave_stub::doorbells==2 && wave_stub::unsignaled_so==2 && wave_stub::so==0);
+    assert(wave_stub::queue(4).cqe_cnt==0);
+    // Every request, including lanes 32..63, was built and copied.
+    for(unsigned i=0;i<63;++i) {
+        assert(wave_stub::posted_destinations[32+i]==8192+i*32);
+        assert(wave_stub::posted_sizes[32+i]==kRowBytes);
+        assert(wave_stub::posted_headers[32+i]==0);
+    }
+    assert(wave_stub::posted_sizes[95]==8 && wave_stub::posted_destinations[95]==16384);
+    u.PublishWave(4,32768,1,{});
+    assert(wave_stub::so==1 && wave_stub::queue(4).cqe_cnt==1);
+    u.QuietAll();assert(wave_stub::so==1);
+    assert(wave_stub::queue(4).sq_tail==wave_stub::queue(4).sq_head);
+    // A full 64-RO batch drains before a final marker on an independent SQ.
+    u.ExpectWaves(8,1);
+    for(unsigned i=0;i<64;++i)u.EnqueuePut(8,65536+i*32,0x400000+i*32,kRowBytes);
+    assert(wave_stub::so==1);
+    u.PublishWave(8,131072,1,{});u.QuietAll();assert(wave_stub::so==2);
+    // Ring-storage and unsigned producer/CQE counter wrap in the same batch.
+    auto& q=wave_stub::queue(4);
+    q.sq_head=q.sq_tail=UINT32_MAX-20;
+    q.cqe_cnt=q.cq_tail=UINT32_MAX;
+    wave_stub::accounted[1]=UINT32_MAX;wave_stub::covered[1]=q.sq_head;
+    u.ExpectWaves(4,1);const unsigned before=wave_stub::copies;
+    for(unsigned i=0;i<63;++i)u.EnqueuePut(4,262144+i*32,0x500000+i*32,kRowBytes);
+    u.PublishWave(4,524288,1,{});u.QuietAll();
+    assert(wave_stub::copies==before+2 && q.sq_head==43 && q.sq_tail==43);
+    assert(q.cqe_cnt==0 && q.cq_tail==0);
+    // RO-only pressure still reserves a same-SQ signaled completion, drains,
+    // and can continue posting without overwriting live WQEs.
+    const unsigned signals=wave_stub::so;
+    for(unsigned i=0;i<2200;++i)u.EnqueuePut(4,i*32,0x600000,kRowBytes);
+    u.QuietAll();assert(wave_stub::so>=signals+3);
+    assert(q.sq_head==q.sq_tail);
+    assert(wave_stub::overlapped_builds>0);
+    assert(wave_stub::in_flight.empty());
+    bool slot4=false,slot5=false;
+    for(auto e:wave_stub::copy_events){assert(e==EVENT_ID4 || e==EVENT_ID5);slot4|=e==EVENT_ID4;slot5|=e==EVENT_ID5;}
+    assert(slot4 && slot5);
+}
+''')
+    binary = tmp_path / 'batch'
+    subprocess.run(['g++', '-D__CCE_KT_TEST__', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-I'+str(Path(__file__).parent/'wave_device_stubs'),
+                    '-I'+str(ROOT/'deep_ep/include'),str(source),'-o',str(binary)],
+                   check=True,capture_output=True,text=True)
     subprocess.run([str(binary)],check=True,capture_output=True,text=True)

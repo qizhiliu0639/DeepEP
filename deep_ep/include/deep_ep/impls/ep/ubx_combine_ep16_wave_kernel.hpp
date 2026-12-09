@@ -85,7 +85,7 @@ private:
     __aicore__ void ProgressReady() {
         for (uint32_t stage=0;stage<kStages;++stage) {
             auto& wave=readyWaves_[stage];
-            if (!c_->incomingCount[stage]) { wave=waves_; continue; }
+            if (c_->incomingCount[stage]<=1) { wave=waves_; continue; }
             if (wave<waves_ && ScanIncoming(stage,wave)) {
                 PublishEpoch(base_+l_.WaveReady(bank_,stage,wave));
                 ++wave;
@@ -99,6 +99,10 @@ private:
     }
     __aicore__ bool IncomingReady(uint32_t stage,uint32_t wave) {
         if (!c_->incomingCount[stage]) return true;
+        if (c_->incomingCount[stage]==1) {
+            const auto* p=incoming_+(stage ? c_->incomingCount[0] : 0);
+            return Ready(marker_,base_+l_.Wave(bank_,stage,p->peer,p->lane,wave),epoch_);
+        }
         if (core_==c_->sendCores) return wave<readyWaves_[stage];
         return Ready(marker_,base_+l_.WaveReady(bank_,stage,wave),epoch_);
     }
@@ -162,7 +166,7 @@ private:
             const auto* p=outgoing_+begin+i;
             if (p->owner!=core_) continue;
             const uint64_t off=l_.Wave(bank_,stage,c_->rank,p->lane,wave);
-            if (urma) u.PublishWave(p->peer,off,epoch_,marker_);
+            if (urma) u.PublishWave(p->peer,off,epoch_,marker_,wave+1==waves_);
             else m.PublishWave(p->peer,off,epoch_,marker_);
         }
     }
@@ -171,6 +175,8 @@ private:
         UrmaBatch u; MemStream m;
         if (urma) u.Init(base_,c_->rank,core_,core_<3 ? 0 : core_-3,ub_,l_);
         else m.Init(base_,ub_);
+        if (urma) for (uint32_t i=0;i<c_->outgoingCount[0]+c_->outgoingCount[1];++i)
+            if (outgoing_[i].owner==core_) u.ExpectWaves(outgoing_[i].peer,waves_);
         for (uint32_t i=0;i<c_->outgoingCount[0]+c_->outgoingCount[1];++i)
             if (outgoing_[i].owner==core_) Acquire(outgoing_[i].peer);
         uint32_t first=0,second=0;

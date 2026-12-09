@@ -10,7 +10,8 @@
 inline void trap(){ std::abort(); }
 inline struct { unsigned x=0; } threadIdx;
 struct dim3 { explicit dim3(unsigned){} };
-template<auto F,class... T> void asc_vf_call(dim3,T... args){ F(args...); }
+inline void (*wave_vf_observer)()=nullptr;
+template<auto F,class... T> void asc_vf_call(dim3,T... args){ if(wave_vf_observer)wave_vf_observer(); for(threadIdx.x=0;threadIdx.x<32;++threadIdx.x)F(args...);threadIdx.x=0; }
 enum event_t {EVENT_ID0,EVENT_ID1,EVENT_ID2,EVENT_ID3,EVENT_ID4,EVENT_ID5,EVENT_ID6,EVENT_ID7};
 namespace AscendC {
 enum class HardEvent { S_MTE2,MTE2_S,S_MTE3,MTE3_S,MTE3_MTE2,MTE2_MTE3,S_V,V_MTE3,MTE2_V,V_MTE2,V_S,MTE3_V };
