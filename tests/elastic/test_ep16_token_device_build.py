@@ -10,7 +10,7 @@ def test_token_header_api_shape(tmp_path,device_pass):
     compiler=shutil.which('g++')
     if compiler is None:pytest.skip('g++ required')
     source=tmp_path/'token.cpp'
-    source.write_text('#include <deep_ep/impls/ep/ubx_combine_ep16_token_kernel.hpp>\n')
+    source.write_text('#include <deep_ep/impls/ep/ubx_combine_ep16_token_kernel.hpp>\nvoid construct(){deep_ep::ep16_token::Kernel kernel;(void)kernel;}\n')
     subprocess.run([compiler,*(['-D__CCE_KT_TEST__'] if device_pass else []),'-std=c++17','-Wall','-Wextra','-Werror','-fsyntax-only',
                     '-I'+str(ROOT/'tests/elastic/wave_device_stubs'),'-I'+str(ROOT/'deep_ep/include'),str(source)],check=True,capture_output=True,text=True)
 

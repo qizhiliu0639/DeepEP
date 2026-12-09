@@ -125,7 +125,7 @@ private:
  }
  TPipe pipe_;TBuf<TPosition::VECCALC> buffer_;
  LocalTensor<uint8_t> ub_;LocalTensor<uint64_t> marker_;
- __ubuf__ const Config* c_;ep16_wave::Layout layout_;
+ __ubuf__ const Config* c_;ep16_wave::Layout layout_{ep16_wave::Topology::Group4};
  uint64_t base_,expert_,output_,epoch_;uint32_t core_,bank_;
 };
 } // namespace deep_ep::ep16_token
