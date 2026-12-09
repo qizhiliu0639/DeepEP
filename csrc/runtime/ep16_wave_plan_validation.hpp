@@ -34,6 +34,7 @@ inline void Validate(Plan& p,uint32_t rank,uint64_t capacity) {
  require(c.closTransport!=2||c.topology==1,"MEM UB requires group4");
  require(c.sendCores==3+c.closOwners && ((c.closTransport==2&&c.closOwners==0)||
   (c.topology==1?(c.closOwners==3||c.closOwners==6):(c.closOwners==6||c.closOwners==8))),"Wave owner count invalid");
+ require(c.sendCount==0&&c.taskCount==0,"Original plan must not contain bound descriptor counts");
  for(auto x:c.reserved)require(x==0,"Reserved config words nonzero");
  const w::Layout layout(static_cast<w::Topology>(c.topology),c.capacity,c.stride,c.fixedOwner);
  require(p.required==layout.end&&p.required<=capacity,"Wave workspace capacity mismatch");
@@ -68,7 +69,7 @@ inline void Validate(Plan& p,uint32_t rank,uint64_t capacity) {
   uint64_t next=0;
   for(size_t i=0;i<rs.size();++i){const auto& r=rs[i];const uint32_t core=i/32,stage=(i/16)%2,wave=i%16;
    require(r.begin==next&&uint64_t(r.begin)+r.count<=count,"Wave range overlap or overflow");next+=r.count;
-   require(!r.count||(wave<(c.bs+c.waveTokens-1)/c.waveTokens&&(sends?core<c.sendCores:core>=c.sendCores)),"Wave range core/wave invalid");
+   require(!r.count||(wave<(c.bs+c.waveTokens-1)/c.waveTokens&&(sends?core<c.sendCores:core>c.sendCores)),"Wave range core/wave invalid");
    for(uint32_t j=0;j<r.count;++j)if(sends){const auto& s=p.sends[r.begin+j];
     require(s.peer<16&&s.peer!=rank&&s.sourceIsStage==stage&&s.ownerLane<2&&s.reserved==0&&address(s.destination),"Wave send descriptor invalid");
     if(stage)require(layout.stageBank&&s.source>=layout.stage&&s.source-layout.stage<=layout.stageBank-w::kRowBytes&&address(s.source),"Wave staged source invalid");else row(s.source);

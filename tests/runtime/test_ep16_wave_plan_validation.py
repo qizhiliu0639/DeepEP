@@ -54,10 +54,20 @@ int main(int argc,char**argv){
             for wave in (128,256):
                 for p in plan.prepare('direct',ranks,weights,rows,wave_tokens=wave,clos_owners=8):run(p)
             p=plan.prepare('direct',ranks,weights,rows)[0]
-            self.assertEqual(struct.unpack_from('<I',p.config)[0],3)
-            # ABI v1/v2 lack the new status-summary contract and must fail admission.
-            for abi in (1,2,999):
+            self.assertEqual(struct.unpack_from('<I',p.config)[0],4)
+            # ABI v1/v2/v3 lack the new status-summary contract and must fail admission.
+            for abi in (1,2,3,999):
                 config=bytearray(p.config);struct.pack_into('<I',config,0,abi);run(p,True,(0,config))
+            config=bytearray(p.config);struct.pack_into('<I',config,16*4,1);run(p,True,(0,config))
+            # A continuous range table that assigns a final task to the reserved
+            # coordinator is rejected even though its descriptors are valid.
+            cfg=struct.unpack('<24I',p.config);ranges=bytearray(p.task_ranges)
+            counts=[struct.unpack_from('<II',ranges,i*8)[1] for i in range(56*32)]
+            source=next(i for i,n in enumerate(counts) if n)
+            counts[cfg[8]*32+16]=counts[source];counts[source]=0
+            begin=0
+            for i,n in enumerate(counts):struct.pack_into('<II',ranges,i*8,begin,n);begin+=n
+            run(p,True,(4,ranges))
             ranges=bytearray(p.send_ranges);struct.pack_into('<I',ranges,0,1);run(p,True,(3,ranges))
             tasks=bytearray(p.tasks);struct.pack_into('<I',tasks,136,9);run(p,True,(2,tasks))
 

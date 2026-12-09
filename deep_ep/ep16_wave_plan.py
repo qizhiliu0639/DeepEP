@@ -1,10 +1,10 @@
-"""Immutable host preparation for EP16 wave ABI v3 (no torch dependency)."""
+"""Immutable host preparation for EP16 wave ABI v4 (no torch dependency)."""
 from dataclasses import dataclass
 import math
 import struct
 
 _NAMES = {'direct': 0, '4x4': 1, 'reduce8': 2, 'pairfold': 3}
-_ABI = 3
+_ABI = 4
 _MIB = 1 << 20
 _BASE = 1024 * _MIB
 
@@ -158,7 +158,7 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
         link(sender,peer,stage,core,lane,transport)
 
     def task(rank,token,inputs,destination,stage,peer=0,remote=0):
-        core = nsend + task_serial[rank][stage]%(56-nsend)
+        core = nsend+1 + task_serial[rank][stage]%(55-nsend)
         task_serial[rank][stage] += 1
         packed = b''.join(struct.pack('<QfI',*item) for item in inputs)
         packed += bytes(16*(8-len(inputs)))

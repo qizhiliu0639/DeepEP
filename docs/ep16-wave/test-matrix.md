@@ -25,24 +25,34 @@ The runner assigns isolated SHMEM/HCCL ports and runtime environments, checks al
 
 Required evidence: real Dispatch metadata check, eager output plus signed-value graph replays, exact matching to each tree's BF16 reference, clock-alignment admission and per-rank samples. Report the original script's per-iteration16-rank mean and additionally slowest-rank mean, median rank mean and worst-rankP99. Retain per-case model error to unrounded FP32 golden for Wave. No performance success is claimed merely from process exit0.
 
-## Control layout ABI v3
+## Control layout ABI v4
 
 Wave and PartialDone status slots are grouped by wave for contiguous uncached
 reads. Payload offsets and total workspace size are unchanged. Rebuild the
 native extension and deploy its matching Python planner and JIT headers on all
-ranks; v1/v2 prepared plans are rejected. Do not mix revisions within a collective.
+ranks; v1/v2/v3 prepared plans are rejected. Do not mix revisions within a collective.
 
-The first reducer alone scans incoming Wave and PartialDone tables and publishes
+The first reducer is a pure coordinator: it owns no Tasks, scans incoming Wave
+and compute-core PartialDone tables, and publishes
 32B epoch summaries in unused control space (+192/200 KiB after the first MiB).
-It interleaves scans with its own computation; no blocking join waits for its own
-partial output. Followers poll only those uncached 32B summaries. Two-bank epoch
+The coordinator interleaves incoming/partial scans and MEM publication, while
+all Tasks run on higher core indices. Partial joins exclude the coordinator;
+ConsumerDone joins include it. Empty incoming stages require no summary stores.
+Followers poll only those uncached 32B summaries. Two-bank epoch
 checks and ConsumerDone credits still protect reuse.
 
 Status snapshots use UB [84,91) KiB, separate from payload, output, descriptors and
-transport scratch. The kernel allocates 192 KiB. Config, links and per-core ranges
+transport scratch. A distinct immutable epoch marker at111 KiB backs the
+coordinator's asynchronous summary/MEM writes; Read/Ready never overwrite it.
+A single exit drain precedes its ConsumerDone. Compute-core PartialDone markers
+still follow completed payload writes and direct-UB writers still acquire peer
+credits individually. The kernel allocates 192 KiB. Config, links and per-core ranges
 are cached in [112,116) KiB. Immutable descriptors use [128,192) KiB: an entire
-core's Send/Task slice when it fits, otherwise bounded chunks. Bank/address
-translation runs once at descriptor load, not inside the input/send hot loop.
+core's Send/Task slice when it fits, otherwise bounded chunks. Both bank-specific address tables are prepared and uploaded by native Host code
+before any launch. Config carries their per-bank lengths; each replay selects
+its epoch bank. Only local expert/final output row indices remain base-relative,
+so existing tensor binding/Graph APIs are unchanged. Device normalization and its
+five-region search are absent.
 Extreme skew still supports chunking; no assumption limits supported route size. ConsumerDone joins use the same snapshot; credit publication
 shares one immutable marker across peers and drains MTE3 before releasing it.
 Reducer output credits remain required for links written directly from UB.
@@ -82,3 +92,20 @@ three original-parameter cases; old 772ff7d BS128 timers do not describe P2.
 The failed P1 Pairfold URMA/64 case reached an AICPU exception during the initial
 HCCL all_reduce, before SHMEM/Wave initialization. It has no P1 Combine result.
 Preserve its logs and the 12 passing P1 results; do not relaunch its old matrix.
+
+## P3 validation
+
+P3 is based on e95287b and the user's BS256 stage analysis. Pure coordination and
+Host-bound bank descriptors change the prepared ABI to4. Native preparation
+validates original offsets/row bounds before deriving device addresses. Only
+actual remote partial destinations need a Host peer mapping; URMA/MemStream send
+destinations retain relative workspace offsets as required by those transports.
+The original immutable plan is retained for validation and reference checks.
+
+Check both banks, stale summaries, empty waves, skewed Dispatch, mixed raw and
+weighted outputs, direct-UB credits, asynchronous marker lifetime, and rejection
+of task ranges on the coordinator. Build the native extension as well as device
+kernels; do not reuse an ABI3 wheel. Use BS256 and historical baseline data only.
+Summary-publish timings include pipeline effects; predicted savings and a
+116.88us target are hypotheses until device runs establish them. WQE batch64 is
+outside this change: its existing builder has32 lanes.

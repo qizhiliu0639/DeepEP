@@ -5,7 +5,8 @@
 #include <torch/extension.h>
 #include <torch_npu/csrc/aten/common/from_blob.h>
 #include "runtime/session.hpp"
-#include "runtime/ep16_wave_plan_validation.hpp"
+#include "host/data_plane/shmem_host_rma.h"
+#include "runtime/ep16_wave_bound_plan.hpp"
 #include "runtime/ep16_wave_inspection.hpp"
 #include "kernels/ep/ep16_wave.hpp"
 #include "kernels/ep/inspect_ep16_wave.hpp"
@@ -54,12 +55,28 @@ class PreparedEp16Wave {
   const bool initialized=session_->check_wave_pin(identity_,stream);
   auto torch=py::module_::import("torch");
   auto device=py::str("npu:"+std::to_string(device_));
-  for(const char* name:{"config","sends","tasks","send_ranges","task_ranges","incoming","outgoing"}){
-   const auto data=bytes(name);
-   auto t=torch.attr("empty")(py::make_tuple(std::max<size_t>(data.size(),32)),py::arg("dtype")=torch.attr("uint8"),py::arg("device")=device);
-   if(!data.empty()&&aclrtMemcpy(reinterpret_cast<void*>(ptr(t)),data.size(),data.data(),data.size(),ACL_MEMCPY_HOST_TO_DEVICE)!=ACL_SUCCESS)
-    throw std::runtime_error("Wave descriptor copy failed");
+  // Bind both workspace banks while preparation is outside Graph capture.
+  // Local expert/output rows retain indices; their bases remain launch-bound.
+  const deep_ep::ep16_wave::Layout boundLayout(static_cast<deep_ep::ep16_wave::Topology>(c.topology),c.capacity,c.stride,c.fixedOwner);
+  const auto base=reinterpret_cast<uint64_t>(session_->workspace());
+  std::array<uint64_t,deep_ep::ep16_wave::kRanks> peers{};
+  peers[c.rank]=base;
+  for(const auto& task:plan_.tasks)if(task.remote&&!peers[task.peer]) {
+   peers[task.peer]=reinterpret_cast<uint64_t>(aclshmem_ptr(session_->workspace(),task.peer));
+   if(!peers[task.peer])throw std::invalid_argument("Wave partial destination has no peer mapping");
+  }
+  const auto bound=wave_host::BindBanks(plan_,boundLayout,base,peers);
+  auto copy=[&](const void* source,size_t size) {
+   auto t=torch.attr("empty")(py::make_tuple(std::max<size_t>(size,32)),py::arg("dtype")=torch.attr("uint8"),py::arg("device")=device);
+   if(size&&aclrtMemcpy(reinterpret_cast<void*>(ptr(t)),size,source,size,ACL_MEMCPY_HOST_TO_DEVICE)!=ACL_SUCCESS)
+    throw std::runtime_error("Wave bound descriptor copy failed");
    buffers_.push_back(t);
+  };
+  copy(&bound.config,sizeof(bound.config));
+  copy(bound.sends.data(),bound.sends.size()*sizeof(deep_ep::ep16_wave::Send));
+  copy(bound.tasks.data(),bound.tasks.size()*sizeof(deep_ep::ep16_wave::Task));
+  for(const char* name:{"send_ranges","task_ranges","incoming","outgoing"}) {
+   const auto data=bytes(name);copy(data.data(),data.size());
   }
   std::array<int,128> owners; owners.fill(-1);
   for(const auto& l:plan_.outgoing)if(l.transport==1){const auto qp=l.peer/4==c.rank/4?0:l.owner-3;auto& owner=owners[l.peer*8+qp];

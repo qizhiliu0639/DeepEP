@@ -108,35 +108,37 @@ int main() {
     assert(k.ScanIncoming(1,15) && dma_reads==2);
     assert(k.ScanIncoming(0,15) && dma_reads==2);
     // Sender slots are unused and stay zero; every reducer slot is required.
-    for(unsigned core=9;core<56;++core)set(k.l_.PartialDone(1,core,15),7);
-    assert(k.ReducersReady(k.base_+k.l_.PartialDone(1,0,15)) && dma_reads==3);
+    for(unsigned core=10;core<56;++core)set(k.l_.PartialDone(1,core,15),7);
+    assert(k.CoresReady(k.base_+k.l_.PartialDone(1,0,15),10) && dma_reads==3);
     set(k.l_.PartialDone(1,55,15),6);
-    assert(!k.ReducersReady(k.base_+k.l_.PartialDone(1,0,15)) && dma_reads==4);
+    assert(!k.CoresReady(k.base_+k.l_.PartialDone(1,0,15),10) && dma_reads==4);
     for(unsigned core=9;core<56;++core)set(k.l_.ConsumerDone(1,core),7);
-    assert(k.ReducersReady(k.base_+k.l_.ConsumerDone(1,0)) && dma_reads==5);
+    assert(k.CoresReady(k.base_+k.l_.ConsumerDone(1,0),9) && dma_reads==5);
     set(k.l_.ConsumerDone(1,9),5);
-    assert(!k.ReducersReady(k.base_+k.l_.ConsumerDone(1,0)) && dma_reads==6);
+    assert(!k.CoresReady(k.base_+k.l_.ConsumerDone(1,0),9) && dma_reads==6);
     alignas(32) uint64_t marker[4]{};
-    k.marker_={reinterpret_cast<uintptr_t>(marker)}; k.core_=9;k.waves_=1;
+    k.marker_={reinterpret_cast<uintptr_t>(marker)}; k.epochMarker_={reinterpret_cast<uintptr_t>(marker)};
+    for(unsigned i=0;i<4;++i)marker[i]=7;
+    k.core_=9;k.waves_=1;
     config.topology=uint32_t(Topology::Group4);
     set(k.l_.Wave(1,1,4,1,0),7);set(k.l_.Wave(1,1,15,0,0),7);
-    for(unsigned core=10;core<56;++core)set(k.l_.PartialDone(1,core,0),7);
-    // Epoch-2 summary values cannot authorize a new replay. The aggregator
-    // must return even while it is the final outstanding partial writer.
+    for(unsigned core=11;core<56;++core)set(k.l_.PartialDone(1,core,0),7);
+    // The coordinator has no partial slot. Only actual compute writers join;
+    // stale summaries do not authorize another replay.
     set(k.l_.PartialWaveReady(1,0),5);
     k.ProgressReady();
     assert(k.IncomingReady(0,0) && k.IncomingReady(1,0) && !k.PartialReady(0));
-    set(k.l_.PartialDone(1,9,0),7);k.ProgressReady();assert(k.PartialReady(0));
+    set(k.l_.PartialDone(1,10,0),7);k.ProgressReady();assert(k.PartialReady(0));
     unsigned wide=wide_reads; k.core_=3;
     assert(k.IncomingReady(0,0) && k.IncomingReady(1,0) && k.PartialReady(0));
     assert(wide_reads==wide);  // followers use 32B reads, never 4/7KiB snapshots
     k.epoch_=9;
-    assert(!k.IncomingReady(0,0) && !k.PartialReady(0));
+    assert(!k.IncomingReady(1,0) && !k.PartialReady(0));
 }
 ''')
     binary=tmp_path/'ready'
     subprocess.run([compiler,'-D__CCE_KT_TEST__','-std=c++17','-Wall','-Wextra','-Werror',
-                    '-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),str(source),'-o',str(binary)],
+                    '-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),'-I'+str(ROOT/'csrc'),str(source),'-o',str(binary)],
                    check=True,capture_output=True,text=True)
     subprocess.run([str(binary)],check=True,capture_output=True,text=True)
 
@@ -194,6 +196,7 @@ inline void Cast(LocalTensor<bfloat16_t> dst,LocalTensor<float> src,RoundMode,ui
 #include <cassert>
 #include <cstring>
 #include <vector>
+#include "runtime/ep16_wave_bound_plan.hpp"
 #define private public
 #include <deep_ep/impls/ep/ubx_combine_ep16_wave_kernel.hpp>
 #undef private
@@ -214,19 +217,28 @@ int main() {
         std::memcpy(memory+k.l_.direct+k.l_.directBank,expert.data(),8*kRowBytes);
     };
     auto clean=[](){assert(flushed==stores.size());for(auto& row:tokens)for(bool token:row)assert(!token);};
-    Range range{0,nTasks};k.tasks_=tasks.data();fill();
+    Range range{0,nTasks};fill();
+    deepep::wave_host::BoundBanks bound;
+    auto bind=[&](bool final){
+        deepep::wave_host::Plan plan;plan.tasks=tasks;plan.taskRanges.resize(32);
+        for(unsigned i=0;i<32;++i)plan.taskRanges[i]={unsigned(i<(final?16:0)?0:nTasks),0};
+        if(final)for(unsigned i=0;i<16;++i)plan.taskRanges[i]={0,0};
+        plan.taskRanges[final?16:0]={0,nTasks};
+        bound=deepep::wave_host::BindBanks(plan,k.l_,k.base_,{});
+        k.tasks_=bound.tasks.data()+nTasks;
+    };
     // Raw tasks cross the bounded descriptor-cache tail and repeatedly reuse both
     // pending output slots. Preserve all BF16 bits, including zero and NaN.
     for(unsigned r=0;r<8;++r){expert[r*kHidden]={0x8000};expert[r*kHidden+1]={uint16_t(0x7fc1+r)};}
     std::memcpy(memory+k.l_.direct+k.l_.directBank,expert.data(),8*kRowBytes);
     for(unsigned i=0;i<nTasks;++i){auto& t=tasks[i];t.count=1;t.inputs[0]={i%2?k.l_.direct+(i%8)*kRowBytes:i%8,1.f,unsigned(!(i%2))};t.destination=k.l_.stage+i*kRowBytes;}
-    k.InitOutputs();k.ComputeRange(&range,false);k.FinishOutputs();clean();
+    bind(false);k.InitOutputs();k.ComputeRange(&range,false);k.FinishOutputs();clean();
     for(unsigned i=0;i<nTasks;++i)assert(!std::memcmp(memory+k.l_.stage+k.l_.stageBank+i*kRowBytes,expert.data()+(i%8)*kHidden,kRowBytes));
     // Exact ordered FP32 mul/add, count zero, all ring tails and refill paths.
     fill();const unsigned counts[10]={0,1,3,4,5,8,1,8,3,5};
     for(unsigned i=0;i<nTasks;++i){auto& t=tasks[i];t.count=counts[i%10];t.destination=i;
         for(unsigned n=0;n<t.count;++n)t.inputs[n]={n%2?k.l_.direct+n*kRowBytes:n,float(n+1)/32.f,unsigned(!(n%2))};}
-    k.InitOutputs();k.ComputeRange(&range,true);k.FinishOutputs();clean();
+    bind(true);k.InitOutputs();k.ComputeRange(&range,true);k.FinishOutputs();clean();
     for(unsigned i=0;i<nTasks;++i)for(unsigned j=0;j<kHidden;++j){float sum=0;
         for(unsigned n=0;n<counts[i%10];++n){const float product=widen(expert[n*kHidden+j].value)*float(n+1)/32.f;sum=n?sum+product:product;}
         assert(output[i*kHidden+j].value==narrow(sum));}
@@ -236,7 +248,7 @@ int main() {
     // Reusing an output slot changes its writer from MTE2 to Vector and back.
     for(unsigned i=0;i<nTasks;++i){auto& t=tasks[i];t.count=(i%3==0 ? 1 : 3);t.destination=k.l_.stage+i*kRowBytes;
         for(unsigned n=0;n<t.count;++n)t.inputs[n]={n%2?k.l_.direct+n*kRowBytes:n,t.count==1?1.f:float(n+1)/32.f,unsigned(!(n%2))};}
-    k.InitOutputs();k.ComputeRange(&range,false);k.FinishOutputs();clean();
+    bind(false);k.InitOutputs();k.ComputeRange(&range,false);k.FinishOutputs();clean();
     for(unsigned i=0;i<nTasks;++i)for(unsigned j=0;j<kHidden;++j){float sum=0;
         for(unsigned n=0;n<tasks[i].count;++n){float product=widen(expert[n*kHidden+j].value)*tasks[i].inputs[n].weight;sum=n?sum+product:product;}
         assert(reinterpret_cast<bfloat16_t*>(memory+k.l_.stage+k.l_.stageBank+i*kRowBytes)[j].value==narrow(sum));}
@@ -246,10 +258,16 @@ int main() {
         for(unsigned n=0;n<t.count;++n)t.inputs[n]={n%2?k.l_.direct+n*kRowBytes:n,float(n+1)/32.f,unsigned(!(n%2))};}
     // A fitting whole-core descriptor set is normalized once, then reused
     // across ranges without another GM read or another bank translation.
-    Config config{};config.sendCores=9;k.c_=&config;k.core_=9;
+    Config config{};config.sendCores=9;k.c_=&config;k.core_=10;
     Range ranges[32]{};
     for(unsigned i=17;i<32;++i)ranges[i]={3,0};
-    ranges[16]={0,3};k.ranges_=ranges;k.CacheDescriptors();
+    ranges[16]={0,3};k.ranges_=ranges;
+    deepep::wave_host::Plan small;small.tasks.assign(tasks.begin(),tasks.begin()+3);
+    small.taskRanges.assign(ranges,ranges+32);
+    auto smallBound=deepep::wave_host::BindBanks(small,k.l_,k.base_,{});
+    config.taskCount=3;config.sendCount=0;
+    Send dummy{};k.sends_=&dummy;k.tasks_=smallBound.tasks.data();k.SelectBankDescriptors();
+    assert(k.tasks_==smallBound.tasks.data()+3);k.CacheDescriptors();
     assert(k.descriptorsCached_ && metadata_reads==7);
     k.InitOutputs();
     for(unsigned repeat=0;repeat<2;++repeat)k.ComputeRange(ranges+16,true);
@@ -263,6 +281,52 @@ int main() {
 ''')
     binary=tmp_path/'pipeline'
     subprocess.run([compiler,'-D__CCE_KT_TEST__','-std=c++17','-Wall','-Wextra','-Werror','-ffp-contract=off',
-                    '-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),str(source),'-o',str(binary)],
+                    '-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),'-I'+str(ROOT/'csrc'),str(source),'-o',str(binary)],
                    check=True,capture_output=True,text=True)
+    subprocess.run([str(binary)],check=True,capture_output=True,text=True)
+
+
+def test_async_epoch_marker_is_immutable_until_coordinator_drain(tmp_path):
+    """Execute PublishEpoch while Ready overwrites separate scratch; defer DMA."""
+    compiler=shutil.which('g++')
+    if compiler is None:
+        pytest.skip('g++ required')
+    stubs=tmp_path/'epoch-stubs';shutil.copytree(Path(__file__).parent/'wave_device_stubs',stubs)
+    header=stubs/'kernel_operator.h';text=header.read_text()
+    text=text.replace('#include <cstdlib>',r'''#include <cstdlib>
+#include <cstring>
+#include <vector>
+struct Pending {void* dst;const void* src;size_t bytes;};
+inline std::vector<Pending> pending;inline unsigned drains=0;
+''')
+    text=text.replace('void SetGlobalBuffer(T*,uint32_t=0){}','T* p=nullptr;void SetGlobalBuffer(T* q,uint32_t=0){p=q;}')
+    text=text.replace('template<HardEvent> void SetFlag(event_t){} template<HardEvent> void WaitFlag(event_t){}',r'''
+template<HardEvent> void SetFlag(event_t){}
+template<HardEvent E> void WaitFlag(event_t){if constexpr(E==HardEvent::MTE3_S){++drains;for(auto p:pending)std::memcpy(p.dst,p.src,p.bytes);pending.clear();}}
+''')
+    text=text.replace('void DataCopy(GlobalTensor<T>,LocalTensor<T>,uint32_t){}',
+                      'void DataCopy(GlobalTensor<T> dst,LocalTensor<T> src,uint32_t n){pending.push_back({dst.p,reinterpret_cast<void*>(src.p),n*sizeof(T)});}')
+    text=text.replace('void DataCopy(LocalTensor<T>,GlobalTensor<T>,uint32_t){}',
+                      'void DataCopy(LocalTensor<T> dst,GlobalTensor<T> src,uint32_t n){std::memcpy(reinterpret_cast<void*>(dst.p),src.p,n*sizeof(T));}')
+    header.write_text(text)
+    source=tmp_path/'epoch.cpp';source.write_text(r'''
+#include <cassert>
+#define private public
+#include <deep_ep/impls/ep/ubx_combine_ep16_wave_kernel.hpp>
+#undef private
+using namespace deep_ep::ep16_wave;
+int main(){
+ alignas(32) uint64_t stable[4]={13,13,13,13},scratch[4]{},first[4]{},second[4]{},old[4]={7,7,7,7};
+ Kernel k;k.epochMarker_={reinterpret_cast<uintptr_t>(stable)};k.marker_={reinterpret_cast<uintptr_t>(scratch)};
+ k.PublishEpoch(reinterpret_cast<uint64_t>(first));assert(!first[0] && drains==0);
+ assert(!Ready(k.marker_,reinterpret_cast<uint64_t>(old),13));
+ k.PublishEpoch(reinterpret_cast<uint64_t>(second));
+ for(unsigned i=0;i<4;++i)scratch[i]=99;
+ assert(!second[0] && drains==0);
+ Fence<HardEvent::MTE3_S>();assert(drains==1 && pending.empty());
+ for(unsigned i=0;i<4;++i)assert(first[i]==13 && second[i]==13);
+}
+''')
+    binary=tmp_path/'epoch'
+    subprocess.run([compiler,'-D__CCE_KT_TEST__','-std=c++17','-Wall','-Wextra','-Werror','-I'+str(stubs),'-I'+str(ROOT/'deep_ep/include'),str(source),'-o',str(binary)],check=True,capture_output=True,text=True)
     subprocess.run([str(binary)],check=True,capture_output=True,text=True)

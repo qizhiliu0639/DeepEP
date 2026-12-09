@@ -8,7 +8,7 @@
 #endif
 namespace deep_ep::ep16_wave {
 constexpr uint32_t kRanks=16, kTopK=8, kCores=56, kHidden=3584, kRowBytes=7168;
-constexpr uint32_t kMaxWaves=16, kStages=2, kOwnerLanes=2, kAbi=3;
+constexpr uint32_t kMaxWaves=16, kStages=2, kOwnerLanes=2, kAbi=4;
 constexpr uint64_t kMiB=1ULL<<20, kBase=1024*kMiB, kLine=128;
 enum class Topology : uint32_t { Direct=0, Group4=1, Reduce8=2, Pairfold=3 };
 enum class Transport : uint32_t { Mem=0, Urma=1, MemUb=2 };
@@ -110,7 +110,10 @@ EP16_WAVE_INLINE constexpr uint32_t RangeIndex(uint32_t core,uint32_t stage,uint
 struct alignas(32) Config {
     uint32_t abi, topology, rank, capacity, bs, stride, waveTokens, fixedOwner;
     uint32_t sendCores, fmTransport, closTransport, closOwners;
-    uint32_t incomingCount[2], outgoingCount[2], reserved[8];
+    uint32_t incomingCount[2], outgoingCount[2];
+    // Original validated plans leave these zero; native prepare fills the
+    // lengths of each Host-bound descriptor bank before uploading Config.
+    uint32_t sendCount, taskCount, reserved[6];
 };
 static_assert(sizeof(Send)==32 && sizeof(Task)==160 && sizeof(Input)==16 && sizeof(Config)==96);
 static_assert(Layout(Topology::Direct).end-kBase==58*kMiB);

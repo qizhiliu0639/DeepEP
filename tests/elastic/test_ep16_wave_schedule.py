@@ -16,6 +16,7 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
     raw_writers=set(); outputs={}
     ready_cursor=[[0,0] for _ in range(16)]; partial_cursor=[0]*16
     def summary(rank,kind,stage,wave):
+        if kind=='incoming' and not links(rank,stage,False):return True
         return memory[rank].get((((epoch-1)&1),kind,stage,wave),0)>=epoch
     def mark_summary(rank,kind,stage,wave):
         memory[rank][(((epoch-1)&1),kind,stage,wave)]=epoch
@@ -33,7 +34,7 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
         return all((rank,peer,lane,owner,stage,wave) in signals
                    for peer,lane,owner,transport in links(rank,stage,False))
     def partial_join(rank,wave):
-        return all((rank,c,wave) in partial_done for c in range(configs[rank][8],56))
+        return all((rank,c,wave) in partial_done for c in range(configs[rank][8]+1,56))
     def publish(rank,core,stage,wave):
         for peer,lane,owner,transport in links(rank,stage,True):
             if owner==core:
@@ -80,30 +81,33 @@ def schedule(plans,expert,seed=0,memory=None,epoch=1):
                     sent.add(key); progress=True
             else:
                 if core==nsend:
-                    # The same actor computes and aggregates; delaying it must
-                    # never create a wait on its own unpublished partial row.
+                    # The coordinator owns no Tasks. It progresses summaries
+                    # and MEM publication independently from all compute cores.
                     for stage in (0,1):
                         cursor=ready_cursor[rank][stage]
-                        if cursor<waves and ready(rank,stage,cursor):
+                        if cursor<waves and not links(rank,stage,False):
+                            ready_cursor[rank][stage]=waves;progress=True
+                        elif cursor<waves and ready(rank,stage,cursor):
                             mark_summary(rank,'incoming',stage,cursor)
                             ready_cursor[rank][stage]+=1;progress=True
                     cursor=partial_cursor[rank]
                     if configs[rank][1]!=0 and cursor<waves and partial_join(rank,cursor):
                         mark_summary(rank,'partial',0,cursor)
                         partial_cursor[rank]+=1;progress=True
+                    if (rank,wave) not in published and summary(rank,'partial',0,wave):
+                        publish(rank,core,1,wave)
+                        published.add((rank,wave));progress=True
+                    assert not entries(rank,core,0,wave,'task') and not entries(rank,core,1,wave,'task')
+                    continue
                 key=(rank,core,wave)
                 if key not in partial_done and summary(rank,'incoming',0,wave):
                     for data in entries(rank,core,0,wave,'task'): task(rank,data,False)
                     partial_done.add(key); progress=True
-                # Sole MEM_UB publisher must observe ALL partial writers.
-                if core==nsend and (rank,wave) not in published and summary(rank,'partial',0,wave):
-                    publish(rank,core,1,wave)
-                    published.add((rank,wave)); progress=True
                 if key not in final_done and key in partial_done and summary(rank,'incoming',1,wave):
                     for data in entries(rank,core,1,wave,'task'): task(rank,data,True)
                     final_done.add(key); progress=True
         rounds+=1
-        expected_final=sum((56-cfg[8])*waves for cfg in configs)
+        expected_final=sum((55-cfg[8])*waves for cfg in configs)
         expected_send=sum(cfg[8]*2*waves for cfg in configs)
         remaining=(len(final_done)!=expected_final or len(sent)!=expected_send or len(partial_done)!=expected_final
                    or any(cfg[1]!=0 and partial_cursor[r]!=waves for r,cfg in enumerate(configs)))
