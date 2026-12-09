@@ -3,6 +3,17 @@
 #include <deep_ep/impls/ep/ubx_combine_ep16_wave_transport.hpp>
 
 namespace deep_ep::ep16_wave {
+// Controlled Ready-path experiments. Defaults retain the original shared slot.
+#ifndef DEEPEP_WAVE_READY_REPLICAS
+#define DEEPEP_WAVE_READY_REPLICAS 1
+#endif
+#ifndef DEEPEP_WAVE_READY_PUBLISH_FENCE
+#define DEEPEP_WAVE_READY_PUBLISH_FENCE 0
+#endif
+constexpr uint32_t kReadyReplicas=DEEPEP_WAVE_READY_REPLICAS;
+static_assert(kReadyReplicas>=1 && kReadyReplicas<=16 && (kReadyReplicas&(kReadyReplicas-1))==0);
+constexpr uint64_t kReadyReplicaOffset=kMiB+208*1024;
+static_assert(kReadyReplicaOffset+2*kStages*kMaxWaves*kReadyReplicas*kLine<=1536*1024);
 constexpr uint32_t kKernelUbBytes=192*1024, kInputSlots=4, kOutputSlots=2;
 constexpr uint32_t kCastUb=kInputSlots*kRowBytes, kProductUb=kCastUb+kHidden*sizeof(float),
                    kSumUb=kProductUb+kHidden*sizeof(float), kOutputUb=kSumUb+kHidden*sizeof(float),
@@ -82,12 +93,24 @@ private:
     __aicore__ void PublishEpoch(uint64_t address) {
         DataCopy(Gm<uint64_t>(address),epochMarker_,4);
     }
+    __aicore__ uint64_t WaveReadyAddress(uint32_t stage,uint32_t wave,uint32_t reader) const {
+        if constexpr (kReadyReplicas==1) return base_+l_.WaveReady(bank_,stage,wave);
+        const uint64_t slot=((uint64_t(bank_)*kStages+stage)*kMaxWaves+wave)*kReadyReplicas+reader%kReadyReplicas;
+        return base_+l_.control+kReadyReplicaOffset+slot*kLine;
+    }
+    __aicore__ void PublishWaveReady(uint32_t stage,uint32_t wave) {
+        for(uint32_t replica=0;replica<kReadyReplicas;++replica)
+            PublishEpoch(WaveReadyAddress(stage,wave,replica));
+#if DEEPEP_WAVE_READY_PUBLISH_FENCE
+        Fence<HardEvent::MTE3_S>();
+#endif
+    }
     __aicore__ void ProgressReady() {
         for (uint32_t stage=0;stage<kStages;++stage) {
             auto& wave=readyWaves_[stage];
             if (!c_->incomingCount[stage]) { wave=waves_; continue; }
             if (wave<waves_ && ScanIncoming(stage,wave)) {
-                PublishEpoch(base_+l_.WaveReady(bank_,stage,wave));
+                PublishWaveReady(stage,wave);
                 ++wave;
             }
         }
@@ -100,7 +123,7 @@ private:
     __aicore__ bool IncomingReady(uint32_t stage,uint32_t wave) {
         if (!c_->incomingCount[stage]) return true;
         if (core_==c_->sendCores) return wave<readyWaves_[stage];
-        return Ready(marker_,base_+l_.WaveReady(bank_,stage,wave),epoch_);
+        return Ready(marker_,WaveReadyAddress(stage,wave,core_),epoch_);
     }
     __aicore__ bool PartialReady(uint32_t wave) {
         if (core_==c_->sendCores) return wave<partialWaves_;
