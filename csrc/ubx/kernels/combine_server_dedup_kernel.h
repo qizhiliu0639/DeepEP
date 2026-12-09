@@ -20,9 +20,12 @@ namespace UbxCombine {
 using namespace AscendC;
 
 // Member PUTs, DIRECT/partial returns and final per-source-token aggregation.
-template <uint32_t Group, uint32_t UbBytes, bool WholeTable, bool RemoteFirst, bool SplitLocal>
+template <uint32_t Group, uint32_t UbBytes, bool WholeTable, bool RemoteFirst, bool SplitLocal, bool ClosUrma = false>
 class CombineMemoryServerDedupKernel {
     static_assert(!SplitLocal || Group == 4U);
+    static_assert(!ClosUrma || (SplitLocal && Group == 4U));
+    static_assert(!ClosUrma || UbBytes >= 512U);
+    static constexpr uint32_t kUsableUbBytes = UbBytes - (ClosUrma ? 512U : 0U);
     static_assert(UbBytes > 0 && UbBytes <= kEpServerDedupCombineMaxUbBytes && UbBytes % 32U == 0,
                   "invalid Combine UB arena size");
 
@@ -64,7 +67,7 @@ public:
             return;
         }
         totalRows_ = uint32_t(tokens);
-        const auto plan = PlanKernelRows<SplitLocal, WholeTable, UbBytes>(totalRows_, bs_, h_, topK_, recvCores_);
+        const auto plan = PlanKernelRows<SplitLocal, WholeTable, kUsableUbBytes>(totalRows_, bs_, h_, topK_, recvCores_);
         tokens_ = plan.rows;
         lanes_ = plan.lanes;
         workspace_ = plan.receive;
@@ -78,6 +81,11 @@ public:
         resultStride_ = blocks_ * 512U;
         window_ = UbxDispatch::DispatchServerDedupWindowOffset(magic);
         stageBase_ = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + uint64_t(bs) * topK * resultStride_;
+        if constexpr (ClosUrma) {
+            if (cores != 56U || bs_ > 512U || h_ != 3584U || topK_ != 8U) { Trap(); return; }
+            closContext_.Init(args_, window_, bs_, resultStride_, arena_.Get<uint8_t>()[kUsableUbBytes]);
+            if (CombineClosUrmaOwner(core_)) return;
+        }
         if constexpr (SplitLocal) {
             // Retire the bank write before either role reuses its scratch.
             Sync<HardEvent::MTE3_S>();
@@ -101,6 +109,13 @@ public:
 
     __aicore__ inline void Process()
     {
+        if constexpr (ClosUrma) {
+            if (CombineClosUrmaOwner(core_)) {
+                closContext_.RunOwner();
+                closContext_.Finish();
+                return;
+            }
+        }
         const uint32_t tile = tokens_;
         const uint32_t memberSenders = SplitLocal ? CombineFmCores(sendCores_) : sendCores_;
         bool prepared = false;
@@ -117,8 +132,11 @@ public:
                 ReturnDirectTokens(prepared);
             else
                 ForEachTile<RowPhase::Direct>(tile);
+            if constexpr (ClosUrma) closContext_.ProducersDone();
             if constexpr (SplitLocal) {
-                if (core_ >= memberSenders && CombineLocalFinalIndex(core_, sendCores_, recvCores_) < bs_) {
+                const uint32_t finalIndex = ClosUrma ? CombineClosUrmaFinalIndex(core_)
+                                                    : CombineLocalFinalIndex(core_, sendCores_, recvCores_);
+                if (core_ >= memberSenders && finalIndex < bs_) {
                     // DIRECT retired its lanes. Seed independent M5 output events
                     // only after this core has finished using sender scratch.
                     PipeBarrier<PIPE_ALL>();
@@ -133,6 +151,7 @@ public:
                 deferred = ReturnPartialTokens(0U);
             else
                 ForEachTile<RowPhase::Partial>(tile);
+            if constexpr (ClosUrma) closContext_.ProducersDone();
             DrainSharedOutputs(AggregateSourceTokens());
             if constexpr (SplitLocal) {
                 if (deferred) WaitFlag<HardEvent::MTE3_S>(7U);
@@ -142,6 +161,7 @@ public:
         }
         PipeBarrier<PIPE_ALL>();
         if constexpr (!SplitLocal) returnBatch_.Flush();
+        if constexpr (ClosUrma) closContext_.Finish();
     }
 
 private:
@@ -217,9 +237,10 @@ private:
     __aicore__ inline uint32_t AggregateSourceTokens()
     {
         ServerDedupSourceAggregate<SplitLocal> aggregate;
-        const uint32_t participant = SplitLocal ? CombineLocalFinalIndex(core_, sendCores_, recvCores_)
+        const uint32_t participant = ClosUrma ? CombineClosUrmaFinalIndex(core_)
+                                               : SplitLocal ? CombineLocalFinalIndex(core_, sendCores_, recvCores_)
                                                : core_ - sendCores_;
-        const uint32_t participants = SplitLocal ? recvCores_ + sendCores_ / 4U : recvCores_;
+        const uint32_t participants = ClosUrma ? 29U : SplitLocal ? recvCores_ + sendCores_ / 4U : recvCores_;
         aggregate.Init(arena_.Get<uint8_t>()[workspace_.residentBytes],
                        args_->peerMems[args_->rank] + window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET,
                        masksAddr_, weightsAddr_, outputAddr_, bs_, h_, topK_, dtype_, participant, participants,
@@ -472,8 +493,8 @@ private:
         const uint32_t ownServer = uint32_t(args_->rank) / Group;
         const uint32_t fm = SplitLocal ? CombineFmCores(sendCores_) : sendCores_;
         const bool clos = SplitLocal && core_ >= fm;
-        const uint32_t directCores = clos ? sendCores_ - fm : fm;
-        const uint32_t index = clos ? core_ - fm : core_;
+        const uint32_t directCores = clos ? (ClosUrma ? 1U : sendCores_ - fm) : fm;
+        const uint32_t index = clos ? (ClosUrma ? 0U : core_ - fm) : core_;
         const uint32_t visits = SplitLocal ? (clos ? 3U : 1U) : servers;
         uint32_t owner = 0U, sendSequence = 0U;
         uint32_t activeLanes = lanes_;
@@ -540,7 +561,7 @@ private:
                 const uint64_t offset = window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET +
                                         (uint64_t(token) * topK_ + topk) * resultStride_;
 
-                SendReturnPacket<SplitLocal>(returnBatch_, args_, source, offset, output, resultStride_);
+                SendReturnPacket<SplitLocal, ClosUrma>(returnBatch_, args_, source, offset, output, resultStride_, &closContext_);
 
                 SetFlag<HardEvent::MTE3_V>(lane);
             }
@@ -564,21 +585,21 @@ private:
         // An empty expert rank still consumes returns for its source tokens.
         // Leave the events for final aggregation without forming an expert address.
         if (tokens_ == 0U) return false;
-        ServerDedupPartial<Group, SplitLocal> partial;
+        ServerDedupPartial<Group, SplitLocal, ClosUrma> partial;
         partial.Init(args_, &pipe_, arena_.Get<uint8_t>()[workspace_.residentBytes],
                      expertAddr_ + uint64_t(first) * h_ * 2U,
                      tableAddr_ + uint64_t(first) * 12U, relayAddr_ + uint64_t(first) * topK_ * 8U,
                      typesAddr_ + uint64_t(first) * 4U, tokens_, bs_, h_, topK_, dtype_, window_, workspace_,
-                     &returnBatch_);
+                     &returnBatch_, &closContext_);
 
         bool defer = false;
         if constexpr (SplitLocal) {
             // Reserve only unused tail space. M5 must not recycle it as input
             // while the member clear still reads it. Tiled routes drain per tile.
             const uint32_t bytes = EpCombineM5FlagBytes(h_, topK_);
-            if (tokens_ == totalRows_ && bytes <= UbBytes - workspace_.totalBytes) {
+            if (tokens_ == totalRows_ && bytes <= kUsableUbBytes - workspace_.totalBytes) {
                 workspace_.scratchBytes -= bytes;
-                partial.SetClearSource(arena_.Get<uint8_t>()[UbBytes - bytes].ReinterpretCast<float>());
+                partial.SetClearSource(arena_.Get<uint8_t>()[kUsableUbBytes - bytes].ReinterpretCast<float>());
                 defer = true;
             }
         }
@@ -592,6 +613,7 @@ private:
     }
     EpCombineM45WorkspaceLayout workspace_{};
     ReturnBatch returnBatch_;
+    ClosUrmaContext closContext_;
     uint32_t partialTasks_ = 0U;
     uint32_t sendCores_ = 0, recvCores_ = 0;
     TPipe pipe_;

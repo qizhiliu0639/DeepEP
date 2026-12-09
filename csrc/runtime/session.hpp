@@ -125,6 +125,12 @@ public:
     {
         return udma_;
     }
+    bool clos_urma() const { return clos_urma_; }
+    bool clos_urma_inspected() const { return clos_urma_inspected_; }
+    void remember_clos_urma_inspection() { check_context(); clos_urma_inspected_=true; }
+    void require_legacy_ht() const {
+        if (clos_urma_) throw std::invalid_argument("Clos URMA Session is reserved for native PUT1 LL");
+    }
     bool ll_rdma() const { return ll_rdma_; }
     uint32_t ll_rdma_qps() const { return ll_rdma_qps_; }
     void* ll_rdma_stage() const { check_context(); return ll_rdma_stage_; }
@@ -139,6 +145,7 @@ private:
     void release_huge_workspace();
     uint32_t low_latency_cores_ = 0;
     bool megamoe_roce_ = false;
+    bool clos_urma_ = false,clos_urma_inspected_ = false;
     bool ll_rdma_ = false;
     uint32_t ll_rdma_qps_ = 0;
     void* ll_rdma_stage_ = nullptr;

@@ -197,6 +197,7 @@ void bind_combine(py::module_& module)
         py::arg("chunk"), py::arg("hidden") = 7168);
     module.def("combine", [](Session& session, py::dict tensors, int tokens, int topk, int rows, int gathered,
                              int local_rows, int chunk, uintptr_t stream_address) {
+        session.require_legacy_ht();
         const int hidden = tensors["input"].attr("size")(1).cast<int>();
         auto t = layout(session.rank(), session.world(), tokens, topk, rows, gathered, chunk, hidden);
         const uint32_t reuse = tensors.contains("reuse_tokens") ? tensors["reuse_tokens"].cast<uint32_t>() : 0U;

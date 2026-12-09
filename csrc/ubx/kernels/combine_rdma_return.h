@@ -4,13 +4,21 @@
 
 #include <ubx/kernels/combine_return_schedule.h>
 #include <ubx/kernels/combine_transfer_batch.h>
+#include <ubx/kernels/combine_clos_urma_transport.h>
 namespace UbxCombine {
 using ReturnBatch = TransferBatch;
 // Caller has packed this output and acquired V->MTE3.
-template <bool LocalOnly>
+template <bool LocalOnly, bool ClosUrma = false>
 __aicore__ inline void SendReturnPacket(ReturnBatch& batch, const __gm__ UbxDispatch::CommArgs* args, uint32_t peer,
-                                        uint64_t offset, AscendC::LocalTensor<uint8_t> output, uint32_t bytes)
+                                        uint64_t offset, AscendC::LocalTensor<uint8_t> output, uint32_t bytes,
+                                        ClosUrmaContext* context = nullptr)
 {
+    if constexpr (ClosUrma) {
+        if (peer / 4U != uint32_t(args->rank) / 4U) {
+            context->Stage(peer, offset, output, bytes);
+            return;
+        }
+    }
     if constexpr (LocalOnly) {
         UbxTransport::Check(args, peer, offset, bytes);
         if (!args->peerMems[peer]) {

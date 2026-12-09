@@ -81,6 +81,7 @@ void bind_dispatch(py::module_& module)
     module.def("dispatch_plan_bytes", &ascend_deepep::DispatchPlanBytes);
     module.def("dispatch", [](Session& session, py::dict tensors, int tokens, int topk, int experts, int rows,
                               int local_rows, bool fp8, uintptr_t stream_address) {
+        session.require_legacy_ht();
         if (session.combine_only()) throw std::invalid_argument("Dispatch requires combine_only=False");
         const int hidden = tensors["input"].attr("size")(1).cast<int>();
         const auto t = layout(session.rank(), session.world(), tokens, topk, experts, rows, fp8,

@@ -111,6 +111,7 @@ void bind_notify(py::module_& module)
         "notify",
         [](Session& session, py::object indices, py::dict outputs, int tokens, int topk, int experts,
            uintptr_t stream_address, int chunk_tokens, uint32_t num_cores, py::object rank_dedup) {
+        session.require_legacy_ht();
             auto t = tiling(session.rank(), session.world(), tokens, topk, experts, chunk_tokens, num_cores);
             if (!rank_dedup.is_none()) {
                 if (!py::isinstance<py::bool_>(rank_dedup)) throw py::type_error("rank_dedup must be bool or None");

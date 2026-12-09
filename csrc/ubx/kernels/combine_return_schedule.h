@@ -60,5 +60,17 @@ COMBINE_RETURN_INLINE constexpr uint32_t CombineLocalFinalIndex(uint32_t core, u
                            : receivers + core - CombineFmCores(senders);
 }
 
+// Dedicated Clos owners replace six original DIRECT producer cores. The
+// remaining DIRECT producer (27) follows the unchanged 28 M4 participants.
+COMBINE_RETURN_INLINE constexpr bool CombineClosUrmaOwner(uint32_t core)
+{
+    return core >= 21U && core < 27U;
+}
+COMBINE_RETURN_INLINE constexpr uint32_t CombineClosUrmaFinalIndex(uint32_t core)
+{
+    return core >= 28U ? 55U - core : 28U;
+}
+
+
 #undef COMBINE_RETURN_INLINE
 }  // namespace UbxCombine

@@ -22,16 +22,18 @@ using namespace AscendC;
 // 输出地址与MTE3完成事件交给M5继续使用；退出本类不表示所有远端消费已经完成。
 // Recv-core M4 scans type/routing metadata per destination server. Its output
 // addresses and completion events remain live through the M5 handoff.
-template <uint32_t Group, bool SplitLocal = false>
+template <uint32_t Group, bool SplitLocal = false, bool ClosUrma = false>
 class ServerDedupPartial {
 public:
     __aicore__ inline void Init(const __gm__ UbxDispatch::CommArgs* args, TPipe* pipe, LocalTensor<uint8_t> scratch,
                                 GM_ADDR expert, GM_ADDR table2, GM_ADDR table3, GM_ADDR types, uint32_t tokens,
                                 uint32_t bs, uint32_t h, uint32_t k, uint8_t dtype, uint64_t window,
-                                const EpCombineM45WorkspaceLayout& layout, ReturnBatch* batch)
+                                const EpCombineM45WorkspaceLayout& layout, ReturnBatch* batch,
+                                ClosUrmaContext* closContext = nullptr)
     {
         args_ = args;
         rdmaBatch_ = batch;
+        closContext_ = closContext;
 
         recvCores_ = EpCombineRecvCoreCount(GetBlockNum());
         pipe_ = pipe;
@@ -427,7 +429,7 @@ private:
         const uint64_t offset =
             window_ + COMBINE_DEDUP_EP_SERVER_DEDUP_SHARED_DATA_OFFSET + (uint64_t(token) * k_ + topk) * packetBytes_;
 
-        SendReturnPacket<SplitLocal>(*rdmaBatch_, args_, source, offset, output, packetBytes_);
+        SendReturnPacket<SplitLocal, ClosUrma>(*rdmaBatch_, args_, source, offset, output, packetBytes_, closContext_);
 
         SetFlag<HardEvent::MTE3_V>(lane);
     }
@@ -441,6 +443,7 @@ private:
 
     uint32_t recvCores_ = 0;
     ReturnBatch* rdmaBatch_ = nullptr;
+    ClosUrmaContext* closContext_ = nullptr;
     const __gm__ UbxDispatch::CommArgs* args_ = nullptr;
     TPipe* pipe_ = nullptr;
     LocalTensor<uint8_t> scratch_, outputs_, scan_;

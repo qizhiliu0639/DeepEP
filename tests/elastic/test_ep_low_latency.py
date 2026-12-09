@@ -1272,8 +1272,8 @@ def clock_alignment_state(buffer, native=None):
     from deep_ep._runtime import runtime_of
 
     native = native or require_native("LL clock alignment")
-    if getattr(native, "low_latency_clock_alignment_version", None) != 1:
-        raise RuntimeError("Rebuild the wheel with LL clock alignment v1")
+    if getattr(native, "low_latency_clock_alignment_version", None) != 2:
+        raise RuntimeError("Rebuild the wheel with LL clock alignment v2")
     runtime = runtime_of(buffer)
     if runtime.low_latency_comm_args is None:
         raise RuntimeError("Clock alignment requires an initialized LL communication argument tensor")
@@ -2700,8 +2700,8 @@ def worker(local_rank, args):
             raise RuntimeError("Installed wheel belongs to a different kernel branch")
         if capability["transport"] == "rdma" and not capability["rdma_compiled"]:
             raise RuntimeError("Requested RDMA is not compiled in this wheel; no MTE fallback")
-        if args.clock_align and capability["clock_alignment_version"] != 1:
-            raise RuntimeError("Clock-aligned sampling requires LL clock alignment v1 on every rank")
+        if args.clock_align and capability["clock_alignment_version"] != 2:
+            raise RuntimeError("Clock-aligned sampling requires LL clock alignment v2 on every rank")
         validate_reference_profile_capability(getattr(args, "ll_reference_profile", False), capability)
         run_directory = [None]
 

@@ -20,6 +20,8 @@ __test__ = False
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--clos-urma", action="store_true", help="Opt in to native PUT1 Clos URMA verification")
+    result.add_argument("--require-clock-alignment", action="store_true", help="Reject unverified performance samples")
     result.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 32, 48, 64, 256])
     result.add_argument("--hidden", type=int, default=3584)
     result.add_argument("--topk", type=int, default=8)
@@ -143,16 +145,34 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
     with torch.npu.graph(graph, stream=stream):
         output, _, captured_event = invoke()
     reference.agree_check(lambda: torch.testing.assert_close(eager.cpu(), expected, **tolerance), args, rank)
-    # Change actual expert values across both inbox banks. Every rank finishes
-    # the preceding replay before any rank reuses its symmetric workspace.
-    for sign in (-1, 1, -1, 1):
-        boundary()
+    if args.clos_urma:
+        # Six dependent local replays exercise both banks three times. Queue all
+        # expert mutations, replays and output snapshots before synchronizing;
+        # no inter-rank boundary can conceal rank skew or bank reuse bugs.
+        signed_outputs = []
         with torch.npu.stream(stream):
-            expert.neg_()
-            graph.replay()
+            for sign in (-1, 1, -1, 1, -1, 1):
+                expert.neg_()
+                graph.replay()
+                signed_outputs.append((sign, output.clone()))
         stream.synchronize()
-        reference.agree_check(lambda: torch.testing.assert_close(output.cpu(), expected * sign,
-                              **tolerance), args, rank)
+        def check_signed_replays():
+            for sign, actual in signed_outputs:
+                torch.testing.assert_close(actual.cpu(), expected * sign, **tolerance)
+        reference.agree_check(check_signed_replays, args, rank)
+        # Six negations restore the original expert; the final replay is positive.
+        signed_outputs.clear()
+    else:
+        # Change actual expert values across both inbox banks. Every rank finishes
+        # the preceding replay before any rank reuses its symmetric workspace.
+        for sign in (-1, 1, -1, 1):
+            boundary()
+            with torch.npu.stream(stream):
+                expert.neg_()
+                graph.replay()
+            stream.synchronize()
+            reference.agree_check(lambda: torch.testing.assert_close(output.cpu(), expected * sign,
+                                  **tolerance), args, rank)
     if args.check_only:
         return None
     state = reference.clock_alignment_state(buffer)
@@ -250,6 +270,8 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
                 print(f"WARNING: clock alignment {args.clock_quality}", flush=True)
     else:
         check_clock_windows(peers)
+    if (args.require_clock_alignment or args.clos_urma) and args.clock_quality != "aligned":
+        raise RuntimeError("Clock alignment is unverified; performance samples are not accepted")
     return samples
 
 
@@ -283,6 +305,8 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         handle_format=args.handle_format, capacity=capacity,
         received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
     )
+    if args.clos_urma:
+        correctness.update(clos_urma=True, signed_replays=6, clos_urma_inspection=args.clos_urma_inspection)
     (rank_dir / f"bs-{bs}-correctness.json").write_text(json.dumps(correctness) + "\n")
     if args.check_only:
         return
@@ -321,6 +345,12 @@ def main(argv=None):
     if world == 16 and (args.dtype != "bf16" or args.topk != 8):
         raise ValueError("EP16 uses FP8 Dispatch and BF16 Combine with K8")
     cases = [(*case, args.route) for case in benchmark_cases(args, world)]
+    if args.clos_urma:
+        if (world != 16 or args.capacity != 512 or args.topk != 8 or args.dtype != "bf16"
+                or args.exact_rows or any(bs not in (256, 512) or hidden != 3584 or experts != 384
+                                         for hidden, experts, _, bs, _ in cases)):
+            raise ValueError("Clos URMA requires EP16 H3584 E384 K8 BF16 BS256/512 capacity512 and do_cpu_sync=0")
+        os.environ["DEEPEP_UBX_ROCE_CLOS_URMA"] = "1"
     if not os.environ.get("DEEPEP_SHMEM_ENDPOINT"):
         raise ValueError("Set DEEPEP_SHMEM_ENDPOINT to this job's bootstrap endpoint")
 
@@ -423,6 +453,18 @@ def main(argv=None):
             else:
                 expected = reference.expected_combine(routes, rank, args.hidden, dtype)
             torch.npu.synchronize()
+
+            if args.clos_urma and not hasattr(args, "clos_urma_inspection"):
+                # Dispatch initialized this Session. Inspect before the first
+                # Combine and outside all graph capture regions.
+                from deep_ep._runtime import runtime_of
+                runtime = runtime_of(buffer)
+                native = require_native("Clos URMA benchmark inspection")
+                inspection = dict(native.low_latency_clos_urma_inspect(runtime.native, runtime.stream.npu_stream))
+                if inspection.get("active") != 6 or not 6 <= inspection.get("allocated", 0) < 32:
+                    raise RuntimeError("Clos URMA physical Jetty inspection failed")
+                args.clos_urma_inspection = inspection
+                (rank_dir / "clos-urma-inspection.json").write_text(json.dumps(inspection) + "\n")
 
             samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
                                       rank_dir / f"bs-{bs}-profile")

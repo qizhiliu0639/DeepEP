@@ -16,6 +16,7 @@
 #include "runtime/ll_core_config.hpp"
 #include "ubx/v2.hpp"
 #include "ubx/launch.hpp"
+#include "ubx/kernels/combine_clos_urma_layout.h"
 #include "host/mem/shmem_host_heap.h"
 #include "host/data_plane/shmem_host_rma.h"
 #include "host/data_plane/shmem_host_p2p_sync.h"
@@ -46,6 +47,8 @@ uint32_t pin_session_cores(Session& session)
     session.workspace();
     const auto config = query_ll_core_config();
     if (config.device < 0) throw std::runtime_error("LL launch requires a current device for core verification");
+    if (session.clos_urma() && config.active != 56U)
+        throw std::invalid_argument("Clos URMA requires 56 active AIV cores");
     return session.pin_low_latency_cores(config.active);
 }
 
@@ -282,7 +285,10 @@ void bind_low_latency(py::module_& module)
         "low_latency_layout",
         [](int p, int b, int h, int k, int e, const std::string& dtype, bool smooth) {
             // A rejected shape is a Host-only capability result, not a launch failure.
-            check_dispatch_dtype(dtype);
+            if (session.clos_urma() && (session.world() != 16 || h != 3584 || k != 8 || e != 384 ||
+                                    capacity != 512 || (b != 256 && b != 512)))
+            throw std::invalid_argument("Clos URMA requires EP16 H3584 K8 E384 capacity512 BS256/512 Dispatch");
+        check_dispatch_dtype(dtype);
             if (smooth && dtype != "bfloat16") return py::object(py::none());
             const auto mode = smooth ? deep_ep::EpServerDedupInputMode::SmoothInt8
                                      : (dtype == "float8_e4m3fn" ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
@@ -475,6 +481,10 @@ void bind_low_latency(py::module_& module)
     module.def("combine_low_latency", [](Session& session, py::dict tensors, int b, int h, int k, int e, int capacity,
                                          const std::string& dtype, uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
+        if (session.clos_urma() && (session.world() != 16 || h != 3584 || k != 8 || e != 384 ||
+                                    capacity != 512 || (b != 256 && b != 512) || dtype != "bfloat16" ||
+                                    !session.clos_urma_inspected()))
+            throw std::invalid_argument("Clos URMA requires inspected EP16 BF16 H3584 K8 E384 capacity512 BS256/512");
         ubx::PutLaunchPlan put_plan{};
         if (!stream_address || session.capacity() != deep_ep::kEpServerDedupPeerBytes ||
             (dtype != "bfloat16" && dtype != "float16") || b <= 0 || capacity < b) {
@@ -533,7 +543,7 @@ void bind_low_latency(py::module_& module)
             deep_ep::launch_combine_put(
                 reinterpret_cast<void*>(stream_address), cores, session.world(), capacity, ub_bytes, h, k, e,
                 put_plan, args.commArgs, args.expertOut, args.destinationIndex, args.sendCounts, args.expertScales,
-                args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData);
+                args.tokenType, args.relayReadIndex, args.sourceMask, args.yOut, args.tilingData, session.clos_urma());
         } else {
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }

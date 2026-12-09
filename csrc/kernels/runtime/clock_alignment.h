@@ -8,7 +8,8 @@
 namespace deepep {
 namespace clock_alignment {
 
-constexpr uint32_t kVersion = 1U;
+// v2 uses pre-publication send and post-observation receive timestamps.
+constexpr uint32_t kVersion = 2U;
 constexpr uint32_t kSampleWords = 8U;
 constexpr uint32_t kMaxSamples = 256U;
 constexpr uint32_t kMaxWarmupSamples = 32U;

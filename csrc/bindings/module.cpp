@@ -15,6 +15,7 @@
 #endif
 
 #include "ops/low_latency.hpp"
+#include "ops/clos_urma_inspect.hpp"
 #include "ops/notify.hpp"
 #include "ops/dispatch.hpp"
 #include "ops/combine.hpp"
@@ -23,6 +24,7 @@ namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
 {
     module.attr("runtime_protocol") = 1;
+    deepep::bind_clos_urma_inspect(module);
     module.def("shmem_library_path", []() {
         Dl_info info{};
         if (dladdr(reinterpret_cast<void*>(&aclshmemx_init_attr), &info) == 0 || info.dli_fname == nullptr) {

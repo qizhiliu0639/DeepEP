@@ -119,7 +119,16 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const std::string backend = backend_env ? backend_env : "mte";
     if (backend != "mte" && backend != "rdma") throw std::invalid_argument("DEEPEP_LL_BACKEND must be mte or rdma");
     ll_rdma_ = backend == "rdma";
-    const bool udma = options.udma;
+    const char* clos_env = std::getenv("DEEPEP_UBX_ROCE_CLOS_URMA");
+    const std::string clos_mode = clos_env ? clos_env : "0";
+    if (clos_mode != "0" && clos_mode != "1")
+        throw std::invalid_argument("DEEPEP_UBX_ROCE_CLOS_URMA must be 0 or 1");
+    clos_urma_ = clos_mode == "1";
+    if (clos_urma_ && (!ll_rdma_ || options.udma || options.megamoe || options.combine_only ||
+                       options.use_1g_huge_pages || options.dedicated_peer_qp || options.roce_qps ||
+                       size != 16 || bytes != (8ULL << 30)))
+        throw std::invalid_argument("Clos URMA requires plain RDMA-LL EP16 8GiB Session");
+    const bool udma = options.udma || clos_urma_;
     const bool megamoe = options.megamoe;
     megamoe_roce_ = options.roce_qps != 0;
     if (megamoe_roce_ && (!megamoe || udma || size != 32))
@@ -127,7 +136,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const bool mpi = options.mpi;
     const bool combine_only = options.combine_only;
     const bool use_1g_huge_pages = options.use_1g_huge_pages;
-    if (ll_rdma_ && (udma || megamoe || combine_only || use_1g_huge_pages))
+    if (ll_rdma_ && ((!clos_urma_ && udma) || megamoe || combine_only || use_1g_huge_pages))
         throw std::invalid_argument("RDMA LL requires a plain LL Session; mixed HT/UDMA runtimes are unsupported");
 #ifndef DEEPEP_LL_RDMA
     if (ll_rdma_) throw std::runtime_error("RDMA selected but wheel lacks DEEPEP_LL_RDMA=ON; no MTE fallback");
@@ -149,7 +158,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         throw std::invalid_argument("Invalid rank, capacity, timeout or bootstrap endpoint");
     }
     // BF16 and FP8 use the same peer-table transport at every supported EP size.
-    peer_table_ = udma && !megamoe;
+    peer_table_ = options.udma && !megamoe;
     if (peer_table_ && (size < 2 || size > 512 || (size & (size - 1)))) {
         throw std::invalid_argument("peer-table requires EP2/4/8/16/32/64/128/256/512");
     }
@@ -196,6 +205,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     if (ll_rdma_) attr.option_attr.data_op_engine_type = size > int(deep_ep::kNumRanksPerHost)
         ? static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE) : ACLSHMEM_DATA_OP_MTE;
 #endif
+    if (clos_urma_) attr.option_attr.data_op_engine_type = static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_UDMA);
     if (megamoe_roce_) attr.option_attr.data_op_engine_type =
         static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
     attr.option_attr.shm_init_timeout = timeout;
@@ -204,6 +214,8 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     using SetPeerQpMasks = int (*)(const uint64_t*, uint32_t);
     auto set_masks =
         udma ? reinterpret_cast<SetPeerQpMasks>(dlsym(RTLD_DEFAULT, "aclshmemx_set_udma_peer_qp_masks")) : nullptr;
+    if (clos_urma_ && (!set_masks || dense == "1"))
+        throw std::invalid_argument("Clos URMA requires sparse peer-QP mask SDK support");
     // Preserve option_attr.version from attr{}: the SDK uses it to recognize
     // the appended runtime_config layout.
     if (udma) attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_ENABLED;
@@ -227,13 +239,14 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
             // Combine owns pairs 0..15; peer-table Dispatch uses pairs 0..7.
             // Serialized operators reuse the bank, not concurrent SQ writers.
             // The pinned SDK shares Clos SQs across peers; MESH routes are separate.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, ascend_deepep::udma_layout::kQpCount),
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, clos_urma_ ? 8U : ascend_deepep::udma_layout::kQpCount),
                   "aclshmemx_set_qp_num");
             std::vector<uint64_t> masks;
             if (set_masks && dense != "1") {
                 masks.resize(size);
                 for (int peer = 0; peer < size; ++peer)
-                    masks[peer] = combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
+                    masks[peer] = clos_urma_ ? (peer == rank ? 0U : (peer / 4 == rank / 4 ? 1U : 0xffU))
+                                               : combine_only ? first_hit_schedule::CombineQpMask(rank, peer, size)
                                                : udma_admission::PeerMask(rank, peer, size);
             }
             if (set_masks) {
