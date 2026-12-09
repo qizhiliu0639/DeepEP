@@ -20,7 +20,7 @@ __test__ = False
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--combine-version", choices=["baseline", "direct", "4x4", "reduce8", "pairfold"], default="baseline")
+    result.add_argument("--combine-version", choices=["baseline", "direct", "4x4", "reduce8", "pairfold", "token-4x4"], default="baseline")
     result.add_argument("--wave-fm", choices=["urma", "mem"], default="urma")
     result.add_argument("--wave-tokens", type=int, choices=[32, 64, 128, 256], default=32)
     result.add_argument("--wave-clos-owners", type=int, choices=[3, 6, 8], help="Topology-dependent compact11 owner budget")
@@ -161,6 +161,23 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         stream.synchronize()
         reference.agree_check(lambda: torch.testing.assert_close(output.cpu(), expected * sign,
                               **tolerance), args, rank)
+    if args.combine_version == 'token-4x4':
+        # Queue signed replays without any cross-rank boundary between them.
+        # Snapshot each output on the communication stream before reuse.
+        import time
+        snapshots = []
+        for iteration, sign in enumerate((-1, 1, -1, 1, -1, 1)):
+            if rank == iteration % 16:
+                time.sleep(0.02)
+            with torch.npu.stream(stream):
+                expert.neg_()
+                graph.replay()
+                snapshots.append((output.clone(), sign))
+        stream.synchronize()
+        for snapshot, sign in snapshots:
+            reference.agree_check(lambda: torch.testing.assert_close(
+                snapshot.cpu(), expected * sign, **tolerance), args, rank)
+        args.token_replay_checks = len(snapshots)
     if args.check_only:
         return None
     state = reference.clock_alignment_state(buffer)
@@ -293,10 +310,11 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         correctness="PASS", combine_version=args.combine_version, rank=rank, world=world, bs=bs, route=args.route, route_sha256=route_hash,
         handle_format=args.handle_format, capacity=capacity,
         wave_fm=args.wave_fm if args.combine_version!="baseline" else None,
-        wave_tokens=args.wave_tokens if args.combine_version!="baseline" else None,
+        wave_tokens=args.wave_tokens if args.combine_version not in ("baseline","token-4x4") else None,
         wave_clos_owners=args.wave_clos_owners if args.combine_version!="baseline" else None,
         received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
         model_error=getattr(args, "model_error", None),
+        token_replay_checks=getattr(args, "token_replay_checks", None),
     )
     (rank_dir / f"bs-{bs}-correctness.json").write_text(json.dumps(correctness) + "\n")
     if args.check_only:
@@ -309,7 +327,7 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         slow_p99 = max(sorted(times)[max(0, math.ceil(.99 * len(times))-1)] for times in tails)
         row = dict(combine_version=args.combine_version,
                    wave_fm=args.wave_fm if args.combine_version!="baseline" else None,
-                   wave_tokens=args.wave_tokens if args.combine_version!="baseline" else None,
+                   wave_tokens=args.wave_tokens if args.combine_version not in ("baseline","token-4x4") else None,
                    wave_clos_owners=args.wave_clos_owners if args.combine_version!="baseline" else None,
                    slow_mean_us=max(means),
                    med_mean_us=statistics.median(means), slow_p99_us=slow_p99,
@@ -355,10 +373,15 @@ def main(argv=None):
         raise ValueError("EP16 uses FP8 Dispatch and BF16 Combine with K8")
     if wave_mode and world != 16:
         raise ValueError("Wave benchmark is EP16 only")
+    if args.combine_version=='token-4x4':
+        if any(bs not in (256,512) for bs in args.tokens):
+            raise ValueError('token benchmark requires BS256/512')
+        args.wave_fm='mem'
+        args.wave_clos_owners=6
     if wave_mode:
         if args.wave_tokens>64 and args.combine_version!='direct':
             raise ValueError('Only Direct supports wave tokens 128/256')
-        allowed_owners=(3,6) if args.combine_version=='4x4' else (6,8)
+        allowed_owners=(3,6) if args.combine_version=='4x4' else (6,) if args.combine_version=='token-4x4' else (6,8)
         if args.wave_clos_owners is not None and args.wave_clos_owners not in allowed_owners:
             raise ValueError('Invalid Clos owner count for selected topology')
         args.wave_clos_owners=args.wave_clos_owners or (3 if args.combine_version=='4x4' else 6)
@@ -468,9 +491,13 @@ def main(argv=None):
             if wave_mode:
                 from wave_combine_fixture import prepare_wave, expected_wave
                 expected, golden = expected_wave(torch, reference, routes[rank], rank,
-                                                  args.hidden, args.experts, weights.cpu(), args.combine_version)
-                wave = prepare_wave(buffer, handle, expert, bs, args.combine_version,
-                                    reference, routes, args, rank)
+                                                  args.hidden, args.experts, weights.cpu(), '4x4' if args.combine_version=='token-4x4' else args.combine_version)
+                if args.combine_version=='token-4x4':
+                    from token_combine_fixture import prepare_token
+                    wave = prepare_token(buffer, handle, expert, bs, reference, routes, args, rank)
+                else:
+                    wave = prepare_wave(buffer, handle, expert, bs, args.combine_version,
+                                        reference, routes, args, rank)
                 expert = wave.expert
             elif world == 16:
                 expected = reference_output(torch, reference, routes[rank], rank, args.hidden, args.experts, weights.cpu())

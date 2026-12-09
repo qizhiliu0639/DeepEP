@@ -20,6 +20,7 @@
 #include "ops/combine.hpp"
 #include "ops/ep16_wave_inspect.hpp"
 #include "ops/ep16_wave.hpp"
+#include "ops/ep16_token.hpp"
 
 namespace py = pybind11;
 PYBIND11_MODULE(_C, module)
@@ -27,6 +28,7 @@ PYBIND11_MODULE(_C, module)
     module.attr("runtime_protocol") = 1;
     deepep::bind_ep16_wave_inspect(module);
     deepep::bind_ep16_wave(module);
+    deepep::bind_ep16_token(module);
     module.def("shmem_library_path", []() {
         Dl_info info{};
         if (dladdr(reinterpret_cast<void*>(&aclshmemx_init_attr), &info) == 0 || info.dli_fname == nullptr) {
