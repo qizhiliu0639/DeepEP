@@ -20,6 +20,7 @@ __test__ = False
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--eager-profile", action="store_true", help="Profile eager Combine only; never construct Graph")
     result.add_argument("--clos-urma", action="store_true", help="Opt in to native PUT1 Clos URMA verification")
     result.add_argument("--require-clock-alignment", action="store_true", help="Reject unverified performance samples")
     result.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 32, 48, 64, 256])
@@ -74,7 +75,7 @@ def rank_mean_report(gathered, tail):
                 first_iteration=len(iterations) - len(selected) + 1, iterations_us=iterations)
 
 
-def graph_kernel_durations(reference, directory, iterations):
+def combine_kernel_durations(reference, directory, iterations):
     rows = reference.profiler_kernel_records(directory, ("clock_wait_table", "combine_put_jit"))
     if [row["entry"] for row in rows] != ["clock_wait_table", "combine_put_jit"] * iterations:
         raise ValueError("Expected one device wait and one PUT Combine per measured iteration")
@@ -175,13 +176,36 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
                                   **tolerance), args, rank)
     if args.check_only:
         return None
-    state = reference.clock_alignment_state(buffer)
-    native, session = state["native"], state["runtime"].native
+    raise RuntimeError("Graph profiling is disabled; use --eager-profile for kernel timing")
+
+
+def benchmark_eager(buffer, expert, handle, expected, args, reference, rank, directory):
+    import torch
+    import torch.distributed as dist
+    import torch_npu
+
+    stream = buffer.get_comm_stream()
+    tolerance = dict(rtol=0, atol=0) if handle.world_size == 16 else dict(rtol=0.01, atol=0.03125)
+
+    def boundary():
+        torch.npu.synchronize()
+        dist.barrier()
+
+    def invoke():
+        return buffer.combine(expert, handle, allocate_on_comm_stream=True, async_with_compute_stream=True)
+
+    boundary()
+    with torch.npu.stream(stream):
+        eager = invoke()
+    stream.synchronize()
+    reference.agree_check(lambda: torch.testing.assert_close(eager[0].cpu(), expected, **tolerance), args, rank)
     for _ in range(args.warmup):
         boundary()
         with torch.npu.stream(stream):
-            graph.replay()
-    boundary()
+            invoke()
+        stream.synchronize()
+    state = reference.clock_alignment_state(buffer)
+    native, session = state["native"], state["runtime"].native
     words, stride = reference.clock_wait_table_contract(native)
     cores = native.low_latency_core_config()["active_aiv"]
     table = torch.zeros(args.iters, dtype=torch.int64, device=expert.device)
@@ -192,23 +216,14 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         native.low_latency_clock_wait_table(session, table, args.iters, index, records, batch, True,
                                             stream.npu_stream)
 
-    # Compile the wait kernel before graph capture. The deadline table has a
-    # fixed address and is populated only after all ranks have captured.
     boundary()
     clock_wait(0)
     stream.synchronize()
     records.fill_(-1)
-    boundary()
-    measured = torch.npu.NPUGraph()
-    captured = []
-    with torch.npu.graph(measured, stream=stream):
-        for i in range(args.iters):
-            clock_wait(i)
-            captured.append(invoke())
-    boundary()
     model, _, _ = reference.calibrate_clock_model(state, args, "combine")
     record = torch.empty(1, dtype=torch.int64, device=expert.device)
     target = torch.empty_like(record)
+    captured = []
     with torch_npu.profiler.profile(
         activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
         on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(directory)),
@@ -227,7 +242,9 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
                      for i in range(args.iters)]
         with torch.npu.stream(stream):
             table.copy_(torch.tensor(deadlines, dtype=torch.int64))
-            measured.replay()
+            for i in range(args.iters):
+                clock_wait(i)
+                captured.append(invoke())
         stream.synchronize()
 
     samples, windows = [], []
@@ -256,7 +273,7 @@ def benchmark_graph(buffer, expert, handle, expected, args, reference, rank, dir
         checks = range(args.iters) if local_hierarchy else (0, args.iters - 1)
         for index in checks:
             torch.testing.assert_close(captured[index][0].cpu(), expected, **tolerance)
-        samples.extend(graph_kernel_durations(reference, directory, args.iters))
+        samples.extend(combine_kernel_durations(reference, directory, args.iters))
 
     reference.agree_check(read_samples, args, rank)
     peers = reference.host_gather(args, windows, "combine.clock.windows")
@@ -306,14 +323,19 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
         received_rows=rows, expert_storage_rows=storage_rows, dtype=args.dtype, exact_rows=args.exact_rows,
     )
     if args.clos_urma:
-        correctness.update(clos_urma=True, signed_replays=6, clos_urma_inspection=args.clos_urma_inspection)
+        correctness.update(clos_urma=True, signed_replays=0 if args.eager_profile else 6,
+                           clos_urma_inspection=args.clos_urma_inspection)
     (rank_dir / f"bs-{bs}-correctness.json").write_text(json.dumps(correctness) + "\n")
     if args.check_only:
         return
     gathered = reference.host_gather(args, samples, f"combine.bs{bs}.samples")
     if rank == 0:
         report = rank_mean_report(gathered, args.perf_tail)
-        row = dict(bs=bs, capacity=capacity, timer=args.timer, route=args.route, handle_format=args.handle_format, world=world, route_sha256=route_hash, clock_quality=args.clock_quality,
+        tails = [times[-args.perf_tail:] for times in gathered]
+        means = [statistics.mean(times) for times in tails]
+        slow_p99 = max(sorted(times)[max(0, math.ceil(.99 * len(times)) - 1)] for times in tails)
+        row = dict(slow_mean_us=max(means), med_mean_us=statistics.median(means), slow_p99_us=slow_p99,
+                   bs=bs, capacity=capacity, timer=args.timer, route=args.route, handle_format=args.handle_format, world=world, route_sha256=route_hash, clock_quality=args.clock_quality, execution_mode="eager" if args.eager_profile else "graph",
                    **{key: value for key, value in report.items() if key != "iterations_us"})
         (args.output / f"bs-{bs}-rank-mean.json").write_text(
             json.dumps(dict(row, iterations_us=report["iterations_us"], samples_by_rank=gathered), indent=2))
@@ -330,6 +352,10 @@ def write_case(args, reference, rank, world, bs, rows, storage_rows, route_hash,
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.eager_profile and args.check_only:
+        raise ValueError("Use either Graph --check-only or --eager-profile")
+    if not args.check_only and not args.eager_profile:
+        raise ValueError("Profiling requires --eager-profile; Graph profiling is disabled")
     if args.warmup < 0 or min(args.iters, args.perf_tail, args.clock_lead_us, args.clock_interval_us) < 1:
         raise ValueError("Invalid warmup/iteration count")
     if os.environ.get("DEEPEP_LL_BACKEND", "rdma") != "rdma":
@@ -396,7 +422,7 @@ def main(argv=None):
     if rank == 0:
         print(
             f"V2 UBX Combine EP={world} BS={args.tokens} warmup={args.warmup} iters={args.iters} "
-            f"timer={args.timer} gate=device-clock graph=ACLGraph "
+            f"timer={args.timer if args.eager_profile else 'none'} gate=device-clock graph={'off' if args.eager_profile else 'ACLGraph'} "
             f"stats=per-iteration-rank-mean tail={args.perf_tail}",
             flush=True,
         )
@@ -466,7 +492,8 @@ def main(argv=None):
                 args.clos_urma_inspection = inspection
                 (rank_dir / "clos-urma-inspection.json").write_text(json.dumps(inspection) + "\n")
 
-            samples = benchmark_graph(buffer, expert, handle, expected, args, reference, rank,
+            benchmark = benchmark_eager if args.eager_profile else benchmark_graph
+            samples = benchmark(buffer, expert, handle, expected, args, reference, rank,
                                       rank_dir / f"bs-{bs}-profile")
             write_case(args, reference, rank, world, bs, rows, expert.shape[0], route_hash, samples)
     buffer.destroy()
