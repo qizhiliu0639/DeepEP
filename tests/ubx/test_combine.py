@@ -22,7 +22,7 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--combine-version", choices=["baseline", "direct", "4x4", "reduce8", "pairfold"], default="baseline")
     result.add_argument("--wave-fm", choices=["urma", "mem"], default="urma")
-    result.add_argument("--wave-tokens", type=int, choices=[32, 64, 128, 256], default=32)
+    result.add_argument("--wave-tokens", type=int, choices=[16, 32, 64, 128, 256], default=32)
     result.add_argument("--wave-clos-owners", type=int, choices=[3, 6, 8], help="Topology-dependent compact11 owner budget")
     result.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 32, 48, 64, 256])
     result.add_argument("--hidden", type=int, default=3584)
@@ -356,6 +356,8 @@ def main(argv=None):
     if wave_mode and world != 16:
         raise ValueError("Wave benchmark is EP16 only")
     if wave_mode:
+        if args.wave_tokens==16 and (args.combine_version!='4x4' or any(bs!=256 for bs in args.tokens)):
+            raise ValueError('w16 is limited to 4x4 BS256')
         if args.wave_tokens>64 and args.combine_version!='direct':
             raise ValueError('Only Direct supports wave tokens 128/256')
         allowed_owners=(3,6) if args.combine_version=='4x4' else (6,8)

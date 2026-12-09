@@ -158,6 +158,19 @@ class ScheduleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.prepare('4x4',r,w,rows,wave_tokens=128)
 
+    def test_group4_w16_bs256_replay(self):
+        memory=None
+        for epoch in range(1,4):
+            r,w,rows,expert,values=fixture(256,seed=300+epoch)
+            plans=m.prepare('4x4',r,w,rows,wave_tokens=16,clos_owners=6)
+            outputs,memory,_=schedule(plans,expert,epoch,memory,epoch)
+            for (source,token),vs in values.items():
+                self.assertEqual(outputs[source,token],oracle('4x4',source,r[source][token],vs,w[source][token]))
+        for topology,bs in [('4x4',512),('4x4',128),('direct',256),('reduce8',256),('pairfold',256)]:
+            r,w,rows,_,_=fixture(bs,seed=77)
+            with self.assertRaises(ValueError):
+                m.prepare(topology,r,w,rows,wave_tokens=16)
+
     def test_memub_any_owner(self):
         r,w,rows,expert,values=fixture(128,seed=21)
         for fixed in (False,True):

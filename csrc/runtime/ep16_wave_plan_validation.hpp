@@ -29,7 +29,8 @@ inline void Validate(Plan& p,uint32_t rank,uint64_t capacity) {
  auto require=[](bool ok,const char* message){if(!ok)throw std::invalid_argument(message);};
  require(c.abi==w::kAbi && c.topology<=3 && c.rank==rank,"Wave ABI/topology/rank mismatch");
  require((c.capacity==128||c.capacity==256||c.capacity==512)&&c.bs>0&&c.bs<=c.capacity,"Wave capacity/BS invalid");
- require((c.stride==7168||c.stride==8192)&&(c.waveTokens==32||c.waveTokens==64||(c.topology==0&&(c.waveTokens==128||c.waveTokens==256)))&&c.fixedOwner<=1,"Unsupported wave stride/options");
+ require((c.stride==7168||c.stride==8192)&&(c.waveTokens==32||c.waveTokens==64||(c.topology==1&&c.bs==256&&c.waveTokens==16)||(c.topology==0&&(c.waveTokens==128||c.waveTokens==256)))&&c.fixedOwner<=1,"Unsupported wave stride/options");
+ require((c.bs+c.waveTokens-1)/c.waveTokens<=w::kMaxWaves,"Too many waves");
  require(c.fmTransport<=1&&c.closTransport<=2,"Invalid wave transport");
  require(c.closTransport!=2||c.topology==1,"MEM UB requires group4");
  require(c.sendCores==3+c.closOwners && ((c.closTransport==2&&c.closOwners==0)||

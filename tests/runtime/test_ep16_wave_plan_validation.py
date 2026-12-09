@@ -53,6 +53,21 @@ int main(int argc,char**argv){
                     for p in plan.prepare('4x4',ranks,weights,rows,fm='mem',clos='mem_ub',fixed_owner=fixed,stride=stride,capacity=128):run(p)
             for wave in (128,256):
                 for p in plan.prepare('direct',ranks,weights,rows,wave_tokens=wave,clos_owners=8):run(p)
+            r=[[[((source+token+k*3)%16) for k in range(8)] for token in range(256)] for source in range(16)]
+            w=[[[0.125]*8 for _ in range(256)] for _ in range(16)]
+            expanded=[[] for _ in range(16)]
+            for source in range(16):
+                for token in range(256):
+                    for k,rank in enumerate(r[source][token]):
+                        expanded[rank].append((source,token,k,len(expanded[rank])))
+            for candidate in plan.prepare('4x4',r,w,expanded,wave_tokens=16,clos_owners=6):
+                run(candidate)
+                cfg=bytearray(candidate.config)
+                struct.pack_into('<I',cfg,4*4,512)
+                run(candidate,True,(0,cfg))
+                cfg=bytearray(candidate.config)
+                struct.pack_into('<I',cfg,4,2)
+                run(candidate,True,(0,cfg))
             p=plan.prepare('direct',ranks,weights,rows)[0]
             self.assertEqual(struct.unpack_from('<I',p.config)[0],4)
             # ABI v1/v2/v3 lack the new status-summary contract and must fail admission.
