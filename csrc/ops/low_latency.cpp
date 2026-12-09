@@ -285,10 +285,7 @@ void bind_low_latency(py::module_& module)
         "low_latency_layout",
         [](int p, int b, int h, int k, int e, const std::string& dtype, bool smooth) {
             // A rejected shape is a Host-only capability result, not a launch failure.
-            if (session.clos_urma() && (session.world() != 16 || h != 3584 || k != 8 || e != 384 ||
-                                    capacity != 512 || (b != 256 && b != 512)))
-            throw std::invalid_argument("Clos URMA requires EP16 H3584 K8 E384 capacity512 BS256/512 Dispatch");
-        check_dispatch_dtype(dtype);
+            check_dispatch_dtype(dtype);
             if (smooth && dtype != "bfloat16") return py::object(py::none());
             const auto mode = smooth ? deep_ep::EpServerDedupInputMode::SmoothInt8
                                      : (dtype == "float8_e4m3fn" ? deep_ep::EpServerDedupInputMode::PrequantizedFp8Packs
@@ -367,6 +364,9 @@ void bind_low_latency(py::module_& module)
                                           int capacity, const std::string& dtype, py::object smooth,
                                           uintptr_t stream_address) {
         if (session.combine_only()) throw std::invalid_argument("LL requires a dense-channel Session");
+        if (session.clos_urma() && (session.world() != 16 || h != 3584 || k != 8 || e != 384 ||
+                                    capacity != 512 || (b != 256 && b != 512)))
+            throw std::invalid_argument("Clos URMA requires EP16 H3584 K8 E384 capacity512 BS256/512 Dispatch");
         check_dispatch_dtype(dtype);
         // DeepEP-Ascend carries no dtype enum: FP8 is exactly "scales present".
         // Smooth quantization is a separate optional tensor, never inferred from
