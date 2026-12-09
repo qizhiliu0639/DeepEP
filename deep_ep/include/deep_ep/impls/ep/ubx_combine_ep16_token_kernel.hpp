@@ -86,9 +86,12 @@ private:
   auto out=ub_[64*1024].ReinterpretCast<bfloat16_t>();
   const bool raw=!task->final&&task->count==1;
   for(uint32_t k=0;k<task->count;++k){
-   const auto& in=task->inputs[k];
-   const auto source=in.local?expert_+in.address*kRowBytes:Address(in.address);
-   DataCopy(input,Gm<bfloat16_t>(source,!in.local),kHidden);
+   const __ubuf__ Input* in=task->inputs+k;
+   const uint32_t local=in->local;
+   const uint64_t address=in->address;
+   const float weight=in->weight;
+   const auto source=local?expert_+address*kRowBytes:Address(address);
+   DataCopy(input,Gm<bfloat16_t>(source,!local),kHidden);
    Fence<HardEvent::MTE2_V>();
    if(raw){
     Fence<HardEvent::MTE2_MTE3>();
@@ -96,8 +99,8 @@ private:
     Fence<HardEvent::MTE3_S>();
    }else{
     Cast(cast,input,RoundMode::CAST_NONE,kHidden);PipeBarrier<PIPE_V>();
-    if(k==0)Muls(sum,cast,in.weight,kHidden);
-    else{Muls(product,cast,in.weight,kHidden);PipeBarrier<PIPE_V>();Add(sum,sum,product,kHidden);}
+    if(k==0)Muls(sum,cast,weight,kHidden);
+    else{Muls(product,cast,weight,kHidden);PipeBarrier<PIPE_V>();Add(sum,sum,product,kHidden);}
     Fence<HardEvent::V_MTE2>();
    }
   }
