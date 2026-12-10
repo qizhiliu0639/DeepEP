@@ -14,6 +14,10 @@ constexpr uint32_t kReadyReplicas=DEEPEP_WAVE_READY_REPLICAS;
 static_assert(kReadyReplicas>=1 && kReadyReplicas<=16 && (kReadyReplicas&(kReadyReplicas-1))==0);
 constexpr uint64_t kReadyReplicaOffset=kMiB+208*1024;
 static_assert(kReadyReplicaOffset+2*kStages*kMaxWaves*kReadyReplicas*kLine<=1536*1024);
+// Phase-2 Relay-First Stage-0 split control slots (inside unused 1536..2048 KiB of control).
+constexpr uint64_t kWaveRelayOffset=1536*1024;
+constexpr uint64_t kWaveRelayReadyOffset=1664*1024;
+static_assert(kWaveRelayReadyOffset+2*kMaxWaves*kReadyReplicas*kLine<=2*kMiB);
 constexpr uint32_t kKernelUbBytes=192*1024, kInputSlots=4, kOutputSlots=2;
 constexpr uint32_t kCastUb=kInputSlots*kRowBytes, kProductUb=kCastUb+kHidden*sizeof(float),
                    kSumUb=kProductUb+kHidden*sizeof(float), kOutputUb=kSumUb+kHidden*sizeof(float),
@@ -72,6 +76,37 @@ public:
         }
     }
 private:
+    __aicore__ bool UseRelaySplit() const {
+        return c_->topology==uint32_t(Topology::Reduce8);
+    }
+    __aicore__ bool IsRelayDest(uint64_t dst) const {
+        return l_.relayBank && dst>=l_.relay && dst<l_.relay+2*l_.relayBank;
+    }
+    __aicore__ uint64_t WaveRelayOffset(uint32_t bank,uint32_t sender,uint32_t lane,uint32_t wave) const {
+        return l_.control+kWaveRelayOffset+(((uint64_t(bank)*kMaxWaves+wave)*kRanks+sender)*kOwnerLanes+lane)*kLine;
+    }
+    __aicore__ uint64_t WaveRelayReadyAddress(uint32_t wave,uint32_t reader) const {
+        const uint64_t slot=(uint64_t(bank_)*kMaxWaves+wave)*kReadyReplicas+reader%kReadyReplicas;
+        return base_+l_.control+kWaveRelayReadyOffset+slot*kLine;
+    }
+    __aicore__ bool ScanIncomingRelay(uint32_t wave) {
+        if (!c_->incomingCount[0]) return true;
+        Read(status_,base_+WaveRelayOffset(bank_,0,0,wave),kRanks*kOwnerLanes*kLine);
+        for (uint32_t i=0;i<c_->incomingCount[0];++i) {
+            const auto* p=incoming_+i;
+            if (status_.GetValue((p->peer*kOwnerLanes+p->lane)*kLine/sizeof(uint64_t))<epoch_) return false;
+        }
+        return true;
+    }
+    __aicore__ void PublishWaveRelayReady(uint32_t wave) {
+        for(uint32_t replica=0;replica<kReadyReplicas;++replica)
+            PublishEpoch(WaveRelayReadyAddress(wave,replica));
+    }
+    __aicore__ bool RelayReady(uint32_t wave) {
+        if (!c_->incomingCount[0]) return true;
+        if (core_==c_->sendCores) return wave<readyRelayWaves_;
+        return Ready(marker_,WaveRelayReadyAddress(wave,core_),epoch_);
+    }
     __aicore__ bool ScanIncoming(uint32_t stage,uint32_t wave) {
         if (!c_->incomingCount[stage]) return true;
         Read(status_,base_+l_.Wave(bank_,stage,0,0,wave),kRanks*kOwnerLanes*kLine);
@@ -106,6 +141,10 @@ private:
 #endif
     }
     __aicore__ void ProgressReady() {
+        if (UseRelaySplit() && readyRelayWaves_<waves_ && ScanIncomingRelay(readyRelayWaves_)) {
+            PublishWaveRelayReady(readyRelayWaves_);
+            ++readyRelayWaves_;
+        }
         for (uint32_t stage=0;stage<kStages;++stage) {
             auto& wave=readyWaves_[stage];
             if (!c_->incomingCount[stage]) { wave=waves_; continue; }
@@ -162,10 +201,21 @@ private:
         const auto required=CreditThreshold(epoch_);
         if (required) while (!Ready(marker_,base_+l_.Credit(peer,bank_),required)) {}
     }
+    __aicore__ void PublishRelayWave(uint32_t wave,bool urma,UrmaBatch& u,MemStream& m) {
+        for (uint32_t i=0;i<c_->outgoingCount[0];++i) {
+            const auto* p=outgoing_+i;
+            if (p->owner!=core_) continue;
+            const uint64_t off=WaveRelayOffset(bank_,c_->rank,p->lane,wave);
+            if (urma) u.PublishWave(p->peer,off,epoch_,marker_);
+            else m.PublishWave(p->peer,off,epoch_,marker_);
+        }
+    }
     __aicore__ void SendWave(uint32_t stage,uint32_t wave,bool urma,
                            UrmaBatch& u,MemStream& m) {
         const auto* range=ranges_+stage*kMaxWaves+wave;
         auto* cached=reinterpret_cast<__ubuf__ Send*>(descriptor_.GetPhyAddr());
+        const bool split=(stage==0 && UseRelaySplit());
+        bool relayPublished=!split;
         for (uint32_t first=0;first<range->count;first+=kSendBatch) {
             const uint32_t remaining=range->count-first;
             const uint32_t count=remaining<kSendBatch ? remaining : kSendBatch;
@@ -175,11 +225,16 @@ private:
             }
             for (uint32_t i=0;i<count;++i) {
                 const auto* s=entries+i;
+                if (!relayPublished && !IsRelayDest(s->destination)) {
+                    PublishRelayWave(wave,urma,u,m);
+                    relayPublished=true;
+                }
                 const uint64_t source=s->sourceIsStage ? s->source : expert_+s->source*kRowBytes;
                 if (urma) u.EnqueuePut(s->peer,s->destination,source,kRowBytes);
                 else m.EnqueuePut(s->peer,s->destination,source,kRowBytes,!s->sourceIsStage);
             }
         }
+        if (!relayPublished) PublishRelayWave(wave,urma,u,m);
         const uint32_t begin=stage ? c_->outgoingCount[0] : 0;
         for (uint32_t i=0;i<c_->outgoingCount[stage];++i) {
             const auto* p=outgoing_+begin+i;
@@ -312,6 +367,7 @@ private:
         Fence<HardEvent::S_MTE3>();
         uint32_t published=publisher ? 0 : waves_;
         while (readyWaves_[0]<waves_ || readyWaves_[1]<waves_ ||
+               (UseRelaySplit() && readyRelayWaves_<waves_) ||
                (c_->topology!=uint32_t(Topology::Direct) && partialWaves_<waves_) || published<waves_) {
             ProgressReady();
             if (published<waves_ && PartialReady(published)) PublishMemPartial(published++);
@@ -328,14 +384,15 @@ private:
         AcquirePartialPeers();
         uint32_t partial=0,final=0;
         while (partial<waves_ || final<waves_) {
-            if (partial<waves_ && IncomingReady(0,partial)) {
+            if (partial<waves_ && (UseRelaySplit() ? RelayReady(partial) : IncomingReady(0,partial))) {
                 const auto* range=ranges_+partial;
                 ComputeRange(range,false);
                 if (c_->topology!=uint32_t(Topology::Direct))
                     Marker(marker_,base_+l_.PartialDone(bank_,core_,partial),epoch_);
                 ++partial;
             }
-            if (final<partial && IncomingReady(1,final)) {
+            if (final<waves_ && (UseRelaySplit() ? (IncomingReady(0,final) && IncomingReady(1,final))
+                                                 : (final<partial && IncomingReady(1,final)))) {
                 const auto* range=ranges_+kMaxWaves+final;
                 ComputeRange(range,true);
                 ++final;
@@ -346,7 +403,7 @@ private:
     }
     __ubuf__ const Config* c_; __gm__ const Send* sends_; __gm__ const Task* tasks_;
     __ubuf__ const Range* ranges_; __ubuf__ const Link *incoming_,*outgoing_;
-    uint32_t readyWaves_[kStages]{},partialWaves_=0,descriptorBegin_=0,outputOrdinal_=0;
+    uint32_t readyWaves_[kStages]{},readyRelayWaves_=0,partialWaves_=0,descriptorBegin_=0,outputOrdinal_=0;
     bool descriptorsCached_=false;
     uint64_t base_,expert_,output_,epoch_; uint32_t core_,bank_,waves_;
     Layout l_{Topology::Direct}; TPipe pipe_; TBuf<TPosition::VECCALC> buffer_;

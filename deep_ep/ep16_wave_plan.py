@@ -216,10 +216,8 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
                 send(rank,dest,t,offset,rows[s,t,k],0)
                 return (offset,weights[k],0)
 
-            for k in valid:
-                if k not in merged:
-                    region,srcidx = ('fold',s//4 if fixed_owner else s) if topology=='4x4' else ('direct',0)
-                    final[k] = raw(k,s,region,srcidx)
+            # Emit relay/group Stage-0 sends BEFORE direct Stage-0 sends so
+            # Relay-First kernels can publish WaveRelay immediately before Direct.
             for members,reducer,kind,g in groups:
                 if kind=='group':
                     srcidx = s//4 if fixed_owner else s
@@ -252,7 +250,20 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
                     final[min(members)] = term
                 else:
                     tail.append(term)
+            for k in valid:
+                if k not in merged:
+                    region,srcidx = ('fold',s//4 if fixed_owner else s) if topology=='4x4' else ('direct',0)
+                    final[k] = raw(k,s,region,srcidx)
             task(s,t,[final[k] for k in sorted(final)]+tail,t,1)
+
+    relay_region = layout.regions.get('relay')
+    if relay_region:
+        r_start, r_size = relay_region
+        r_end = r_start + r_size
+        for rank in range(16):
+            for key, entries in sends[rank].items():
+                if key[1] == 0:
+                    entries.sort(key=lambda b: 0 if r_start <= struct.unpack_from('<Q', b, 0)[0] < r_end else 1)
 
     def pack_ranges(table):
         data, ranges, count = [], [], 0
