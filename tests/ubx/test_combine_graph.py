@@ -20,7 +20,7 @@ __test__ = False
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--combine-version", choices=["baseline", "direct", "4x4", "reduce8", "pairfold"], default="baseline")
+    result.add_argument("--combine-version", choices=["baseline", "direct", "4x4", "reduce8", "pairfold", "pair8"], default="baseline")
     result.add_argument("--wave-fm", choices=["urma", "mem"], default="urma")
     result.add_argument("--wave-tokens", type=int, choices=[16, 32, 64, 128, 256], default=32)
     result.add_argument("--wave-clos-owners", type=int, choices=[3, 6, 8], help="Topology-dependent compact11 owner budget")

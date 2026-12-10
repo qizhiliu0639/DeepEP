@@ -70,8 +70,12 @@ def prepare_wave(buffer, handle, expert, output_bs, topology, reference, routes,
 
 def _tree_terms(topology, source, ranks):
     """Lists of k slots: singleton raw or explicitly rounded intermediate packet."""
-    if topology not in ('direct', '4x4', 'reduce8', 'pairfold'):
+    if topology not in ('direct', '4x4', 'reduce8', 'pairfold', 'pair8'):
         raise ValueError('unknown wave topology')
+    if topology == 'pair8':
+        ordinary = [[k] for k, rank in enumerate(ranks) if rank >= 0 and rank // 8 == source // 8]
+        relay = [k for k, rank in enumerate(ranks) if rank >= 0 and rank // 8 != source // 8]
+        return ordinary + ([relay] if relay else [])
     ordinary, folded, deferred, relay = [], [], [], []
     for group in range(4):
         members = [k for k, rank in enumerate(ranks) if rank >= 0 and rank // 4 == group]

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import math
 import struct
 
-_NAMES = {'direct': 0, '4x4': 1, 'reduce8': 2, 'pairfold': 3}
+_NAMES = {'direct': 0, '4x4': 1, 'reduce8': 2, 'pairfold': 3, 'pair8': 2}
 _ABI = 4
 _MIB = 1 << 20
 _BASE = 1024 * _MIB
@@ -134,6 +134,13 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
             return (sender ^ peer)-1,0
         if not nclos:
             raise ValueError('unexpected Clos stage0 in mem_ub mode')
+        if topology == 'pair8':
+            if sender//8 == peer//8:
+                return 3+(peer%4),0
+            if peer == (sender ^ 8):
+                lane = token%2
+                return 7+lane,lane
+            raise ValueError('unexpected peer in pair8')
         if topology == '4x4' and fixed_owner:
             peers = [g*4+sender%4 for g in range(4) if g != sender//4]
         elif topology in ('reduce8','pairfold'):
@@ -182,6 +189,10 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
                         if members:
                             reducer = 4*g+s%4 if fixed_owner else ranks[min(members)]
                             groups.append((members,reducer,'group',g))
+            elif topology == 'pair8':
+                relay = [k for k in valid if ranks[k]//8 != s//8]
+                if relay:
+                    groups.append((relay,s^8,'relay',0))
             elif topology in ('reduce8','pairfold'):
                 used = set()
                 if topology == 'pairfold':
@@ -229,7 +240,7 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
                 inputs = [raw(k,reducer,region,srcidx) for k in members]
                 if len(inputs)==1:
                     inputs[0] = (inputs[0][0],1.0,inputs[0][2])
-                direct_ub = (kind=='relay' and fm=='mem') or (kind in ('group','fold') and clos=='mem_ub')
+                direct_ub = (kind=='relay' and topology != 'pair8' and fm=='mem') or (kind in ('group','fold') and clos=='mem_ub')
                 if direct_ub:
                     task(reducer,t,inputs,result,0,s,1)
                     link(reducer,s,1,nsend,0,0)
