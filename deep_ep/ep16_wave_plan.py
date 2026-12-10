@@ -138,8 +138,7 @@ def prepare(topology, expert_ranks, original_weights, expanded_rows, *, capacity
             if sender//8 == peer//8:
                 return 3+(peer%4),0
             if peer == (sender ^ 8):
-                lane = token%2
-                return 7+lane,lane
+                return 7,0
             raise ValueError('unexpected peer in pair8')
         if topology == '4x4' and fixed_owner:
             peers = [g*4+sender%4 for g in range(4) if g != sender//4]
