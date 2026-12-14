@@ -20,7 +20,7 @@ struct Schedule {
 __aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, uint32_t low, uint32_t high,
                                                   bool fullArena)
 {
-    const bool wave = fullArena && high > compactTokenLimit && low * 2U > high;
+    const bool wave = fullArena && high > compactTokenLimit;
     const bool prefetch = low != high && high > 256U;
     const bool skew = prefetch && low * 2U <= high;
     uint32_t relays = 16U;
