@@ -33,9 +33,8 @@ constexpr uint32_t kLine = 32U;
 constexpr uint32_t kUrmaBatch = 32U;
 constexpr uint32_t kStageRingRows = 2048U;
 constexpr uint32_t kMaxMatched = kMaxTokens * kSlots * 2U;
-constexpr uint32_t kScanMaxPerReducer = 2048U;
-constexpr uint32_t kScanCompactStride = 32U;
-constexpr uint32_t kScanChunkRows = 256U;
+constexpr uint32_t kDirectScanChunk = 5440U;
+constexpr uint32_t kNoOwner = kRanks;
 
 // Complete URMA arena follows both MEM banks, before the single 4 MiB flag tail.
 // Its internal ping-pong banks and control offsets are independent of MEM.
@@ -56,13 +55,8 @@ constexpr uint64_t kExpertStageOffset = kRetOffset + 2ULL * kRetBankBytes;
 // Fixed hidden-independent offsets so switching H (e.g. H=4096 <-> H=3840) on the same
 // ElasticBuffer never overlaps data buffers with epoch/control/scan regions.
 constexpr uint64_t kControlOffset = 480ULL << 20U;
-constexpr uint64_t kScanDataOffset = 482ULL << 20U;
-constexpr uint64_t kScanDataBankBytes = uint64_t(kRanks) * kReducers * kScanMaxPerReducer * sizeof(uint32_t);
-constexpr uint64_t kScanCompactOffset = 492ULL << 20U;
-constexpr uint64_t kScanCompactBankBytes = uint64_t(kRanks) * kReducers * kScanCompactStride * sizeof(uint32_t);
 static_assert(kExpertStageOffset + 2ULL * kExpertStageBankBytes <= kControlOffset);
-static_assert(kScanDataOffset + 2ULL * kScanDataBankBytes <= kScanCompactOffset);
-static_assert(kScanCompactOffset + 2ULL * kScanCompactBankBytes <= Pair8Layout::dafStageOffset);
+static_assert(kControlOffset + (1ULL << 20U) <= Pair8Layout::dafStageOffset);
 
 constexpr uint64_t kEpochCtrl = 0ULL;
 constexpr uint64_t kEpochSrcCtrl = 4096ULL;
@@ -233,89 +227,90 @@ private:
     LocalTensor<uint8_t> scratch_;
 };
 
-// A warp processes one owner. Lane r owns the r-th reducer's compact
-// slice, so stable partitioning by wave preserves the staging slot order.
-static_assert(kReducers == 32U && kScanCompactStride == 32U && kMaxWaves == 8U && kWaveTokens == 64U);
-__simt_vf__ __launch_bounds__(32) inline void BucketOwner(
-    __ubuf__ const uint16_t* meta, __ubuf__ const uint32_t* compact,
-    __ubuf__ uint32_t* out, __ubuf__ uint32_t* sizes, uint32_t owner)
+// Scan a contiguous chunk of routes[0..rows) (3 int32s per row: owner, token, slot)
+// in UB. Appends packed entries matching `owner` to `out` in strict row order,
+// accumulates per-wave counts in `waveCounts[0..7]`, and optionally counts `otherOwner`.
+static_assert(kRanks == 16U && kMaxWaves == 8U && kWaveTokens == 64U);
+__simt_vf__ __launch_bounds__(32) inline void FilterOwnerChunk(
+    __ubuf__ const int32_t* routes, __ubuf__ uint32_t* out,
+    __ubuf__ uint32_t* waveCounts, __ubuf__ uint32_t* meta,
+    uint32_t first, uint32_t rows, uint32_t owner, uint32_t otherOwner)
 {
     const uint32_t lane = threadIdx.x;
-    const uint32_t n = meta[lane * 32U + owner];
-    if (asc_ballot(n > kScanCompactStride)) {
-        if (lane == 0U) sizes[0] = 0xFFFFFFFFU;
-        return;
-    }
-
-    // Two registers hold four 16-bit wave counts each. At most 32*32
-    // compact entries participate, so the prefix sums cannot carry.
-    const __ubuf__ uint32_t* src = compact + lane * kScanCompactStride;
-    uint64_t lo = 0, hi = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t w = (src[i] >> 9U) & 7U;
-        const uint64_t unit = 1ULL << (16U * (w & 3U));
-        lo += w < 4U ? unit : 0ULL;
-        hi += w < 4U ? 0ULL : unit;
-    }
-    uint64_t scanLo = lo, scanHi = hi;
-    for (uint32_t d = 1U; d < 32U; d <<= 1U) {
-        const uint64_t a = asc_shfl_up(scanLo, d, 32);
-        const uint64_t b = asc_shfl_up(scanHi, d, 32);
-        if (lane >= d) {
-            scanLo += a;
-            scanHi += b;
+    const uint32_t bit = 1U << lane;
+    const uint32_t priorMask = bit - 1U;
+    uint32_t count = meta[0];
+    uint32_t other = meta[1];
+    uint32_t wCnt = lane < kMaxWaves ? waveCounts[lane] : 0U;
+    for (uint32_t off = 0U; off < rows; off += 32U) {
+        const uint32_t i = off + lane;
+        const bool valid = i < rows;
+        const uint32_t rowOwner = valid ? uint32_t(routes[3U * i]) : 0xFFFFFFFFU;
+        const uint32_t match = asc_ballot(valid && rowOwner == owner);
+        if (otherOwner < kRanks) {
+            const uint32_t otherMatch = asc_ballot(valid && rowOwner == otherOwner);
+            other += __popc(otherMatch);
+        }
+        if (match != 0U) {
+            uint32_t w = 0U;
+            if (match & bit) {
+                const uint32_t idx = count + __popc(match & priorMask);
+                const uint32_t tok = uint32_t(routes[3U * i + 1U]);
+                const uint32_t slot = uint32_t(routes[3U * i + 2U]);
+                if (idx < kMaxTokens * kSlots) {
+                    out[idx] = ((first + i) << 12U) | (tok << 3U) | slot;
+                }
+                w = (tok >> 6U) & 7U;
+            }
+            uint32_t wMask = match;
+            for (uint32_t b = 1U; b < kMaxWaves; b <<= 1U) {
+                const uint32_t set = asc_ballot((w & b) != 0U);
+                wMask &= (lane & b) ? set : ~set;
+            }
+            if (lane < kMaxWaves) wCnt += __popc(wMask);
+            count += __popc(match);
         }
     }
-    const uint64_t allLo = asc_shfl(scanLo, 31, 32);
-    const uint64_t allHi = asc_shfl(scanHi, 31, 32);
-    if (lane < 8U) sizes[lane] = uint32_t(((lane < 4U ? allLo : allHi) >> (16U * (lane & 3U))) & 65535ULL);
-
-    // Exclusive wave base + number of entries of that wave on earlier lanes.
-    // Multiplication by [1,1,1,0] sums the preceding fields modulo 2^64.
-    constexpr uint64_t ones = 0x0001000100010001ULL;
-    constexpr uint64_t prior = ones - 1ULL;
-    uint64_t posLo = allLo * prior + (scanLo - lo);
-    uint64_t posHi = allHi * prior + ((allLo * ones) >> 48U) * ones + (scanHi - hi);
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t packed = src[i];
-        const uint32_t w = (packed >> 9U) & 7U;
-        const uint32_t shift = 16U * (w & 3U);
-        out[((w < 4U ? posLo : posHi) >> shift) & 65535ULL] = packed;
-        const uint64_t unit = 1ULL << shift;
-        posLo += w < 4U ? unit : 0ULL;
-        posHi += w < 4U ? 0ULL : unit;
+    if (lane < kMaxWaves) waveCounts[lane] = wCnt;
+    if (lane == 0U) {
+        meta[0] = count;
+        meta[1] = other;
     }
 }
 
-// For a single tile, lane j keeps the running length for owner j. A
-// rank selection mask and a prefix within each group of 32 preserve row
-// order even if every row targets one owner. Inactive lanes still vote.
-static_assert(kRanks == 16U && kScanChunkRows == 256U);
-__simt_vf__ __launch_bounds__(32) inline void PartitionRoutes(
-    __ubuf__ const int32_t* routes, __ubuf__ uint32_t* out, __ubuf__ uint16_t* counts,
-    uint32_t first, uint32_t rows)
+// Stably scatter filtered owner entries into contiguous wave buckets [0..7],
+// preserving the exact staging-slot row order within each wave.
+__simt_vf__ __launch_bounds__(32) inline void ScatterOwnerWaves(
+    __ubuf__ const uint32_t* src, __ubuf__ const uint32_t* waveCounts,
+    __ubuf__ uint32_t* out, uint32_t n)
 {
     const uint32_t lane = threadIdx.x;
-    uint32_t running = 0U;
-    for (uint32_t off = 0U; off < rows; off += 32U) {
-        const uint32_t i = off + lane;
-        const uint32_t owner = i < rows ? uint32_t(routes[3U * i]) : 0U;
-        uint32_t mask = asc_ballot(i < rows);
-        for (uint32_t bit = 1U; bit < kRanks; bit <<= 1U) {
-            const uint32_t set = asc_ballot((owner & bit) != 0U);
-            mask &= (lane & bit) ? set : ~set;
-        }
-        const uint32_t matching = asc_shfl(mask, int32_t(owner), 32);
-        const uint32_t start = asc_shfl(running, int32_t(owner), 32);
-        if (i < rows) {
-            const uint32_t index = start + __popc(matching & ((1U << lane) - 1U));
-            const uint32_t token = uint32_t(routes[3U * i + 1U]);
-            const uint32_t slot = uint32_t(routes[3U * i + 2U]);
-            out[owner * kScanChunkRows + index] = ((first + i) << 12U) | (token << 3U) | slot;
-        }
-        running += __popc(mask);
+    const uint32_t bit = 1U << lane;
+    const uint32_t priorMask = bit - 1U;
+    uint32_t c = lane < kMaxWaves ? waveCounts[lane] : 0U;
+    uint32_t prefix = c;
+    for (uint32_t d = 1U; d < kMaxWaves; d <<= 1U) {
+        const uint32_t up = asc_shfl_up(prefix, d, 32);
+        if (lane >= d) prefix += up;
     }
-    if (lane < kRanks) counts[lane] = uint16_t(running);
+    uint32_t running = prefix - c;
+    for (uint32_t off = 0U; off < n; off += 32U) {
+        const uint32_t i = off + lane;
+        const bool valid = i < n;
+        const uint32_t packed = valid ? src[i] : 0U;
+        const uint32_t w = valid ? ((packed >> 9U) & 7U) : 0U;
+        uint32_t wMask = asc_ballot(valid);
+        for (uint32_t b = 1U; b < kMaxWaves; b <<= 1U) {
+            const uint32_t set = asc_ballot((w & b) != 0U);
+            wMask &= (lane & b) ? set : ~set;
+        }
+        const uint32_t sameWave = asc_shfl(wMask, int32_t(w), 32);
+        const uint32_t basePos = asc_shfl(running, int32_t(w), 32);
+        if (valid) {
+            out[basePos + __popc(sameWave & priorMask)] = packed;
+        }
+        running += __popc(wMask);
+    }
 }
 
 // The return plan is immutable. Prepare the addresses before the partial
@@ -422,12 +417,12 @@ class Kernel {
     static constexpr uint32_t kStatusUb = 64U;                  // up to 2048 B
     static constexpr uint32_t kWqeScratchUb = 2560U;            // 2048 B (32 * 64), 512B-aligned
     static constexpr uint32_t kPayloadUb = 4608U;               // 2 ping-pong banks * 4 * kRowBytes (<= 65536 B)
-    static constexpr uint32_t kRouteTileUb = 70144U;            // compact slices
-    static constexpr uint32_t kSizesUb = kRouteTileUb + kReducers * kScanCompactStride * 4U;
+    static constexpr uint32_t kRouteTileUb = 70144U;
+    static constexpr uint32_t kSizesUb = 74240U;                // wave counts + scan meta (64 B)
     static constexpr uint32_t kMatchedUb = 76288U;              // 8192 * 4 = 32768 B
-    static constexpr uint32_t kSkewUb = kMatchedUb + kMaxMatched * 4U; // one owner on overflow
-    static_assert(kSizesUb + kScanChunkRows * 4U <= kMatchedUb);
-    static_assert(kMaxWaves <= kScanChunkRows);
+    static constexpr uint32_t kSkewUb = kMatchedUb + kMaxMatched * 4U; // 4096 * 4 = 16384 B filter scratch
+    static_assert(kPayloadUb + kDirectScanChunk * 3U * sizeof(int32_t) <= kRouteTileUb);
+    static_assert(kSizesUb + 2U * kLine <= kMatchedUb);
     static constexpr uint32_t kStage1PlanUb = 4608U;
     static constexpr uint32_t kReturnWqeUb = kStage1PlanUb + kWaveTokens * 64U;
     static_assert(kReturnWqeUb % 512U == 0 && kReturnWqeUb + kReturnScratchBytes <= kRouteTileUb);
@@ -444,13 +439,7 @@ class Kernel {
     static constexpr uint32_t kLocalPlanUb = kRedMarkerUb + kLine;
     static constexpr uint32_t kPlanSliceBytes = ((kMaxTokens + kReducers - 1U) / kReducers) * kPlanBytes;
     static constexpr uint32_t kPeerPlanUb = kLocalPlanUb + kPlanSliceBytes;
-    static constexpr uint32_t kRedScanOutUb = 45056U;                    // 16 * 32 * 4 = 2048 B
-    static constexpr uint32_t kRedScanCntUb = kRedScanOutUb + kRanks * kScanCompactStride * 4U; // 64 B
-    // Live only before reduction. Share storage with the later final inputs.
-    static constexpr uint32_t kPartitionUb = kRedScanCntUb + 64U;
-    static_assert(kPartitionUb + kRanks * kScanChunkRows * 4U <= kUbBytes);
-    // The reducer's owner-scan scratch is dead before any wave can be consumed.
-    static constexpr uint32_t kFinalInputsUb = kRedScanOutUb;
+    static constexpr uint32_t kFinalInputsUb = 45056U;
     static constexpr uint32_t kFinalBankBytes = (kSlots + 1U) * kRowBytes;
     static constexpr uint32_t kFinalInputsEnd = kFinalInputsUb + kFinalBanks * kFinalBankBytes;
     static_assert(kPeerPlanUb + kPlanSliceBytes <= kFinalInputsUb && kFinalInputsEnd <= kUbBytes);
@@ -522,19 +511,24 @@ private:
         ++epoch_;
         if (!epoch_) { Trap(); return; }
         bank_ = uint32_t(epoch_ & 1ULL);
-        WriteMarker(m, base_ + EpochOff(core_), epoch_);
-        WriteMarker(m, base_ + EpochSrcOff(core_), epoch_);
+        for (uint32_t i = 0; i < 4U; ++i) m.SetValue(i, epoch_);
+        Fence<HardEvent::S_MTE3>(EVENT_ID6);
+        DataCopy(Gm<uint64_t>(base_ + EpochOff(core_), true), m, 4U);
+        if (core_ < 8U) {
+            DataCopy(Gm<uint64_t>(base_ + EpochSrcOff(core_), true), m, 4U);
+        }
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
 
         if (core_ >= 42U) {
-            RunStage0Stager(expert);
+            RunStage0Stager(expert, destinations, rowLimit);
         } else if (core_ < 7U || core_ == 9U) {
-            RunStage0Sender(expert);
+            RunStage0Sender(expert, destinations, rowLimit);
         } else if (core_ == 7U) {
             RunStage1Sender(plan);
         } else if (core_ == 8U) {
             RunCoordinator();
         } else {
-            RunReducer(destinations, rowLimit, plan, output);
+            RunReducer(plan, output);
         }
 
         if (core_ == 0U) {
@@ -620,20 +614,6 @@ private:
     {
         return kControlOffset + kStageW0ProgCtrl + (uint64_t(b) * 7U + senderCore) * kLine;
     }
-    __aicore__ static constexpr uint64_t ScanMetaOff(uint32_t b, uint32_t r)
-    {
-        return kControlOffset + kScanMetaCtrl + (uint64_t(b) * kReducers + r) * 64ULL;
-    }
-    __aicore__ static constexpr uint64_t ScanDataOff(uint32_t b, uint32_t owner, uint32_t r)
-    {
-        return kScanDataOffset + uint64_t(b) * kScanDataBankBytes +
-               (uint64_t(owner) * kReducers + r) * kScanMaxPerReducer * sizeof(uint32_t);
-    }
-    __aicore__ static constexpr uint64_t ScanCompactOff(uint32_t b, uint32_t owner, uint32_t r)
-    {
-        return kScanCompactOffset + uint64_t(b) * kScanCompactBankBytes +
-               (uint64_t(owner) * kReducers + r) * kScanCompactStride * sizeof(uint32_t);
-    }
 
     __aicore__ inline void WaitCredit(uint32_t peer)
     {
@@ -688,104 +668,62 @@ private:
         return rank_;
     }
 
-    __aicore__ inline void WaitScanDoneAndReadCounts()
+    __aicore__ inline uint32_t ScanOwnerDirect(
+        GM_ADDR destAddr, uint32_t rowLimit, uint32_t owner, uint32_t otherOwner,
+        uint32_t phase, uint16_t* head, uint16_t* count, uint32_t totalIn,
+        bool routesCached, uint32_t& otherCount)
     {
-        // Each 64-byte record holds 16 owner counts followed by the epoch at byte 32.
-        auto meta = ub_[kStatusUb].ReinterpretCast<uint64_t>();
-        const uint64_t metaAddr = base_ + ScanMetaOff(bank_, 0U);
-        while (true) {
-            ReadGm(meta, metaAddr, kReducers * 64U, true);
-            bool ok = true;
-            for (uint32_t r = 0; r < kReducers; ++r) {
-                if (meta.GetValue(r * 8U + 4U) < epoch_) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) return;
-        }
-    }
-
-    __aicore__ inline uint32_t SumOwnerCount(uint32_t owner) const
-    {
-        auto* meta16 = reinterpret_cast<__ubuf__ const uint16_t*>(ub_[kStatusUb].GetPhyAddr());
-        uint32_t sum = 0U;
-        for (uint32_t r = 0; r < kReducers; ++r) {
-            sum += uint32_t(meta16[r * 32U + owner]);
-        }
-        return sum;
-    }
-
-    // A slice larger than 32 entries exists only in the full directory.
-    // Gather each row once in reducer order, then scatter the UB copy.
-    __aicore__ inline uint32_t CollectSkewedOwner(
-        uint32_t owner, uint32_t phase, uint16_t* head, uint16_t* count, uint32_t totalIn)
-    {
-        auto* meta = reinterpret_cast<__ubuf__ const uint16_t*>(ub_[kStatusUb].GetPhyAddr());
-        auto* compact = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kRouteTileUb].GetPhyAddr());
+        const uint32_t rows = entryRows_;
+        if (rows > rowLimit) { Trap(); return totalIn; }
+        auto waveBuf = ub_[kSizesUb].ReinterpretCast<uint32_t>();
+        auto metaBuf = ub_[kSizesUb + kLine].ReinterpretCast<uint32_t>();
+        for (uint32_t w = 0; w < kMaxWaves; ++w) waveBuf.SetValue(w, 0U);
+        metaBuf.SetValue(0U, 0U);
+        metaBuf.SetValue(1U, 0U);
+        auto routeUb = ub_[kPayloadUb].ReinterpretCast<int32_t>();
         auto* scratch = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kSkewUb].GetPhyAddr());
+        auto* wavePtr = reinterpret_cast<__ubuf__ uint32_t*>(waveBuf.GetPhyAddr());
+        auto* metaPtr = reinterpret_cast<__ubuf__ uint32_t*>(metaBuf.GetPhyAddr());
         auto* out = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
-        auto tile = ub_[kSizesUb].ReinterpretCast<uint32_t>();
-        uint32_t sizes[kMaxWaves]{};
-        uint32_t n = 0U;
-        for (uint32_t r = 0U; r < kReducers; ++r) {
-            const uint32_t c = meta[r * 32U + owner];
-            if (n + c > kMaxTokens * kSlots) { Trap(); return 0U; }
-            for (uint32_t off = 0U; off < c; off += kScanChunkRows) {
-                const uint32_t chunk = c - off < kScanChunkRows ? c - off : kScanChunkRows;
-                const __ubuf__ uint32_t* src = compact + r * kScanCompactStride;
-                if (c > kScanCompactStride) {
-                    ReadGm(tile, base_ + ScanDataOff(bank_, owner, r) + uint64_t(off) * sizeof(uint32_t),
-                           ((chunk + 7U) & ~7U) * sizeof(uint32_t), true);
-                    src = reinterpret_cast<__ubuf__ const uint32_t*>(tile.GetPhyAddr());
-                }
-                for (uint32_t i = 0; i < chunk; ++i) {
-                    const uint32_t packed = src[i];
-                    scratch[n++] = packed;
-                    ++sizes[(packed >> 9U) & 7U];
-                }
-            }
-        }
-        uint32_t pos[kMaxWaves];
-        uint32_t total = totalIn;
-        for (uint32_t w = 0; w < kMaxWaves; ++w) {
-            pos[w] = total;
-            head[2U * w + phase] = uint16_t(total);
-            count[2U * w + phase] = uint16_t(sizes[w]);
-            total += sizes[w];
-        }
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t packed = scratch[i];
-            out[pos[(packed >> 9U) & 7U]++] = packed;
-        }
-        return total;
-    }
 
-    __aicore__ inline uint32_t CollectOwnerBuckets(
-        uint32_t owner, uint32_t phase, uint16_t* head, uint16_t* count, uint32_t totalIn)
-    {
-        auto compact = ub_[kRouteTileUb].ReinterpretCast<uint32_t>();
-        auto sizes = ub_[kSizesUb].ReinterpretCast<uint32_t>();
-        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
-        Fence<HardEvent::S_MTE2>(EVENT_ID6);
-        DataCopy(compact, Gm<uint32_t>(base_ + ScanCompactOff(bank_, owner, 0U), true),
-                 kReducers * kScanCompactStride);
-        Fence<HardEvent::MTE2_V>(EVENT_ID6);
-        asc_vf_call<BucketOwner>(dim3(32),
-            reinterpret_cast<__ubuf__ const uint16_t*>(ub_[kStatusUb].GetPhyAddr()),
-            reinterpret_cast<__ubuf__ const uint32_t*>(compact.GetPhyAddr()), out + totalIn,
-            reinterpret_cast<__ubuf__ uint32_t*>(sizes.GetPhyAddr()), owner);
-        Fence<HardEvent::V_S>(EVENT_ID6);
-        uint32_t total = totalIn;
-        if (sizes.GetValue(0U) == 0xFFFFFFFFU) {
-            total = CollectSkewedOwner(owner, phase, head, count, totalIn);
-        } else {
-            for (uint32_t w = 0; w < waves_; ++w) {
-                const uint32_t size = sizes.GetValue(w);
-                head[2U * w + phase] = uint16_t(total);
-                count[2U * w + phase] = uint16_t(size);
-                total += size;
+        if (rows > 0U) {
+            if (routesCached) {
+                Fence<HardEvent::S_V>(EVENT_ID6);
+                asc_vf_call<FilterOwnerChunk>(dim3(32),
+                    reinterpret_cast<__ubuf__ const int32_t*>(routeUb.GetPhyAddr()),
+                    scratch, wavePtr, metaPtr, 0U, rows, owner, otherOwner);
+                Fence<HardEvent::V_S>(EVENT_ID6);
+            } else {
+                GlobalTensor<int32_t> destGm;
+                destGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(destAddr));
+                Fence<HardEvent::S_V>(EVENT_ID6);
+                for (uint32_t off = 0U; off < rows; off += kDirectScanChunk) {
+                    const uint32_t chunk = (rows - off < kDirectScanChunk) ? (rows - off) : kDirectScanChunk;
+                    if (off != 0U) Fence<HardEvent::V_MTE2>(EVENT_ID6);
+                    else Fence<HardEvent::S_MTE2>(EVENT_ID6);
+                    DataCopyPad(routeUb, destGm[uint64_t(off) * 3U], {1U, chunk * 12U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
+                    Fence<HardEvent::MTE2_V>(EVENT_ID6);
+                    asc_vf_call<FilterOwnerChunk>(dim3(32),
+                        reinterpret_cast<__ubuf__ const int32_t*>(routeUb.GetPhyAddr()),
+                        scratch, wavePtr, metaPtr, off, chunk, owner, otherOwner);
+                }
+                Fence<HardEvent::V_S>(EVENT_ID6);
             }
+        }
+        const uint32_t matched = metaBuf.GetValue(0U);
+        otherCount = metaBuf.GetValue(1U);
+        if (matched > kMaxTokens * kSlots) { Trap(); return totalIn; }
+        if (matched > 0U) {
+            asc_vf_call<ScatterOwnerWaves>(dim3(32), scratch, wavePtr, out + totalIn, matched);
+            Fence<HardEvent::V_S>(EVENT_ID6);
+        }
+        if (rows > 0U) Fence<HardEvent::V_MTE2>(EVENT_ID6);
+        uint32_t total = totalIn;
+        for (uint32_t w = 0; w < waves_; ++w) {
+            const uint32_t size = waveBuf.GetValue(w);
+            head[2U * w + phase] = uint16_t(total);
+            count[2U * w + phase] = uint16_t(size);
+            total += size;
         }
         return total;
     }
@@ -914,11 +852,15 @@ private:
     }
 
     template <bool remote>
-    __aicore__ inline void CopyDirectWaves(GM_ADDR expertAddr, uint32_t peer, uint64_t inbox, uint32_t first, uint32_t step)
+    __aicore__ inline void CopyDirectWaves(
+        GM_ADDR expertAddr, GM_ADDR destAddr, uint32_t rowLimit,
+        uint32_t peer, uint64_t inbox, uint32_t first, uint32_t step)
     {
         uint16_t lhead[2U * kMaxWaves];
         uint16_t lcount[2U * kMaxWaves];
-        CollectOwnerBuckets(peer, 1U, lhead, lcount, 0U);
+        uint32_t unused = 0U;
+        ScanOwnerDirect(destAddr, rowLimit, peer, kNoOwner, 1U, lhead, lcount, 0U, false, unused);
+        if constexpr (remote) WaitCredit(peer);
         GlobalTensor<uint16_t> expertGm;
         expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
         // Use four-row groups while relay traffic is heavy. The +2 and +3
@@ -936,17 +878,15 @@ private:
         }
     }
 
-    __aicore__ inline void RunStage0Stager(GM_ADDR expertAddr)
+    __aicore__ inline void RunStage0Stager(GM_ADDR expertAddr, GM_ADDR destAddr, uint32_t rowLimit)
     {
         const uint32_t idx = core_ - 42U;
         const uint32_t senderCore = idx >> 1U;
         const uint32_t myPhase = idx & 1U;  // 0 = Relay buckets, 1 = Direct buckets
         const bool meshDirect = MeshNeighbor(senderCore);
         if (meshDirect && myPhase == 1U) {
-            WaitScanDoneAndReadCounts();
             const uint32_t peer = PeerForSender(senderCore);
-            WaitCredit(peer);
-            CopyDirectWaves<true>(expertAddr, peer, PeerUrmaBase(peer), 0U, 1U);
+            CopyDirectWaves<true>(expertAddr, destAddr, rowLimit, peer, PeerUrmaBase(peer), 0U, 1U);
             auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
             WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
             return;
@@ -955,15 +895,17 @@ private:
         const uint32_t relayOwner = myPeer ^ 8U;
         const uint32_t directOwner = myPeer;
         const uint32_t myOwner = myPhase ? directOwner : relayOwner;
+        const uint32_t otherOwner = meshDirect ? kNoOwner : (myPhase ? relayOwner : directOwner);
 
-        WaitScanDoneAndReadCounts();
-        const uint32_t relayTotal = SumOwnerCount(relayOwner);
-        const uint32_t directTotal = meshDirect ? 0U : SumOwnerCount(directOwner);
+        uint16_t head[2U * kMaxWaves];
+        uint16_t count[2U * kMaxWaves];
+        uint32_t otherTotal = 0U;
+        const uint32_t myTotal = ScanOwnerDirect(
+            destAddr, rowLimit, myOwner, otherOwner, myPhase, head, count, 0U, false, otherTotal);
+        const uint32_t relayTotal = myPhase ? otherTotal : myTotal;
+        const uint32_t directTotal = meshDirect ? 0U : (myPhase ? myTotal : otherTotal);
         auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
         if (relayTotal + directTotal <= kStageRingRows) {
-            uint16_t head[2U * kMaxWaves];
-            uint16_t count[2U * kMaxWaves];
-            CollectOwnerBuckets(myOwner, myPhase, head, count, 0U);
             uint32_t slot = myPhase ? relayTotal : 0U;
             GlobalTensor<uint16_t> expertGm;
             expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
@@ -989,26 +931,35 @@ private:
         }
         // Core 42 (FM peer 0 Relay stager) finishes early and helps core 9 copy odd Local Direct waves.
         if (core_ == 42U) {
-            CopyDirectWaves<false>(expertAddr, rank_, base_, 1U, 2U);
+            CopyDirectWaves<false>(expertAddr, destAddr, rowLimit, rank_, base_, 1U, 2U);
         }
         WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
-    __aicore__ inline void RunStage0Sender(GM_ADDR expertAddr)
+    __aicore__ inline void RunStage0Sender(GM_ADDR expertAddr, GM_ADDR destAddr, uint32_t rowLimit)
     {
         const bool isLocal = (core_ == 9U);
         const uint32_t myPeer = PeerForSender(core_);
         const uint32_t qp = (core_ < 3U) ? 0U : (core_ - 3U);
         const uint32_t relayOwner = myPeer ^ 8U;
         const uint32_t directOwner = myPeer;
-
-        WaitScanDoneAndReadCounts();
         const bool meshDirect = MeshNeighbor(core_);
-        const uint32_t directTotal = meshDirect ? 0U : SumOwnerCount(directOwner);
+
         uint16_t head[2U * kMaxWaves];
         uint16_t count[2U * kMaxWaves];
-        // Collect Relay routes immediately; defer Direct route read until after Relay phase.
-        const uint32_t relayTotal = CollectOwnerBuckets(relayOwner, 0U, head, count, 0U);
+        uint32_t directTotal = 0U;
+        const uint32_t relayTotal = ScanOwnerDirect(
+            destAddr, rowLimit, relayOwner, meshDirect ? kNoOwner : directOwner,
+            0U, head, count, 0U, false, directTotal);
+        const bool routesCached = (entryRows_ <= kDirectScanChunk);
+        bool directScanned = false;
+        uint32_t unused = 0U;
+        if (!meshDirect && routesCached) {
+            // Destinations already sit in kPayloadUb; scan Direct now (pure UB SIMT,
+            // overlaps with Clos Wave-0 staging) to remove the mid-flight collect stall.
+            ScanOwnerDirect(destAddr, rowLimit, directOwner, kNoOwner, 1U, head, count, relayTotal, true, unused);
+            directScanned = true;
+        }
         const uint32_t total = relayTotal + directTotal;
         auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
 
@@ -1020,8 +971,9 @@ private:
             // Core 42 handles odd self DIRECT waves. Each remote peer has exactly one payload/marker writer.
             constexpr uint32_t phases = 2U;
             for (uint32_t phase = 0; phase < phases; ++phase) {
-                if (phase == 1U) {
-                    CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                if (phase == 1U && !directScanned) {
+                    ScanOwnerDirect(destAddr, rowLimit, directOwner, kNoOwner, 1U, head, count, relayTotal, false, unused);
+                    directScanned = true;
                 }
                 const uint32_t wStep = (phase == 1U) ? 2U : 1U;
                 for (uint32_t w = 0; w < waves_; w += wStep) {
@@ -1127,8 +1079,10 @@ private:
                 batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w));
             }
             if (!meshDirect) {
-                // Now collect Direct routes (overlaps with Relay waves in flight on the wire).
-                CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                if (!directScanned) {
+                    ScanOwnerDirect(destAddr, rowLimit, directOwner, kNoOwner, 1U, head, count, relayTotal, false, unused);
+                    directScanned = true;
+                }
                 slot = relayTotal;
                 for (uint32_t w = 0; w < waves_; ++w) {
                     const uint32_t b = 2U * w + 1U;
@@ -1147,7 +1101,10 @@ private:
             }
         } else {
             // Skew fallback (>2048 rows to one peer): inline pipelined staging with ring wrap.
-            if (!meshDirect) CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+            if (!meshDirect && !directScanned) {
+                ScanOwnerDirect(destAddr, rowLimit, directOwner, kNoOwner, 1U, head, count, relayTotal, false, unused);
+                directScanned = true;
+            }
             uint32_t ringSlot = 0U;
             const uint32_t phases = meshDirect ? 1U : 2U;
             for (uint32_t phase = 0; phase < phases; ++phase) {
@@ -1390,102 +1347,11 @@ private:
         Fence<HardEvent::MTE3_S>(EVENT_ID6);
     }
 
-    __aicore__ inline void RunReducer(
-        GM_ADDR destAddr, uint32_t rowLimit,
-        GM_ADDR planAddr, GM_ADDR outputAddr)
+    __aicore__ inline void RunReducer(GM_ADDR planAddr, GM_ADDR outputAddr)
     {
         const uint32_t r = core_ - 10U;
         const uint32_t rep = core_ & (kReadyReplicas - 1U);
         auto m = ub_[kRedMarkerUb].ReinterpretCast<uint64_t>();
-
-        // Phase 0 (t=0): all 32 reducers partition destinations[0..rows) into 16 owner buckets in parallel.
-        {
-            const uint32_t rows = entryRows_;
-            if (rows > rowLimit) { Trap(); return; }
-
-            const uint32_t beg = (r * rows) / kReducers;
-            const uint32_t end = ((r + 1U) * rows) / kReducers;
-            if (end - beg > kScanMaxPerReducer) { Trap(); return; }
-
-            auto metaBuf = ub_[kRedScanCntUb].ReinterpretCast<uint64_t>();
-            auto* cntPtr = reinterpret_cast<__ubuf__ uint16_t*>(metaBuf.GetPhyAddr());
-            auto* meta64 = reinterpret_cast<__ubuf__ uint64_t*>(metaBuf.GetPhyAddr());
-            for (uint32_t i = 0; i < 8U; ++i) meta64[i] = 0ULL;
-
-            if (end > beg) {
-                GlobalTensor<int32_t> destGm;
-                destGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(destAddr));
-                auto tile = ub_[0U].ReinterpretCast<int32_t>();
-                if (end - beg <= kScanChunkRows) {
-                    const uint32_t n = end - beg;
-                    Fence<HardEvent::S_MTE2>(EVENT_ID6);
-                    DataCopyPad(tile, destGm[3U * beg], {1U, n * 12U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
-                    Fence<HardEvent::MTE2_V>(EVENT_ID6);
-                    asc_vf_call<PartitionRoutes>(dim3(32),
-                        reinterpret_cast<__ubuf__ const int32_t*>(tile.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ uint32_t*>(ub_[kPartitionUb].GetPhyAddr()), cntPtr, beg, n);
-                    Fence<HardEvent::V_S>(EVENT_ID6);
-                    Fence<HardEvent::S_MTE3>(EVENT_ID6);
-                    for (uint32_t o = 0U; o < kRanks; ++o) {
-                        const uint32_t c = cntPtr[o];
-                        if (c == 0U) continue;
-                        const uint64_t dst = c <= kScanCompactStride ? ScanCompactOff(bank_, o, r)
-                                                                    : ScanDataOff(bank_, o, r);
-                        auto slice = ub_[kPartitionUb + o * kScanChunkRows * 4U].ReinterpretCast<uint32_t>();
-                        DataCopy(Gm<uint32_t>(base_ + dst, true), slice, (c + 7U) & ~7U);
-                    }
-                    Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                } else {
-                    // Retain the streaming path for slices of 257..2048 rows.
-                    uint32_t flushed[kRanks]{};
-                    uint32_t localCnt[kRanks]{};
-                    auto* tp = reinterpret_cast<__ubuf__ const int32_t*>(tile.GetPhyAddr());
-                    auto* outPtr = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kRedScanOutUb].GetPhyAddr());
-                    for (uint32_t off = beg; off < end; off += kScanChunkRows) {
-                        const uint32_t n = (end - off < kScanChunkRows) ? (end - off) : kScanChunkRows;
-                        Fence<HardEvent::S_MTE2>(EVENT_ID6);
-                        DataCopyPad(tile, destGm[3U * off], {1U, n * 12U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
-                        Fence<HardEvent::MTE2_S>(EVENT_ID6);
-                        for (uint32_t i = 0; i < n; ++i) {
-                            const uint32_t owner = uint32_t(tp[3U * i]);
-                            const uint32_t tok = uint32_t(tp[3U * i + 1U]);
-                            const uint32_t k = uint32_t(tp[3U * i + 2U]);
-                            const uint32_t packed = ((off + i) << 12U) | (tok << 3U) | k;
-                            if (localCnt[owner] == kScanCompactStride) {
-                                Fence<HardEvent::S_MTE3>(EVENT_ID6);
-                                auto slice = ub_[kRedScanOutUb + owner * kScanCompactStride * 4U].ReinterpretCast<uint32_t>();
-                                DataCopy(Gm<uint32_t>(base_ + ScanDataOff(bank_, owner, r) + uint64_t(flushed[owner]) * 4ULL, true),
-                                         slice, kScanCompactStride);
-                                Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                                flushed[owner] += kScanCompactStride;
-                                localCnt[owner] = 0U;
-                            }
-                            outPtr[owner * kScanCompactStride + localCnt[owner]++] = packed;
-                        }
-                    }
-                    Fence<HardEvent::S_MTE3>(EVENT_ID6);
-                    for (uint32_t o = 0; o < kRanks; ++o) {
-                        const uint32_t lc = localCnt[o];
-                        const uint32_t totalC = flushed[o] + lc;
-                        cntPtr[o] = uint16_t(totalC);
-                        if (lc == 0U) continue;
-                        const uint32_t aligned = (lc + 7U) & ~7U;
-                        auto slice = ub_[kRedScanOutUb + o * kScanCompactStride * 4U].ReinterpretCast<uint32_t>();
-                        if (totalC <= kScanCompactStride) {
-                            DataCopy(Gm<uint32_t>(base_ + ScanCompactOff(bank_, o, r), true), slice, aligned);
-                        } else {
-                            DataCopy(Gm<uint32_t>(base_ + ScanDataOff(bank_, o, r) + uint64_t(flushed[o]) * 4ULL, true),
-                                     slice, aligned);
-                        }
-                    }
-                    Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                }
-            }
-            meta64[4U] = epoch_;
-            Fence<HardEvent::S_MTE3>(EVENT_ID6);
-            DataCopy(Gm<uint64_t>(base_ + ScanMetaOff(bank_, r), true), metaBuf, 8U);
-            Fence<HardEvent::MTE3_S>(EVENT_ID6);
-        }
 
         GlobalTensor<int32_t> plansGm;
         plansGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planAddr));
@@ -1496,8 +1362,7 @@ private:
         auto outEl = ub_[kRedOutUb].ReinterpretCast<Pair8Reduce::Element>();
         auto localPlans = ub_[kLocalPlanUb].ReinterpretCast<int32_t>();
         auto peerPlans = ub_[kPeerPlanUb].ReinterpretCast<int32_t>();
-        // Publish the routing directory first. Read only rows assigned to this
-        // reducer while the senders are processing their first member wave.
+        // Read only rows assigned to this reducer while senders process wave 0.
         // Both lengths exceed 416. Every reducer has records on both planes,
         // but Dispatch writes only the valid prefix of each plane.
         static_assert(Pair8Layout::compactTokenLimit >= kReducers);
@@ -1510,6 +1375,7 @@ private:
         DataCopy(peerPlans, plansGm[(planPitch_ + r) * kPlanWords], DataCopyParams{peerCount, blocks, gap, 0U});
         Fence<HardEvent::MTE2_S>(EVENT_ID6);
         uint32_t partialW = 0U, finalW = 0U;
+        bool consumerSignaled = false;
 
         while (partialW < waves_ || finalW < waves_) {
             if (partialW < waves_) {
@@ -1559,6 +1425,18 @@ private:
                         // be loading while the vector pipe consumes token 0.
                         SetFlag<HardEvent::MTE2_V>(EVENT_ID6);
                         if (paired) IssueFinalInputs(next, masks1, kFinalInputsUb + kFinalBankBytes);
+                        const bool isLastSub = (sub + kFinalBanks >= kWaveTokens / kReducers) ||
+                                               (tok + kFinalBanks * kReducers >= ownBs_);
+                        if (partialW == waves_ && finalW + 1U == waves_ && isLastSub) {
+                            // All bank_ inputs are queued on MTE2; signal ConsumerDone as soon
+                            // as MTE2 finishes loading so core 0's credit wave overlaps FinishFinal.
+                            for (uint32_t i = 0; i < 4U; ++i) m.SetValue(i, epoch_);
+                            Fence<HardEvent::S_MTE3>(EVENT_ID5);
+                            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID5);
+                            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID5);
+                            DataCopy(Gm<uint64_t>(base_ + ConsumerDoneOff(bank_, core_), true), m, 4U);
+                            consumerSignaled = true;
+                        }
                         WaitFlag<HardEvent::MTE2_V>(EVENT_ID6);
                         FinishFinal(tok, masks, kFinalInputsUb, weights, outputGm);
                         if (paired) {
@@ -1574,7 +1452,9 @@ private:
             }
         }
         queue_.Drain();
-        WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+        if (!consumerSignaled) {
+            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+        }
     }
 
     const __gm__ UbxDispatch::CommArgs* args_ = nullptr;

@@ -59,10 +59,11 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
 #ifdef DEEPEP_PAIR8_WAVE_MAILBOX
     LocalTensor<uint64_t> epoch(TPosition::VECCALC, 352U, 4U);
     // Every rank running the wave protocol has own >= low > compactTokenLimit / 2
-    // and bs >= own. A small physical output can still receive rows from a long peer.
+    // and bs >= own. Stage-0 stagers (core >= 42) and senders (core < 24) scan
+    // destinations directly without a cross-core Phase-0 scan barrier.
     if (bs > Pair8Layout::compactTokenLimit / 2U) {
         Pair8Urma::Kernel::PrefetchEpoch(epoch, local, rank, core);
-        needsRows = needsRows || (core >= 10U && core < 42U);
+        needsRows = needsRows || (core >= 42U);
     }
 #endif
     LocalTensor<int32_t> last(TPosition::VECCALC, 320U, 8U);
