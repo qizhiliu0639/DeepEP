@@ -75,6 +75,7 @@ constexpr uint64_t kPartialDoneCtrl = 114688ULL;
 constexpr uint64_t kPartialWaveReadyCtrl = 163840ULL;
 constexpr uint64_t kWaveRelayReadyCtrl = 196608ULL;
 constexpr uint64_t kWaveFinalReadyCtrl = 229376ULL;
+constexpr uint64_t kWaveDirectReadyCtrl = 262144ULL;
 constexpr uint64_t kStageReadyCtrl = 294912ULL;
 constexpr uint64_t kScanMetaCtrl = 327680ULL;
 constexpr uint64_t kStageW0ProgCtrl = 339968ULL;
@@ -83,7 +84,8 @@ constexpr uint64_t kStageW0ProgCtrl = 339968ULL;
 // polls of different replicas then address different 512-byte regions.
 constexpr uint64_t kReplicaStride = 2ULL * kMaxWaves * kLine;
 static_assert(kWaveRelayReadyCtrl + kReadyReplicas * kReplicaStride <= kWaveFinalReadyCtrl);
-static_assert(kWaveFinalReadyCtrl + kReadyReplicas * kReplicaStride <= kStageReadyCtrl);
+static_assert(kWaveFinalReadyCtrl + kReadyReplicas * kReplicaStride <= kWaveDirectReadyCtrl);
+static_assert(kWaveDirectReadyCtrl + kReadyReplicas * kReplicaStride <= kStageReadyCtrl);
 
 #ifdef DEEPEP_PAIR8_FINAL_PAIR
 constexpr uint32_t kUbBytes = 192U * 1024U;
@@ -454,6 +456,13 @@ class Kernel {
     static constexpr uint32_t kFinalBankBytes = (kSlots + 1U) * kRowBytes;
     static constexpr uint32_t kFinalInputsEnd = kFinalInputsUb + kFinalBanks * kFinalBankBytes;
     static_assert(kPeerPlanUb + kPlanSliceBytes <= kFinalInputsUb && kFinalInputsEnd <= kUbBytes);
+    // In 192 KB UB mode (kFinalBanks == 2), pre-reduce up to 2 Direct waves into FP32 partials
+    // while waiting for Stage-1 returns, leaving only 1 Ret read + add + cast on the critical path.
+    static constexpr uint32_t kEarlyDirectWaves = 2U;
+    static constexpr uint32_t kEarlyDirectInUb = kFinalInputsUb;
+    static constexpr uint32_t kEarlyDirectPartialsUb = kEarlyDirectInUb + kSlots * kRowBytes;
+    static constexpr uint32_t kEarlyRetInUb = kEarlyDirectPartialsUb + kEarlyDirectWaves * 2U * kHidden * 4U;
+    static_assert(kFinalBanks < 2U || kEarlyRetInUb + 2U * kRowBytes <= kUbBytes);
 
     uint32_t entryRows_;
 public:
@@ -611,6 +620,10 @@ private:
     __aicore__ static constexpr uint64_t WaveFinalReadyOff(uint32_t b, uint32_t w, uint32_t rep)
     {
         return kControlOffset + kWaveFinalReadyCtrl + rep * kReplicaStride + (uint64_t(b) * kMaxWaves + w) * kLine;
+    }
+    __aicore__ static constexpr uint64_t WaveDirectReadyOff(uint32_t b, uint32_t w, uint32_t rep)
+    {
+        return kControlOffset + kWaveDirectReadyCtrl + rep * kReplicaStride + (uint64_t(b) * kMaxWaves + w) * kLine;
     }
     __aicore__ static constexpr uint64_t StageReadyOff(uint32_t b, uint32_t senderCore, uint32_t bucket)
     {
@@ -1279,6 +1292,9 @@ private:
                     if (st.GetValue(i * (kLine / sizeof(uint64_t))) < epoch_) { ok = false; break; }
                 }
                 if (ok) {
+                    if constexpr (kFinalBanks == 2U) {
+                        PublishReplicas(WaveDirectReadyOff(bank_, directW, 0U), epMark);
+                    }
                     if (directW < stage1W) PublishFinal(directW, epMark);
                     ++directW;
                 }
@@ -1356,6 +1372,101 @@ private:
         if (needPartial) {
             DataCopy(inputs[kSlots * kHidden], Gm<uint16_t>(base_ + RetOff(bank_, tok)), kHidden);
         }
+    }
+
+    __aicore__ inline void ReduceDirectFromUb(__ubuf__ float* sum, uint32_t directMask,
+                                              uint32_t offset, LocalTensor<float> weights)
+    {
+        auto* rows = reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(ub_[offset].GetPhyAddr());
+        while (directMask) {
+            const uint32_t a = __builtin_ctz(directMask);
+            directMask &= directMask - 1U;
+            if (directMask) {
+                const uint32_t b = __builtin_ctz(directMask);
+                directMask &= directMask - 1U;
+                Pair8Reduce::AddTwo(sum, rows + a * kHidden, rows + b * kHidden,
+                                    weights.GetValue(a), weights.GetValue(b));
+            } else {
+                WeightedAdd(sum, rows + a * kHidden, weights.GetValue(a));
+            }
+            PipeBarrier<PIPE_V>();
+        }
+    }
+
+    __aicore__ inline void PreReduceDirectWave(uint32_t directW, uint32_t r, LocalTensor<int32_t>& localPlans)
+    {
+        const uint32_t slotBase = (directW & (kEarlyDirectWaves - 1U)) * 2U;
+        auto inputs = ub_[kEarlyDirectInUb].ReinterpretCast<uint16_t>();
+        for (uint32_t sub = 0; sub < 2U; ++sub) {
+            const uint32_t tok = directW * kWaveTokens + sub * kReducers + r;
+            if (tok >= ownBs_) break;
+            auto planBuf = localPlans[(tok / kReducers) * kPlanWords];
+            const uint32_t directMask = planBuf.ReinterpretCast<uint32_t>().GetValue(0U) & 255U;
+            auto partial = ub_[kEarlyDirectPartialsUb + (slotBase + sub) * kHidden * 4U].ReinterpretCast<float>();
+            Duplicate(partial, 0.0f, kHidden);
+            PipeBarrier<PIPE_V>();
+            if (directMask != 0U) {
+                Fence<HardEvent::V_MTE2>(EVENT_ID6);
+                for (uint32_t pending = directMask; pending; pending &= pending - 1U) {
+                    const uint32_t k = __builtin_ctz(pending);
+                    DataCopy(inputs[k * kHidden], Gm<uint16_t>(base_ + DirectOff(bank_, tok, k)), kHidden);
+                }
+                Fence<HardEvent::MTE2_V>(EVENT_ID6);
+                ReduceDirectFromUb(reinterpret_cast<__ubuf__ float*>(partial.GetPhyAddr()), directMask,
+                                   kEarlyDirectInUb, planBuf[8U].ReinterpretCast<float>());
+            }
+        }
+    }
+
+    __aicore__ inline void FinishEarlyFinalWave(uint32_t finalW, uint32_t r, LocalTensor<int32_t>& localPlans,
+                                                GlobalTensor<uint16_t>& outputGm)
+    {
+        const uint32_t tok0 = finalW * kWaveTokens + r;
+        if (tok0 >= ownBs_) return;
+        const uint32_t tok1 = tok0 + kReducers;
+        const bool paired = tok1 < ownBs_;
+        const uint32_t slotBase = (finalW & (kEarlyDirectWaves - 1U)) * 2U;
+        auto plan0 = localPlans[(tok0 / kReducers) * kPlanWords];
+        const bool needRet0 = (plan0.ReinterpretCast<uint32_t>().GetValue(0U) >> 8U) != 0U;
+        const bool needRet1 = paired && ((localPlans[(tok1 / kReducers) * kPlanWords].ReinterpretCast<uint32_t>().GetValue(0U) >> 8U) != 0U);
+        auto ret0 = ub_[kEarlyRetInUb].ReinterpretCast<uint16_t>();
+        auto ret1 = ub_[kEarlyRetInUb + kRowBytes].ReinterpretCast<uint16_t>();
+        Fence<HardEvent::V_MTE2>(EVENT_ID6);
+        if (needRet0) {
+            DataCopy(ret0, Gm<uint16_t>(base_ + RetOff(bank_, tok0)), kHidden);
+        }
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID6);
+        if (paired) {
+            if (needRet1) {
+                DataCopy(ret1, Gm<uint16_t>(base_ + RetOff(bank_, tok1)), kHidden);
+            }
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID7);
+        }
+        auto partial0 = ub_[kEarlyDirectPartialsUb + slotBase * kHidden * 4U].ReinterpretCast<float>();
+        auto out0 = ub_[kRedOutUb].ReinterpretCast<Pair8Reduce::Element>();
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID6);
+        if (needRet0) {
+            WeightedAdd(reinterpret_cast<__ubuf__ float*>(partial0.GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(ret0.GetPhyAddr()), 1.0f);
+            PipeBarrier<PIPE_V>();
+        }
+        Cast(out0, partial0, RoundMode::CAST_RINT, kHidden);
+        Fence<HardEvent::V_MTE3>(EVENT_ID6);
+        DataCopy(outputGm[uint64_t(tok0) * kRowHidden + column_], out0.ReinterpretCast<uint16_t>(), ValidWidth());
+        if (paired) {
+            auto partial1 = ub_[kEarlyDirectPartialsUb + (slotBase + 1U) * kHidden * 4U].ReinterpretCast<float>();
+            auto out1 = ub_[kEarlyDirectInUb].ReinterpretCast<Pair8Reduce::Element>();
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID7);
+            if (needRet1) {
+                WeightedAdd(reinterpret_cast<__ubuf__ float*>(partial1.GetPhyAddr()),
+                            reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(ret1.GetPhyAddr()), 1.0f);
+                PipeBarrier<PIPE_V>();
+            }
+            Cast(out1, partial1, RoundMode::CAST_RINT, kHidden);
+            Fence<HardEvent::V_MTE3>(EVENT_ID7);
+            DataCopy(outputGm[uint64_t(tok1) * kRowHidden + column_], out1.ReinterpretCast<uint16_t>(), ValidWidth());
+        }
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
     }
 
     __aicore__ inline void FinishFinal(uint32_t tok, uint32_t masks, uint32_t offset,
@@ -1509,7 +1620,7 @@ private:
         DataCopy(localPlans, plansGm[r * kPlanWords], DataCopyParams{ownCount, blocks, gap, 0U});
         DataCopy(peerPlans, plansGm[(planPitch_ + r) * kPlanWords], DataCopyParams{peerCount, blocks, gap, 0U});
         Fence<HardEvent::MTE2_S>(EVENT_ID6);
-        uint32_t partialW = 0U, finalW = 0U;
+        uint32_t partialW = 0U, directW = 0U, finalW = 0U;
 
         while (partialW < waves_ || finalW < waves_) {
             if (partialW < waves_) {
@@ -1539,7 +1650,23 @@ private:
                     continue;
                 }
             }
-            if (finalW < waves_) {
+            if constexpr (kFinalBanks == 2U) {
+                if (finalW < directW) {
+                    ReadGm(m, base_ + WaveFinalReadyOff(bank_, finalW, rep), kLine, true);
+                    if (m.GetValue(0U) >= epoch_) {
+                        FinishEarlyFinalWave(finalW, r, localPlans, outputGm);
+                        ++finalW;
+                        continue;
+                    }
+                }
+                if (directW < waves_ && (directW - finalW) < kEarlyDirectWaves) {
+                    ReadGm(m, base_ + WaveDirectReadyOff(bank_, directW, rep), kLine, true);
+                    if (m.GetValue(0U) >= epoch_) {
+                        PreReduceDirectWave(directW, r, localPlans);
+                        ++directW;
+                    }
+                }
+            } else if (finalW < waves_) {
                 ReadGm(m, base_ + WaveFinalReadyOff(bank_, finalW, rep), kLine, true);
                 if (m.GetValue(0U) >= epoch_) {
                     for (uint32_t sub = 0; sub < kWaveTokens / kReducers; sub += kFinalBanks) {
