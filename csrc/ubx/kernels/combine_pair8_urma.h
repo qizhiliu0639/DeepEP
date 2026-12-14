@@ -30,7 +30,7 @@ constexpr uint32_t kCores = 56U;
 constexpr uint32_t kReducers = 32U;
 constexpr uint32_t kReadyReplicas = 16U;
 constexpr uint32_t kLine = 32U;
-constexpr uint32_t kUrmaBatch = 32U;
+constexpr uint32_t kUrmaBatch = 64U;
 constexpr uint32_t kStageRingRows = 2048U;
 constexpr uint32_t kMaxMatched = kMaxTokens * kSlots * 2U;
 constexpr uint32_t kScanMaxPerReducer = 2048U;
@@ -420,15 +420,15 @@ class Kernel {
     static constexpr uint32_t kMarkerUb = 0U;
     static constexpr uint32_t kEpochMarkerUb = 32U;
     static constexpr uint32_t kStatusUb = 64U;                  // up to 2048 B
-    static constexpr uint32_t kWqeScratchUb = 2560U;            // 2048 B (32 * 64), 512B-aligned
-    static constexpr uint32_t kPayloadUb = 4608U;               // 2 ping-pong banks * 4 * kRowBytes (<= 65536 B)
-    static constexpr uint32_t kRouteTileUb = 70144U;            // compact slices
+    static constexpr uint32_t kWqeScratchUb = 2560U;            // 4096 B (64 * 64), 512B-aligned
+    static constexpr uint32_t kPayloadUb = 6656U;               // 2 ping-pong banks * 4 * kRowBytes (<= 65536 B)
+    static constexpr uint32_t kRouteTileUb = 72192U;            // compact slices
     static constexpr uint32_t kSizesUb = kRouteTileUb + kReducers * kScanCompactStride * 4U;
-    static constexpr uint32_t kMatchedUb = 76288U;              // 8192 * 4 = 32768 B
+    static constexpr uint32_t kMatchedUb = 78336U;              // 8192 * 4 = 32768 B
     static constexpr uint32_t kSkewUb = kMatchedUb + kMaxMatched * 4U; // one owner on overflow
     static_assert(kSizesUb + kScanChunkRows * 4U <= kMatchedUb);
     static_assert(kMaxWaves <= kScanChunkRows);
-    static constexpr uint32_t kStage1PlanUb = 4608U;
+    static constexpr uint32_t kStage1PlanUb = 6656U;
     static constexpr uint32_t kReturnWqeUb = kStage1PlanUb + kWaveTokens * 64U;
     static_assert(kReturnWqeUb % 512U == 0 && kReturnWqeUb + kReturnScratchBytes <= kRouteTileUb);
     static_assert(kSkewUb + kMaxTokens * kSlots * 4U <= kUbBytes);
@@ -1129,8 +1129,8 @@ private:
                         const uint32_t k = packed & 7U;
                         batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k), base_ + ExpertStageOff(bank_, core_, slot), kRowBytes);
                     }
-                    batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
                 }
+                if (waves_ > 0U) batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, waves_ - 1U));
             }
         } else {
             // Skew fallback (>2048 rows to one peer): inline pipelined staging with ring wrap.
@@ -1176,8 +1176,11 @@ private:
                         ringSlot += chunk;
                         Fence<HardEvent::S_MTE2>(EVENT_ID6);
                     }
-                    const uint64_t wOff = (phase == 0U) ? WaveRelayOff(bank_, rank_, w) : WaveDirectOff(bank_, rank_, w);
-                    batch.PublishWave(myPeer, wOff);
+                    if (phase == 0U) {
+                        batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w));
+                    } else if (w + 1U == waves_) {
+                        batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, waves_ - 1U));
+                    }
                 }
             }
         }
@@ -1243,6 +1246,9 @@ private:
 
         auto st = ub_[kStatusUb].ReinterpretCast<uint64_t>();
         const uint32_t halfBase = rank_ & ~7U;
+        const uint32_t localQuadBase = rank_ & ~3U;
+        const uint32_t otherQuadBase = localQuadBase ^ 4U;
+        bool closDirectDone = (waves_ == 0U);
         uint32_t relayW = 0U, directW = 0U, stage1W = 0U, partialW = 0U;
 
         while (relayW < waves_ || directW < waves_ || stage1W < waves_ || partialW < waves_) {
@@ -1258,14 +1264,24 @@ private:
                 }
             }
             if (directW < waves_) {
-                ReadGm(st, base_ + WaveDirectOff(bank_, halfBase, directW), 8U * kLine, true);
-                bool ok = true;
-                for (uint32_t i = 0; i < 8U; ++i) {
-                    if (st.GetValue(i * (kLine / sizeof(uint64_t))) < epoch_) { ok = false; break; }
+                if (!closDirectDone) {
+                    ReadGm(st, base_ + WaveDirectOff(bank_, otherQuadBase, waves_ - 1U), 4U * kLine, true);
+                    bool ok = true;
+                    for (uint32_t i = 0; i < 4U; ++i) {
+                        if (st.GetValue(i * (kLine / sizeof(uint64_t))) < epoch_) { ok = false; break; }
+                    }
+                    if (ok) closDirectDone = true;
                 }
-                if (ok) {
-                    if (directW < stage1W) PublishFinal(directW, epMark);
-                    ++directW;
+                if (closDirectDone) {
+                    ReadGm(st, base_ + WaveDirectOff(bank_, localQuadBase, directW), 4U * kLine, true);
+                    bool ok = true;
+                    for (uint32_t i = 0; i < 4U; ++i) {
+                        if (st.GetValue(i * (kLine / sizeof(uint64_t))) < epoch_) { ok = false; break; }
+                    }
+                    if (ok) {
+                        if (directW < stage1W) PublishFinal(directW, epMark);
+                        ++directW;
+                    }
                 }
             }
             if (stage1W < waves_) {
