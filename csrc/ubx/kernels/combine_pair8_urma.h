@@ -936,18 +936,49 @@ private:
         }
     }
 
+    __aicore__ inline void CopyMeshPhaseWaves(
+        GlobalTensor<uint16_t>& expertGm, uint32_t owner, uint32_t phase, uint64_t inbox, uint32_t first, uint32_t step)
+    {
+        uint16_t lhead[2U * kMaxWaves];
+        uint16_t lcount[2U * kMaxWaves];
+        CollectOwnerBuckets(owner, phase, lhead, lcount, 0U);
+        for (uint32_t w = first; w < waves_; w += step) {
+            const uint32_t b = 2U * w + phase;
+            if (phase == 0U) {
+                CopyMeshWave<false, 2U>(expertGm, lhead[b], lhead[b] + lcount[b], inbox, w);
+            } else {
+                CopyMeshWave<true, 2U>(expertGm, lhead[b], lhead[b] + lcount[b], inbox, w);
+            }
+        }
+    }
+
     __aicore__ inline void RunStage0Stager(GM_ADDR expertAddr)
     {
         const uint32_t idx = core_ - 42U;
         const uint32_t senderCore = idx >> 1U;
         const uint32_t myPhase = idx & 1U;  // 0 = Relay buckets, 1 = Direct buckets
         const bool meshDirect = MeshNeighbor(senderCore);
-        if (meshDirect && myPhase == 1U) {
-            WaitScanDoneAndReadCounts();
-            const uint32_t peer = PeerForSender(senderCore);
-            WaitCredit(peer);
-            CopyDirectWaves<true>(expertAddr, peer, PeerUrmaBase(peer), 0U, 1U);
-            auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        if (meshDirect) {
+            if (myPhase == 0U) {
+                // Cores 42/44/46 pair with cores 0/1/2 (2 cores/FM peer, pure MTE, zero UDMA contention):
+                // odd Relay waves first, then odd Direct waves.
+                WaitScanDoneAndReadCounts();
+                const uint32_t peer = PeerForSender(senderCore);
+                WaitCredit(peer);
+                GlobalTensor<uint16_t> expertGm;
+                expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
+                const uint64_t inbox = PeerUrmaBase(peer);
+                CopyMeshPhaseWaves(expertGm, peer ^ 8U, 0U, inbox, 1U, 2U);
+                CopyMeshPhaseWaves(expertGm, peer, 1U, inbox, 1U, 2U);
+            } else if (core_ == 43U) {
+                // Core 43 pairs with core 9 for local odd Relay + odd Direct waves.
+                WaitScanDoneAndReadCounts();
+                GlobalTensor<uint16_t> expertGm;
+                expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
+                CopyMeshPhaseWaves(expertGm, rank_ ^ 8U, 0U, base_, 1U, 2U);
+                CopyMeshPhaseWaves(expertGm, rank_, 1U, base_, 1U, 2U);
+            }
             WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
             return;
         }
@@ -958,8 +989,7 @@ private:
 
         WaitScanDoneAndReadCounts();
         const uint32_t relayTotal = SumOwnerCount(relayOwner);
-        const uint32_t directTotal = meshDirect ? 0U : SumOwnerCount(directOwner);
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        const uint32_t directTotal = SumOwnerCount(directOwner);
         if (relayTotal + directTotal <= kStageRingRows) {
             uint16_t head[2U * kMaxWaves];
             uint16_t count[2U * kMaxWaves];
@@ -967,10 +997,7 @@ private:
             uint32_t slot = myPhase ? relayTotal : 0U;
             GlobalTensor<uint16_t> expertGm;
             expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
-            // Cores 42/44/46 start staging wave 1 at slot zero while
-            // cores 0/1/2 write wave 0 directly from the expert buffer.
-            const uint32_t first = myPhase == 0U && FirstRelayOnMesh(senderCore, count[0]) ? 1U : 0U;
-            for (uint32_t w = first; w < waves_; ++w) {
+            for (uint32_t w = 0U; w < waves_; ++w) {
                 const uint32_t b = 2U * w + myPhase;
                 if (myPhase == 0U && w == 0U) {
                     if (count[b] != 0U) {
@@ -987,10 +1014,6 @@ private:
                 }
             }
         }
-        // Core 42 (FM peer 0 Relay stager) finishes early and helps core 9 copy odd Local Direct waves.
-        if (core_ == 42U) {
-            CopyDirectWaves<false>(expertAddr, rank_, base_, 1U, 2U);
-        }
         WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
@@ -1004,89 +1027,49 @@ private:
 
         WaitScanDoneAndReadCounts();
         const bool meshDirect = MeshNeighbor(core_);
-        const uint32_t directTotal = meshDirect ? 0U : SumOwnerCount(directOwner);
-        uint16_t head[2U * kMaxWaves];
-        uint16_t count[2U * kMaxWaves];
-        // Collect Relay routes immediately; defer Direct route read until after Relay phase.
-        const uint32_t relayTotal = CollectOwnerBuckets(relayOwner, 0U, head, count, 0U);
-        const uint32_t total = relayTotal + directTotal;
-        auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
-
         GlobalTensor<uint16_t> expertGm;
         expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
+        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
 
         if (isLocal) {
-            auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
-            // Core 42 handles odd self DIRECT waves. Each remote peer has exactly one payload/marker writer.
-            constexpr uint32_t phases = 2U;
-            for (uint32_t phase = 0; phase < phases; ++phase) {
-                if (phase == 1U) {
-                    CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-                }
-                const uint32_t wStep = (phase == 1U) ? 2U : 1U;
-                for (uint32_t w = 0; w < waves_; w += wStep) {
-                    uint32_t cur = head[2U * w + phase];
-                    const uint32_t end = cur + count[2U * w + phase];
-                    uint32_t ping = 0U;
-                    bool inFlight[2]{false, false};
-                    while (cur < end) {
-                        if (inFlight[ping]) {
-                            WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
-                            inFlight[ping] = false;
-                        }
-                        uint32_t expRows[4];
-                        uint64_t dsts[4];
-                        uint32_t chunk = 0U;
-                        while (cur < end && chunk < 4U) {
-                            const uint32_t packed = mp[cur];
-                            expRows[chunk] = packed >> 12U;
-                            const uint32_t tok = (packed >> 3U) & 511U;
-                            const uint32_t k = packed & 7U;
-                            dsts[chunk] = base_ + (phase == 0U ? RelayOff(bank_, tok, k) : DirectOff(bank_, tok, k));
-                            ++chunk;
-                            ++cur;
-                        }
-                        const uint32_t ubBase = kPayloadUb + ping * 4U * kRowBytes;
-                        for (uint32_t c = 0; c < chunk; ++c) {
-                            auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
-                            ReadExpert(buf, expertGm, expRows[c]);
-                        }
-                        SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
-                        WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
-                        for (uint32_t c = 0; c < chunk; ++c) {
-                            auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
-                            DataCopy(Gm<uint16_t>(dsts[c], true), buf, kHidden);
-                        }
-                        SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
-                        inFlight[ping] = true;
-                        ping ^= 1U;
-                    }
-                    for (uint32_t p = 0; p < 2U; ++p) {
-                        if (inFlight[p]) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(p));
-                    }
-                    Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                    const uint64_t wOff = (phase == 0U) ? WaveRelayOff(bank_, rank_, w) : WaveDirectOff(bank_, rank_, w);
-                    WriteMarker(m, base_ + wOff, epoch_);
-                }
-            }
+            // Core 9 handles even local Relay + Direct waves; core 43 handles odd waves.
+            CopyMeshPhaseWaves(expertGm, relayOwner, 0U, base_, 0U, 2U);
+            CopyMeshPhaseWaves(expertGm, directOwner, 1U, base_, 0U, 2U);
             WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
             return;
         }
 
-        // URMA Stage-0 sender (core 0..6)
+        if (meshDirect) {
+            // Cores 0/1/2 pair with cores 42/44/46 (pure FM MTE, zero UDMA contention):
+            // even Relay waves first, then even Direct waves.
+            WaitCredit(myPeer);
+            const uint64_t inbox = PeerUrmaBase(myPeer);
+            CopyMeshPhaseWaves(expertGm, relayOwner, 0U, inbox, 0U, 2U);
+            CopyMeshPhaseWaves(expertGm, directOwner, 1U, inbox, 0U, 2U);
+            if (core_ != 0U) {
+                WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+            }
+            return;
+        }
+
+        // Clos URMA Stage-0 sender (cores 3..6, qp 0..3): 100% exclusive UDMA engine access!
+        const uint32_t directTotal = SumOwnerCount(directOwner);
+        uint16_t head[2U * kMaxWaves];
+        uint16_t count[2U * kMaxWaves];
+        const uint32_t relayTotal = CollectOwnerBuckets(relayOwner, 0U, head, count, 0U);
+        const uint32_t total = relayTotal + directTotal;
+        auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
+
         WaitCredit(myPeer);
         UrmaBatch batch;
         batch.Init(base_, rank_, core_, qp, ub_[kWqeScratchUb]);
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
 
         if (total <= kStageRingRows) {
             uint32_t slot = 0U;
-            if (FirstRelayOnMesh(core_, count[0])) {
-                // WaitCredit already admitted this bank. Empty waves also publish
-                // exactly one marker. Wave 1 and later keep the URMA protocol.
-                CopyMeshWave<false>(expertGm, head[0], head[0] + count[0], PeerUrmaBase(myPeer), 0U);
-            } else {
-                // Wave 0 Relay: stream chunks as soon as stager finishes each 4-row chunk.
+            bool directCollected = false;
+            {
+                // Wave 0 Relay: stream chunks as soon as stager finishes each 4-row chunk,
+                // and overlap Direct route collection while the first 4 rows fly on the wire.
                 uint32_t sent = 0U;
                 uint32_t cur = head[0U];
                 const uint32_t w0Count = count[0U];
@@ -1107,8 +1090,21 @@ private:
                         ++cur;
                         ++slot;
                         ++sent;
+                        if (sent == 4U) {
+                            batch.FlushBatch();
+                            if (!directCollected) {
+                                CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                                directCollected = true;
+                            }
+                        }
                     }
-                    if (sent <= 4U) batch.FlushBatch();
+                    if (sent < 4U) {
+                        batch.FlushBatch();
+                        if (!directCollected) {
+                            CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                            directCollected = true;
+                        }
+                    }
                 }
                 batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, 0U));
             }
@@ -1126,30 +1122,29 @@ private:
                 }
                 batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w));
             }
-            if (!meshDirect) {
-                // Now collect Direct routes (overlaps with Relay waves in flight on the wire).
+            if (!directCollected) {
                 CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-                slot = relayTotal;
-                for (uint32_t w = 0; w < waves_; ++w) {
-                    const uint32_t b = 2U * w + 1U;
-                    const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
-                    do {
-                        ReadGm(m, rAddr, kLine, true);
-                    } while (m.GetValue(0U) < epoch_);
-                    for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur, ++slot) {
-                        const uint32_t packed = mp[cur];
-                        const uint32_t tok = (packed >> 3U) & 511U;
-                        const uint32_t k = packed & 7U;
-                        batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k), base_ + ExpertStageOff(bank_, core_, slot), kRowBytes);
-                    }
-                    batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
+            }
+            slot = relayTotal;
+            for (uint32_t w = 0; w < waves_; ++w) {
+                const uint32_t b = 2U * w + 1U;
+                const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
+                do {
+                    ReadGm(m, rAddr, kLine, true);
+                } while (m.GetValue(0U) < epoch_);
+                for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur, ++slot) {
+                    const uint32_t packed = mp[cur];
+                    const uint32_t tok = (packed >> 3U) & 511U;
+                    const uint32_t k = packed & 7U;
+                    batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k), base_ + ExpertStageOff(bank_, core_, slot), kRowBytes);
                 }
+                batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
             }
         } else {
             // Skew fallback (>2048 rows to one peer): inline pipelined staging with ring wrap.
-            if (!meshDirect) CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+            CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
             uint32_t ringSlot = 0U;
-            const uint32_t phases = meshDirect ? 1U : 2U;
+            constexpr uint32_t phases = 2U;
             for (uint32_t phase = 0; phase < phases; ++phase) {
                 for (uint32_t w = 0; w < waves_; ++w) {
                     uint32_t cur = head[2U * w + phase];
@@ -1510,6 +1505,7 @@ private:
         DataCopy(peerPlans, plansGm[(planPitch_ + r) * kPlanWords], DataCopyParams{peerCount, blocks, gap, 0U});
         Fence<HardEvent::MTE2_S>(EVENT_ID6);
         uint32_t partialW = 0U, finalW = 0U;
+        bool consumerSignaled = false;
 
         while (partialW < waves_ || finalW < waves_) {
             if (partialW < waves_) {
@@ -1559,6 +1555,16 @@ private:
                         // be loading while the vector pipe consumes token 0.
                         SetFlag<HardEvent::MTE2_V>(EVENT_ID6);
                         if (paired) IssueFinalInputs(next, masks1, kFinalInputsUb + kFinalBankBytes);
+                        const bool isLastSub = (sub + kFinalBanks >= kWaveTokens / kReducers) ||
+                                               (tok + kFinalBanks * kReducers >= ownBs_);
+                        if (partialW == waves_ && finalW + 1U == waves_ && isLastSub) {
+                            for (uint32_t i = 0U; i < 4U; ++i) m.SetValue(i, epoch_);
+                            Fence<HardEvent::S_MTE3>(EVENT_ID5);
+                            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID5);
+                            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID5);
+                            DataCopy(Gm<uint64_t>(base_ + ConsumerDoneOff(bank_, core_), true), m, 4U);
+                            consumerSignaled = true;
+                        }
                         WaitFlag<HardEvent::MTE2_V>(EVENT_ID6);
                         FinishFinal(tok, masks, kFinalInputsUb, weights, outputGm);
                         if (paired) {
@@ -1574,7 +1580,9 @@ private:
             }
         }
         queue_.Drain();
-        WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+        if (!consumerSignaled) {
+            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+        }
     }
 
     const __gm__ UbxDispatch::CommArgs* args_ = nullptr;
