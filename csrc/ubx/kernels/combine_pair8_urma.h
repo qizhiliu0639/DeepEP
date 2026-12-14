@@ -83,14 +83,19 @@ constexpr uint64_t kStageReadyCtrl = 294912ULL;
 constexpr uint64_t kScanMetaCtrl = 327680ULL;
 constexpr uint64_t kStageW0ProgCtrl = 339968ULL;
 constexpr uint64_t kWeightReadyCtrl = 344064ULL;
-constexpr uint64_t kWaveMarkerSrcCtrl = 348160ULL;
+constexpr uint64_t kWaveMetaBytes = 128ULL;  // 64 B dropMask + 64 B preWeightedMask
+constexpr uint64_t kWaveMetaCtrl = 360448ULL;
+constexpr uint64_t kWaveMetaSrcCtrl = 425984ULL;
+constexpr uint64_t kWaveMergedMetaCtrl = 458752ULL;
 
-// Each ready entry stores 8 sender bitmaps (64 B) followed by a 32 B epoch marker.
-constexpr uint64_t kReadyEntryBytes = 96ULL;
-constexpr uint64_t kReplicaStride = 2ULL * kMaxWaves * kReadyEntryBytes;
+// Keep each replica's two banks and eight waves together. Concurrent
+// polls of different replicas then address different 512-byte regions.
+constexpr uint64_t kReplicaStride = 2ULL * kMaxWaves * kLine;
 static_assert(kWaveRelayReadyCtrl + kReadyReplicas * kReplicaStride <= kWaveFinalReadyCtrl);
 static_assert(kWaveFinalReadyCtrl + kReadyReplicas * kReplicaStride <= kStageReadyCtrl);
-static_assert(kControlOffset + kWaveMarkerSrcCtrl + 2ULL * 8ULL * 2ULL * kMaxWaves * kLine <= kWeightTableOffset);
+static_assert(kWaveMetaCtrl + 2ULL * 2ULL * kMaxWaves * kRanks * kWaveMetaBytes <= kWaveMetaSrcCtrl);
+static_assert(kWaveMetaSrcCtrl + 2ULL * 7ULL * 2ULL * kMaxWaves * kWaveMetaBytes <= kWaveMergedMetaCtrl);
+static_assert(kControlOffset + kWaveMergedMetaCtrl + 2ULL * 2ULL * kMaxWaves * kWaveMetaBytes <= kWeightTableOffset);
 
 #ifdef DEEPEP_PAIR8_FINAL_PAIR
 constexpr uint32_t kUbBytes = 192U * 1024U;
@@ -154,68 +159,6 @@ __simd_vf__ inline void WeightedAddTwoToAccum(
     }
 }
 
-__simd_vf__ inline void UnweightedInit(__ubuf__ float* dst, __ubuf__ Pair8Reduce::Element* src)
-{
-    const auto mask = asc_create_mask_b32(PAT_ALL);
-    for (uint16_t i = 0; i < kHidden / 64U; ++i) {
-        Pair8Reduce::VectorElement packed;
-        vector_float x;
-        asc_loadalign_unpack(packed, src + 64U * i);
-        Pair8Reduce::ToFloat(x, packed, mask);
-        asc_storealign(dst + 64U * i, x, mask);
-    }
-}
-
-__simd_vf__ inline void UnweightedInitTwo(
-    __ubuf__ float* dst, __ubuf__ Pair8Reduce::Element* a, __ubuf__ Pair8Reduce::Element* b)
-{
-    const auto mask = asc_create_mask_b32(PAT_ALL);
-    for (uint16_t i = 0; i < kHidden / 64U; ++i) {
-        const uint32_t off = uint32_t(i) * 64U;
-        Pair8Reduce::VectorElement av, bv;
-        vector_float x, y, total;
-        asc_loadalign_unpack(av, a + off);
-        asc_loadalign_unpack(bv, b + off);
-        Pair8Reduce::ToFloat(x, av, mask);
-        Pair8Reduce::ToFloat(y, bv, mask);
-        asc_add(total, x, y, mask);
-        asc_storealign(dst + off, total, mask);
-    }
-}
-
-__simd_vf__ inline void UnweightedAdd(__ubuf__ float* dst, __ubuf__ Pair8Reduce::Element* src)
-{
-    const auto mask = asc_create_mask_b32(PAT_ALL);
-    for (uint16_t i = 0; i < kHidden / 64U; ++i) {
-        Pair8Reduce::VectorElement packed;
-        vector_float x, sum, result;
-        asc_loadalign_unpack(packed, src + 64U * i);
-        Pair8Reduce::ToFloat(x, packed, mask);
-        asc_loadalign(sum, dst + 64U * i);
-        asc_add(result, sum, x, mask);
-        asc_storealign(dst + 64U * i, result, mask);
-    }
-}
-
-__simd_vf__ inline void UnweightedAddTwo(
-    __ubuf__ float* dst, __ubuf__ Pair8Reduce::Element* a, __ubuf__ Pair8Reduce::Element* b)
-{
-    const auto mask = asc_create_mask_b32(PAT_ALL);
-    for (uint16_t i = 0; i < kHidden / 64U; ++i) {
-        const uint32_t off = uint32_t(i) * 64U;
-        Pair8Reduce::VectorElement av, bv;
-        vector_float sum, x, y, first, total;
-        asc_loadalign(sum, dst + off);
-        asc_loadalign_unpack(av, a + off);
-        asc_loadalign_unpack(bv, b + off);
-        Pair8Reduce::ToFloat(x, av, mask);
-        Pair8Reduce::ToFloat(y, bv, mask);
-        asc_add(first, sum, x, mask);
-        asc_add(total, first, y, mask);
-        asc_storealign(dst + off, total, mask);
-    }
-}
-
 template <class T>
 __aicore__ inline GlobalTensor<T> Gm(uint64_t address, bool bypassL2 = true)
 {
@@ -243,17 +186,6 @@ __aicore__ inline void ReadGm(LocalTensor<T> dst, uint64_t src, uint32_t bytes, 
 __aicore__ inline void WriteMarker(LocalTensor<uint64_t> scratch, uint64_t dst, uint64_t epoch)
 {
     for (uint32_t i = 0; i < 4U; ++i) scratch.SetValue(i, epoch);
-    Fence<HardEvent::S_MTE3>(EVENT_ID6);
-    DataCopy(Gm<uint64_t>(dst, true), scratch, 4U);
-    Fence<HardEvent::MTE3_S>(EVENT_ID6);
-}
-
-__aicore__ inline void WriteWaveMarker(LocalTensor<uint64_t> scratch, uint64_t dst, uint64_t bitmap, uint64_t epoch)
-{
-    scratch.SetValue(0U, bitmap);
-    scratch.SetValue(1U, 0ULL);
-    scratch.SetValue(2U, 0ULL);
-    scratch.SetValue(3U, epoch);
     Fence<HardEvent::S_MTE3>(EVENT_ID6);
     DataCopy(Gm<uint64_t>(dst, true), scratch, 4U);
     Fence<HardEvent::MTE3_S>(EVENT_ID6);
@@ -292,15 +224,15 @@ public:
         held_ = false;
 #endif
     }
-    __aicore__ inline void PublishWave(uint32_t peer, uint64_t offset, uint64_t srcOffset)
+    __aicore__ inline void PublishWave(uint32_t peer, uint64_t offset)
     {
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
         FlushBatch();
         aclshmemx_udma_qp_put_nbi<uint64_t, PIPE_MTE3, kSoSubmit>(
             reinterpret_cast<__gm__ uint64_t*>(base_ + offset),
-            reinterpret_cast<__gm__ uint64_t*>(base_ + srcOffset),
+            reinterpret_cast<__gm__ uint64_t*>(base_ + kControlOffset + kEpochSrcCtrl + uint64_t(core_) * kLine),
             reinterpret_cast<__ubuf__ uint64_t*>(scratch_.GetPhyAddr()),
-            4U, peer, qp_, EVENT_ID5);
+            1U, peer, qp_, EVENT_ID5);
         used_[peer] = true;
 #endif
     }
@@ -532,8 +464,9 @@ class Kernel {
     static constexpr uint32_t kMarkerUb = 0U;
     static constexpr uint32_t kEpochMarkerUb = 32U;
     static constexpr uint32_t kStatusUb = 64U;                  // up to 2048 B
+    static constexpr uint32_t kWaveMetaUb = 2112U;              // 128 B: drop[64] + preWeighted[64]
     static constexpr uint32_t kWqeScratchUb = 2560U;            // 2048 B (32 * 64), 512B-aligned
-    static constexpr uint32_t kPayloadUb = 4608U;               // 65536 B: pre-reduce in[2]+accum+out[2] or weights
+    static constexpr uint32_t kPayloadUb = 4608U;               // 65536 B: 2*4 rows raw or pre-reduce in[2]+accum+out[2]
     static constexpr uint32_t kStageIn0Ub = kPayloadUb;
     static constexpr uint32_t kStageIn1Ub = kStageIn0Ub + kRowBytes;
     static constexpr uint32_t kStageAccumUb = kStageIn1Ub + kRowBytes;
@@ -543,6 +476,7 @@ class Kernel {
     static constexpr uint32_t kSizesUb = kRouteTileUb + kReducers * kScanCompactStride * 4U;
     static constexpr uint32_t kMatchedUb = 76288U;              // 8192 * 4 = 32768 B
     static constexpr uint32_t kSkewUb = kMatchedUb + kMaxMatched * 4U; // 16384 B: skew scratch, reused for owner FP32 weights
+    static_assert(kWaveMetaUb + kWaveMetaBytes <= kWqeScratchUb);
     static_assert(kStageOut1Ub + kRowBytes <= kRouteTileUb);
     static_assert(kPayloadUb + 2U * kWeightOwnerBytes <= kRouteTileUb);
     static_assert(kSizesUb + kScanChunkRows * 4U <= kMatchedUb);
@@ -556,8 +490,8 @@ class Kernel {
     static constexpr uint32_t kRedAccumUb = 0U;                 // kHidden * 4 (<= 16384 B)
     static constexpr uint32_t kRedInputsUb = kHidden * 4U;      // 2 * kHidden * 2 (<= 16384 B)
     static constexpr uint32_t kRedOutUb = kRedInputsUb + 2U * kRowBytes; // kRowBytes (<= 8192 B)
-    static constexpr uint32_t kRedBitmapsUb = kRedOutUb + kRowBytes;     // 8 * 8 = 64 B sender wave bitmaps
-    static constexpr uint32_t kRedMarkerUb = kRedBitmapsUb + 64U;
+    static constexpr uint32_t kRedMergeMetaUb = kRedOutUb + kRowBytes;   // 128 B: drop[64] + preWeighted[64]
+    static constexpr uint32_t kRedMarkerUb = kRedMergeMetaUb + 128U;
     // Both strided plan slices fit between the marker and the input banks.
     static constexpr uint32_t kPlanWords = 16U;
     static constexpr uint32_t kPlanBytes = kPlanWords * sizeof(int32_t);
@@ -620,6 +554,18 @@ private:
         return kRowHidden - column_ < kHidden ? kRowHidden - column_ : kHidden;
     }
 
+    __aicore__ inline void ReadExpert(LocalTensor<uint16_t> dst, GlobalTensor<uint16_t>& src, uint32_t row)
+    {
+        DataCopy(dst, src[uint64_t(row) * kRowHidden + column_], ValidWidth());
+        if constexpr (kRowHidden % kHidden != 0) {
+            if (ValidWidth() < kHidden) {
+                Fence<HardEvent::MTE2_V>(EVENT_ID6);
+                Duplicate(dst[ValidWidth()].ReinterpretCast<float>(), 0.0f, (kHidden - ValidWidth()) / 2U);
+                Fence<HardEvent::V_MTE3>(EVENT_ID6);
+            }
+        }
+    }
+
     __aicore__ inline void ReadExpertForReduce(LocalTensor<uint16_t> dst, GlobalTensor<uint16_t>& src, uint32_t row)
     {
         DataCopy(dst, src[uint64_t(row) * kRowHidden + column_], ValidWidth());
@@ -645,7 +591,7 @@ private:
         for (uint32_t i = 0; i < 4U; ++i) m.SetValue(i, epoch_);
         Fence<HardEvent::S_MTE3>(EVENT_ID6);
         DataCopy(Gm<uint64_t>(base_ + EpochOff(core_), true), m, 4U);
-        if (core_ == 7U) {
+        if (core_ < 8U) {
             DataCopy(Gm<uint64_t>(base_ + EpochSrcOff(core_), true), m, 4U);
         }
         Fence<HardEvent::MTE3_S>(EVENT_ID6);
@@ -731,11 +677,11 @@ private:
     }
     __aicore__ static constexpr uint64_t WaveRelayReadyOff(uint32_t b, uint32_t w, uint32_t rep)
     {
-        return kControlOffset + kWaveRelayReadyCtrl + rep * kReplicaStride + (uint64_t(b) * kMaxWaves + w) * kReadyEntryBytes;
+        return kControlOffset + kWaveRelayReadyCtrl + rep * kReplicaStride + (uint64_t(b) * kMaxWaves + w) * kLine;
     }
     __aicore__ static constexpr uint64_t WaveFinalReadyOff(uint32_t b, uint32_t w, uint32_t rep)
     {
-        return kControlOffset + kWaveFinalReadyCtrl + rep * kReplicaStride + (uint64_t(b) * kMaxWaves + w) * kReadyEntryBytes;
+        return kControlOffset + kWaveFinalReadyCtrl + rep * kReplicaStride + (uint64_t(b) * kMaxWaves + w) * kLine;
     }
     __aicore__ static constexpr uint64_t StageReadyOff(uint32_t b, uint32_t senderCore, uint32_t bucket)
     {
@@ -749,9 +695,20 @@ private:
     {
         return kControlOffset + kWeightReadyCtrl + (uint64_t(b) * 8U + peerInHalf) * kLine;
     }
-    __aicore__ static constexpr uint64_t WaveMarkerSrcOff(uint32_t b, uint32_t c, uint32_t phase, uint32_t w)
+    __aicore__ static constexpr uint64_t WaveMetaOff(uint32_t b, uint32_t phase, uint32_t sender, uint32_t w)
     {
-        return kControlOffset + kWaveMarkerSrcCtrl + ((((uint64_t(b) * 8U + c) * 2U + phase) * kMaxWaves) + w) * kLine;
+        return kControlOffset + kWaveMetaCtrl +
+               ((((uint64_t(b) * 2U + phase) * kMaxWaves + w) * kRanks) + sender) * kWaveMetaBytes;
+    }
+    __aicore__ static constexpr uint64_t WaveMetaSrcOff(uint32_t b, uint32_t c, uint32_t phase, uint32_t w)
+    {
+        return kControlOffset + kWaveMetaSrcCtrl +
+               ((((uint64_t(b) * 7U + c) * 2U + phase) * kMaxWaves) + w) * kWaveMetaBytes;
+    }
+    __aicore__ static constexpr uint64_t WaveMergedMetaOff(uint32_t b, uint32_t phase, uint32_t w)
+    {
+        return kControlOffset + kWaveMergedMetaCtrl +
+               ((uint64_t(b) * 2U + phase) * kMaxWaves + w) * kWaveMetaBytes;
     }
     __aicore__ static constexpr uint64_t WeightTableOff(uint32_t b, uint32_t owner)
     {
@@ -956,96 +913,156 @@ private:
         Fence<HardEvent::MTE2_S>(EVENT_ID6);
     }
 
-    __aicore__ inline uint64_t ComputeWaveBitmap(uint32_t cur, uint32_t end) const
+    __aicore__ inline void EnsureOwnerWeights(uint32_t owner, bool& weightsLoaded)
     {
-        auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
-        uint64_t bm = 0ULL;
-        for (uint32_t i = cur; i < end; ++i) {
-            bm |= 1ULL << ((mp[i] >> 3U) & 63U);
-        }
-        return bm;
+        if (weightsLoaded) return;
+        LoadOwnerWeights(owner);
+        weightsLoaded = true;
     }
 
-    __aicore__ inline uint64_t GroupWaveByToken(
-        uint32_t cur, uint32_t end, __ubuf__ uint32_t* tokRows, uint8_t* tokCnt) const
+    __aicore__ inline void WriteWaveMeta(uint64_t dstAddr)
+    {
+        Fence<HardEvent::S_MTE3>(EVENT_ID6);
+        DataCopy(Gm<uint64_t>(dstAddr, true), ub_[kWaveMetaUb].ReinterpretCast<uint64_t>(), 16U);
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
+    }
+
+    // Group wave entries into single-hit tokens (copied raw via MTE2->MTE3, zero vector compute)
+    // and multi-hit tokens (>=2 local experts on this rank, pre-reduced in FP32 to min slot).
+    __aicore__ inline void GroupWaveSelective(
+        uint32_t cur, uint32_t end, __ubuf__ uint32_t* tokRows, uint8_t* tokCnt,
+        uint64_t& singleMask, uint64_t& multiMask, bool buildMeta) const
     {
         auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
-        uint64_t bm = 0ULL;
+        uint64_t hit = 0ULL;
+        uint64_t multi = 0ULL;
+        uint8_t slotBits[kWaveTokens];
         for (uint32_t i = cur; i < end; ++i) {
             const uint32_t packed = mp[i];
             const uint32_t t = (packed >> 3U) & 63U;
+            const uint32_t slot = packed & 7U;
             const uint64_t bit = 1ULL << t;
             uint32_t c = 0U;
-            if (!(bm & bit)) {
-                bm |= bit;
+            if (!(hit & bit)) {
+                hit |= bit;
+                slotBits[t] = uint8_t(1U << slot);
             } else {
+                multi |= bit;
                 c = tokCnt[t];
+                slotBits[t] |= uint8_t(1U << slot);
             }
             if (c < kSlots) {
-                tokRows[t * kSlots + c] = ((packed >> 12U) << 3U) | (packed & 7U);
+                tokRows[t * kSlots + c] = ((packed >> 12U) << 3U) | slot;
                 tokCnt[t] = uint8_t(c + 1U);
             }
         }
-        return bm;
+        singleMask = hit & ~multi;
+        multiMask = multi;
+        if (buildMeta) {
+            auto* meta64 = reinterpret_cast<__ubuf__ uint64_t*>(ub_[kWaveMetaUb].GetPhyAddr());
+            for (uint32_t i = 0; i < 16U; ++i) meta64[i] = 0ULL;
+            auto* dropArr = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kWaveMetaUb].GetPhyAddr());
+            auto* preArr = dropArr + kWaveTokens;
+            for (uint64_t bm = multi; bm; bm &= bm - 1ULL) {
+                const uint32_t t = uint32_t(__builtin_ctzll(bm));
+                const uint32_t sb = slotBits[t];
+                const uint32_t minBit = sb & (~sb + 1U);
+                dropArr[t] = uint8_t(sb ^ minBit);
+                preArr[t] = uint8_t(minBit);
+            }
+        }
     }
 
-    __aicore__ inline void PreReduceTokenToOut(
+    // Sender-side lightweight wave plan: builds exact (tok, minSlot) order matching stager
+    // (all singleMask ascending, then all multiMask ascending) and fills kWaveMetaUb.
+    __aicore__ inline uint32_t BuildSenderWavePlan(
+        uint32_t cur, uint32_t end, uint8_t* tokOrder, uint8_t* slotOrder) const
+    {
+        auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
+        uint64_t hit = 0ULL;
+        uint64_t multi = 0ULL;
+        uint8_t slotBits[kWaveTokens];
+        for (uint32_t i = cur; i < end; ++i) {
+            const uint32_t packed = mp[i];
+            const uint32_t t = (packed >> 3U) & 63U;
+            const uint32_t slot = packed & 7U;
+            const uint64_t bit = 1ULL << t;
+            if (!(hit & bit)) {
+                hit |= bit;
+                slotBits[t] = uint8_t(1U << slot);
+            } else {
+                multi |= bit;
+                slotBits[t] |= uint8_t(1U << slot);
+            }
+        }
+        auto* meta64 = reinterpret_cast<__ubuf__ uint64_t*>(ub_[kWaveMetaUb].GetPhyAddr());
+        for (uint32_t i = 0; i < 16U; ++i) meta64[i] = 0ULL;
+        auto* dropArr = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kWaveMetaUb].GetPhyAddr());
+        auto* preArr = dropArr + kWaveTokens;
+        uint32_t n = 0U;
+        for (uint64_t bm = hit & ~multi; bm; bm &= bm - 1ULL) {
+            const uint32_t t = uint32_t(__builtin_ctzll(bm));
+            tokOrder[n] = uint8_t(t);
+            slotOrder[n] = uint8_t(__builtin_ctz(uint32_t(slotBits[t])));
+            ++n;
+        }
+        for (uint64_t bm = multi; bm; bm &= bm - 1ULL) {
+            const uint32_t t = uint32_t(__builtin_ctzll(bm));
+            const uint32_t sb = slotBits[t];
+            const uint32_t minBit = sb & (~sb + 1U);
+            dropArr[t] = uint8_t(sb ^ minBit);
+            preArr[t] = uint8_t(minBit);
+            tokOrder[n] = uint8_t(t);
+            slotOrder[n] = uint8_t(__builtin_ctz(sb));
+            ++n;
+        }
+        return n;
+    }
+
+    __aicore__ inline void PreReduceMultiTokenToOut(
         GlobalTensor<uint16_t>& expertGm, const __ubuf__ uint32_t* rowEntries, uint32_t cnt,
         const __ubuf__ float* tokWeights, uint64_t dstAddr, uint32_t& outPing, bool* outInFlight)
     {
         auto accum = ub_[kStageAccumUb].ReinterpretCast<float>();
         auto* sum = reinterpret_cast<__ubuf__ float*>(accum.GetPhyAddr());
-        if (cnt == 1U) {
-            const uint32_t e0 = rowEntries[0];
+        uint32_t j = 0U;
+        bool hasAccum = false;
+        while (j < cnt) {
+            const uint32_t eA = rowEntries[j++];
             const uint32_t al = queue_.Acquire();
             auto inA = ub_[kStageIn0Ub + al * kRowBytes].ReinterpretCast<uint16_t>();
-            ReadExpertForReduce(inA, expertGm, e0 >> 3U);
+            ReadExpertForReduce(inA, expertGm, eA >> 3U);
             queue_.Loaded(al);
-            queue_.WaitLoaded(al);
-            ScaleToAccum(sum, reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
-                         tokWeights[e0 & 7U]);
-            PipeBarrier<PIPE_V>();
-            queue_.Release(al);
-        } else {
-            uint32_t j = 0U;
-            bool hasAccum = false;
-            while (j < cnt) {
-                const uint32_t eA = rowEntries[j++];
-                const uint32_t al = queue_.Acquire();
-                auto inA = ub_[kStageIn0Ub + al * kRowBytes].ReinterpretCast<uint16_t>();
-                ReadExpertForReduce(inA, expertGm, eA >> 3U);
-                queue_.Loaded(al);
-                if (j >= cnt) {
-                    queue_.WaitLoaded(al);
-                    WeightedAdd(sum, reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
-                                tokWeights[eA & 7U]);
-                    PipeBarrier<PIPE_V>();
-                    queue_.Release(al);
-                    break;
-                }
-                const uint32_t eB = rowEntries[j++];
-                const uint32_t bl = queue_.Acquire();
-                auto inB = ub_[kStageIn0Ub + bl * kRowBytes].ReinterpretCast<uint16_t>();
-                ReadExpertForReduce(inB, expertGm, eB >> 3U);
-                queue_.Loaded(bl);
+            if (j >= cnt) {
                 queue_.WaitLoaded(al);
-                queue_.WaitLoaded(bl);
-                if (!hasAccum) {
-                    WeightedAddTwoToAccum(sum,
-                                          reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
-                                          reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inB.GetPhyAddr()),
-                                          tokWeights[eA & 7U], tokWeights[eB & 7U]);
-                    hasAccum = true;
-                } else {
-                    Pair8Reduce::AddTwo(sum,
-                                        reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
-                                        reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inB.GetPhyAddr()),
-                                        tokWeights[eA & 7U], tokWeights[eB & 7U]);
-                }
+                WeightedAdd(sum, reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
+                            tokWeights[eA & 7U]);
                 PipeBarrier<PIPE_V>();
                 queue_.Release(al);
-                queue_.Release(bl);
+                break;
             }
+            const uint32_t eB = rowEntries[j++];
+            const uint32_t bl = queue_.Acquire();
+            auto inB = ub_[kStageIn0Ub + bl * kRowBytes].ReinterpretCast<uint16_t>();
+            ReadExpertForReduce(inB, expertGm, eB >> 3U);
+            queue_.Loaded(bl);
+            queue_.WaitLoaded(al);
+            queue_.WaitLoaded(bl);
+            if (!hasAccum) {
+                WeightedAddTwoToAccum(sum,
+                                      reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
+                                      reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inB.GetPhyAddr()),
+                                      tokWeights[eA & 7U], tokWeights[eB & 7U]);
+                hasAccum = true;
+            } else {
+                Pair8Reduce::AddTwo(sum,
+                                    reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
+                                    reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inB.GetPhyAddr()),
+                                    tokWeights[eA & 7U], tokWeights[eB & 7U]);
+            }
+            PipeBarrier<PIPE_V>();
+            queue_.Release(al);
+            queue_.Release(bl);
         }
         if (outInFlight[outPing]) {
             WaitFlag<HardEvent::MTE3_V>(static_cast<event_t>(2U + outPing));
@@ -1074,100 +1091,239 @@ private:
         Fence<HardEvent::MTE3_S>(EVENT_ID6);
     }
 
-    __aicore__ inline uint32_t StageWavePreReduced(
-        GlobalTensor<uint16_t>& expertGm, uint32_t w, uint32_t cur, uint32_t end,
+    // Raw 4-row ping-pong MTE2->MTE3 burst copy for single-hit tokens (zero vector compute).
+    __aicore__ inline uint32_t StageSingleMaskPipelined(
+        GlobalTensor<uint16_t>& expertGm, uint64_t singleBm, const __ubuf__ uint32_t* tokRows,
         uint32_t senderCore, uint32_t baseSlot)
     {
-        if (cur >= end) return 0U;
-        auto* tokRows = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kRouteTileUb].GetPhyAddr());
-        auto* ownerWeights = reinterpret_cast<__ubuf__ const float*>(ub_[kSkewUb].GetPhyAddr());
-        uint8_t tokCnt[kWaveTokens];
-        uint64_t bm = GroupWaveByToken(cur, end, tokRows, tokCnt);
-        const uint32_t uniqueN = uint32_t(__builtin_popcountll(bm));
         uint32_t slot = baseSlot;
-        uint32_t outPing = 0U;
-        bool outInFlight[2]{false, false};
-        while (bm) {
-            const uint32_t t = uint32_t(__builtin_ctzll(bm));
-            bm &= bm - 1ULL;
-            const uint32_t tok = w * kWaveTokens + t;
-            const uint64_t dst = base_ + ExpertStageOff(bank_, senderCore, slot++);
-            PreReduceTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
-                                ownerWeights + tok * kSlots, dst, outPing, outInFlight);
+        uint32_t ping = 0U;
+        bool inFlight[2]{false, false};
+        while (singleBm) {
+            if (inFlight[ping]) {
+                WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
+                inFlight[ping] = false;
+            }
+            uint32_t expRows[4];
+            uint32_t chunk = 0U;
+            while (singleBm && chunk < 4U) {
+                const uint32_t t = uint32_t(__builtin_ctzll(singleBm));
+                singleBm &= singleBm - 1ULL;
+                expRows[chunk++] = tokRows[t * kSlots] >> 3U;
+            }
+            const uint32_t ubBase = kPayloadUb + ping * 4U * kRowBytes;
+            for (uint32_t c = 0; c < chunk; ++c) {
+                auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
+                ReadExpert(buf, expertGm, expRows[c]);
+            }
+            SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
+            WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
+            for (uint32_t c = 0; c < chunk; ++c) {
+                auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
+                const uint64_t dst = base_ + ExpertStageOff(bank_, senderCore, slot + c);
+                DataCopy(Gm<uint16_t>(dst, true), buf, kHidden);
+            }
+            SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
+            inFlight[ping] = true;
+            slot += chunk;
+            ping ^= 1U;
         }
-        DrainPreReduce(outInFlight);
-        return uniqueN;
+        for (uint32_t p = 0; p < 2U; ++p) {
+            if (inFlight[p]) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(p));
+        }
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
+        return slot - baseSlot;
     }
 
-    __aicore__ inline uint32_t StageWave0PreReducedStreaming(
-        GlobalTensor<uint16_t>& expertGm, uint32_t cur, uint32_t end,
-        uint32_t senderCore, LocalTensor<uint64_t>& m)
+    __aicore__ inline uint32_t StageWaveSelective(
+        GlobalTensor<uint16_t>& expertGm, uint32_t w, uint32_t cur, uint32_t end,
+        uint32_t senderCore, uint32_t baseSlot, uint32_t owner, bool& weightsLoaded)
     {
         if (cur >= end) return 0U;
         auto* tokRows = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kRouteTileUb].GetPhyAddr());
-        auto* ownerWeights = reinterpret_cast<__ubuf__ const float*>(ub_[kSkewUb].GetPhyAddr());
         uint8_t tokCnt[kWaveTokens];
-        uint64_t bm = GroupWaveByToken(cur, end, tokRows, tokCnt);
-        const uint32_t uniqueN = uint32_t(__builtin_popcountll(bm));
-        const uint64_t progAddr = base_ + StageW0ProgOff(bank_, senderCore);
-        const uint64_t epTag = epoch_ << 16U;
-
-        // First 4 unique tokens: publish immediately to ignite Clos NIC early.
-        uint32_t slot = 0U;
-        uint32_t outPing = 0U;
-        bool outInFlight[2]{false, false};
-        while (bm && slot < 4U) {
-            const uint32_t t = uint32_t(__builtin_ctzll(bm));
-            bm &= bm - 1ULL;
-            const uint64_t dst = base_ + ExpertStageOff(bank_, senderCore, slot++);
-            PreReduceTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
-                                ownerWeights + t * kSlots, dst, outPing, outInFlight);
+        uint64_t singleBm = 0ULL, multiBm = 0ULL;
+        GroupWaveSelective(cur, end, tokRows, tokCnt, singleBm, multiBm, false);
+        uint32_t slot = baseSlot;
+        if (singleBm) {
+            slot += StageSingleMaskPipelined(expertGm, singleBm, tokRows, senderCore, slot);
         }
-        DrainPreReduce(outInFlight);
-        WriteMarker(m, progAddr, epTag | uint64_t(slot));
-
-        // Remaining unique tokens of Wave 0: full 3-way pipelined pre-reduce.
-        if (bm) {
-            outPing = 0U;
-            while (bm) {
-                const uint32_t t = uint32_t(__builtin_ctzll(bm));
-                bm &= bm - 1ULL;
-                const uint64_t dst = base_ + ExpertStageOff(bank_, senderCore, slot++);
-                PreReduceTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
-                                    ownerWeights + t * kSlots, dst, outPing, outInFlight);
-            }
-            DrainPreReduce(outInFlight);
-        }
-        return uniqueN;
-    }
-
-    template <bool direct>
-    __aicore__ inline void PreReduceMeshWave(
-        GlobalTensor<uint16_t>& expertGm, uint32_t w, uint32_t cur, uint32_t end, uint64_t inbox)
-    {
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
-        uint64_t waveBm = 0ULL;
-        if (cur < end) {
-            auto* tokRows = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kRouteTileUb].GetPhyAddr());
+        if (multiBm) {
+            EnsureOwnerWeights(owner, weightsLoaded);
             auto* ownerWeights = reinterpret_cast<__ubuf__ const float*>(ub_[kSkewUb].GetPhyAddr());
-            uint8_t tokCnt[kWaveTokens];
-            waveBm = GroupWaveByToken(cur, end, tokRows, tokCnt);
-            uint64_t bm = waveBm;
-            const uint32_t mySlot = rank_ & 7U;
             uint32_t outPing = 0U;
             bool outInFlight[2]{false, false};
-            while (bm) {
-                const uint32_t t = uint32_t(__builtin_ctzll(bm));
-                bm &= bm - 1ULL;
+            while (multiBm) {
+                const uint32_t t = uint32_t(__builtin_ctzll(multiBm));
+                multiBm &= multiBm - 1ULL;
                 const uint32_t tok = w * kWaveTokens + t;
-                const uint64_t dst = inbox + (direct ? DirectOff(bank_, tok, mySlot) : RelayOff(bank_, tok, mySlot));
-                PreReduceTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
-                                    ownerWeights + tok * kSlots, dst, outPing, outInFlight);
+                const uint64_t dst = base_ + ExpertStageOff(bank_, senderCore, slot++);
+                PreReduceMultiTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
+                                         ownerWeights + tok * kSlots, dst, outPing, outInFlight);
             }
             DrainPreReduce(outInFlight);
         }
+        return slot - baseSlot;
+    }
+
+    __aicore__ inline uint32_t StageWave0SelectiveStreaming(
+        GlobalTensor<uint16_t>& expertGm, uint32_t cur, uint32_t end,
+        uint32_t senderCore, uint32_t owner, bool& weightsLoaded, LocalTensor<uint64_t>& m)
+    {
+        if (cur >= end) return 0U;
+        auto* tokRows = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kRouteTileUb].GetPhyAddr());
+        uint8_t tokCnt[kWaveTokens];
+        uint64_t singleBm = 0ULL, multiBm = 0ULL;
+        GroupWaveSelective(cur, end, tokRows, tokCnt, singleBm, multiBm, false);
+        const uint64_t progAddr = base_ + StageW0ProgOff(bank_, senderCore);
+        const uint64_t epTag = epoch_ << 16U;
+        uint32_t slot = 0U;
+
+        if (singleBm) {
+            // Ignite Clos NIC immediately with up to 4 raw single-hit rows (zero vector, zero weight wait).
+            uint32_t expRows[4];
+            uint32_t chunk = 0U;
+            while (singleBm && chunk < 4U) {
+                const uint32_t t = uint32_t(__builtin_ctzll(singleBm));
+                singleBm &= singleBm - 1ULL;
+                expRows[chunk++] = tokRows[t * kSlots] >> 3U;
+            }
+            for (uint32_t c = 0; c < chunk; ++c) {
+                auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
+                ReadExpert(buf, expertGm, expRows[c]);
+            }
+            Fence<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            for (uint32_t c = 0; c < chunk; ++c) {
+                auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
+                DataCopy(Gm<uint16_t>(base_ + ExpertStageOff(bank_, senderCore, c), true), buf, kHidden);
+            }
+            Fence<HardEvent::MTE3_S>(EVENT_ID6);
+            slot = chunk;
+            WriteMarker(m, progAddr, epTag | uint64_t(slot));
+            if (singleBm) {
+                slot += StageSingleMaskPipelined(expertGm, singleBm, tokRows, senderCore, slot);
+            }
+            if (multiBm) {
+                EnsureOwnerWeights(owner, weightsLoaded);
+                auto* ownerWeights = reinterpret_cast<__ubuf__ const float*>(ub_[kSkewUb].GetPhyAddr());
+                uint32_t outPing = 0U;
+                bool outInFlight[2]{false, false};
+                while (multiBm) {
+                    const uint32_t t = uint32_t(__builtin_ctzll(multiBm));
+                    multiBm &= multiBm - 1ULL;
+                    const uint64_t dst = base_ + ExpertStageOff(bank_, senderCore, slot++);
+                    PreReduceMultiTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
+                                             ownerWeights + t * kSlots, dst, outPing, outInFlight);
+                }
+                DrainPreReduce(outInFlight);
+            }
+        } else if (multiBm) {
+            // Extreme skew where every token in Wave 0 has >=2 local experts.
+            EnsureOwnerWeights(owner, weightsLoaded);
+            auto* ownerWeights = reinterpret_cast<__ubuf__ const float*>(ub_[kSkewUb].GetPhyAddr());
+            uint32_t outPing = 0U;
+            bool outInFlight[2]{false, false};
+            while (multiBm && slot < 4U) {
+                const uint32_t t = uint32_t(__builtin_ctzll(multiBm));
+                multiBm &= multiBm - 1ULL;
+                const uint64_t dst = base_ + ExpertStageOff(bank_, senderCore, slot++);
+                PreReduceMultiTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
+                                         ownerWeights + t * kSlots, dst, outPing, outInFlight);
+            }
+            DrainPreReduce(outInFlight);
+            WriteMarker(m, progAddr, epTag | uint64_t(slot));
+            if (multiBm) {
+                outPing = 0U;
+                while (multiBm) {
+                    const uint32_t t = uint32_t(__builtin_ctzll(multiBm));
+                    multiBm &= multiBm - 1ULL;
+                    const uint64_t dst = base_ + ExpertStageOff(bank_, senderCore, slot++);
+                    PreReduceMultiTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
+                                             ownerWeights + t * kSlots, dst, outPing, outInFlight);
+                }
+                DrainPreReduce(outInFlight);
+            }
+        }
+        return slot;
+    }
+
+    template <bool direct, uint32_t slots = 2U>
+    __aicore__ inline void CopySelectiveMeshWave(
+        GlobalTensor<uint16_t>& expertGm, uint32_t w, uint32_t cur, uint32_t end,
+        uint64_t inbox, uint32_t owner, bool& weightsLoaded)
+    {
+        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        static_assert(slots == 2U || slots == 4U);
+        constexpr uint32_t chunkRows = 8U / slots;
+        static_assert(kPayloadUb + slots * chunkRows * kRowBytes <= kRouteTileUb);
+        auto* tokRows = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kRouteTileUb].GetPhyAddr());
+        uint8_t tokCnt[kWaveTokens];
+        uint64_t singleBm = 0ULL, multiBm = 0ULL;
+        GroupWaveSelective(cur, end, tokRows, tokCnt, singleBm, multiBm, true);
+
+        if (singleBm) {
+            uint32_t ping = 0U;
+            bool inFlight[slots]{};
+            while (singleBm) {
+                if (inFlight[ping]) {
+                    WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
+                    inFlight[ping] = false;
+                }
+                uint32_t expRows[chunkRows];
+                uint64_t dsts[chunkRows];
+                uint32_t chunk = 0U;
+                while (singleBm && chunk < chunkRows) {
+                    const uint32_t t = uint32_t(__builtin_ctzll(singleBm));
+                    singleBm &= singleBm - 1ULL;
+                    const uint32_t entry = tokRows[t * kSlots];
+                    expRows[chunk] = entry >> 3U;
+                    const uint32_t tok = w * kWaveTokens + t;
+                    const uint32_t k = entry & 7U;
+                    dsts[chunk] = inbox + (direct ? DirectOff(bank_, tok, k) : RelayOff(bank_, tok, k));
+                    ++chunk;
+                }
+                const uint32_t ubBase = kPayloadUb + ping * chunkRows * kRowBytes;
+                for (uint32_t c = 0; c < chunk; ++c) {
+                    auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
+                    ReadExpert(buf, expertGm, expRows[c]);
+                }
+                SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
+                WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
+                for (uint32_t c = 0; c < chunk; ++c) {
+                    auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
+                    DataCopy(Gm<uint16_t>(dsts[c], true), buf, kHidden);
+                }
+                SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
+                inFlight[ping] = true;
+                ping = (ping + 1U) & (slots - 1U);
+            }
+            for (uint32_t p = 0; p < slots; ++p) {
+                if (inFlight[p]) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(p));
+            }
+            Fence<HardEvent::MTE3_S>(EVENT_ID6);
+        }
+
+        if (multiBm) {
+            EnsureOwnerWeights(owner, weightsLoaded);
+            auto* ownerWeights = reinterpret_cast<__ubuf__ const float*>(ub_[kSkewUb].GetPhyAddr());
+            auto* preArr = reinterpret_cast<__ubuf__ const uint8_t*>(ub_[kWaveMetaUb].GetPhyAddr()) + kWaveTokens;
+            uint32_t outPing = 0U;
+            bool outInFlight[2]{false, false};
+            while (multiBm) {
+                const uint32_t t = uint32_t(__builtin_ctzll(multiBm));
+                multiBm &= multiBm - 1ULL;
+                const uint32_t tok = w * kWaveTokens + t;
+                const uint32_t kMin = uint32_t(__builtin_ctz(uint32_t(preArr[t])));
+                const uint64_t dst = inbox + (direct ? DirectOff(bank_, tok, kMin) : RelayOff(bank_, tok, kMin));
+                PreReduceMultiTokenToOut(expertGm, tokRows + t * kSlots, tokCnt[t],
+                                         ownerWeights + tok * kSlots, dst, outPing, outInFlight);
+            }
+            DrainPreReduce(outInFlight);
+        }
+
+        WriteWaveMeta(inbox + WaveMetaOff(bank_, direct ? 1U : 0U, rank_, w));
         const uint64_t done = direct ? WaveDirectOff(bank_, rank_, w) : WaveRelayOff(bank_, rank_, w);
-        WriteWaveMarker(m, inbox + done, waveBm, epoch_);
+        WriteMarker(m, inbox + done, epoch_);
     }
 
     template <bool remote>
@@ -1176,12 +1332,19 @@ private:
         uint16_t lhead[2U * kMaxWaves];
         uint16_t lcount[2U * kMaxWaves];
         CollectOwnerBuckets(peer, 1U, lhead, lcount, 0U);
-        LoadOwnerWeights(peer);
+        bool weightsLoaded = false;
         GlobalTensor<uint16_t> expertGm;
         expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
-        for (uint32_t w = first; w < waves_; w += step) {
+        const uint32_t split = remote && core_ != 43U ? (waves_ + 1U) / 2U : waves_;
+        for (uint32_t w = first; w < split; w += step) {
             const uint32_t b = 2U * w + 1U;
-            PreReduceMeshWave<true>(expertGm, w, lhead[b], lhead[b] + lcount[b], inbox);
+            CopySelectiveMeshWave<true, 2U>(expertGm, w, lhead[b], lhead[b] + lcount[b], inbox, peer, weightsLoaded);
+        }
+        if constexpr (remote) {
+            for (uint32_t w = split; w < waves_; ++w) {
+                const uint32_t b = 2U * w + 1U;
+                CopySelectiveMeshWave<true, 4U>(expertGm, w, lhead[b], lhead[b] + lcount[b], inbox, peer, weightsLoaded);
+            }
         }
     }
 
@@ -1193,9 +1356,6 @@ private:
         const bool meshDirect = MeshNeighbor(senderCore);
         const uint32_t myPeer = PeerForSender(senderCore);
 
-        // Non-critical stagers (FM Relay 42/44/46 & Clos Direct 49/51/53/55) broadcast
-        // this rank's 2-owner FP32 weight tables (32 KB) to all 7 Half-World peers at t=0,
-        // fully hidden behind Phase-0 scan without touching Clos Relay stagers (48/50/52/54).
         if (meshDirect ? (myPhase == 0U) : (myPhase == 1U)) {
             PublishMyWeights(planAddr, myPeer, PeerUrmaBase(myPeer));
         }
@@ -1217,29 +1377,27 @@ private:
         uint16_t head[2U * kMaxWaves];
         uint16_t count[2U * kMaxWaves];
         CollectOwnerBuckets(myOwner, myPhase, head, count, 0U);
-        LoadOwnerWeights(myOwner);
+        bool weightsLoaded = false;
 
         // Each owner has <= kMaxTokens (512) unique tokens even under extreme skew,
         // so Relay owns [0..511] and Direct owns [512..1023] in ExpertStageOff unconditionally.
         uint32_t slot = myPhase ? kMaxTokens : 0U;
         GlobalTensor<uint16_t> expertGm;
         expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
-        // Cores 42/44/46 start staging wave 1 at slot zero while
-        // cores 0/1/2 write wave 0 directly from the expert buffer.
         const uint32_t first = myPhase == 0U && FirstRelayOnMesh(senderCore, count[0]) ? 1U : 0U;
         for (uint32_t w = first; w < waves_; ++w) {
             const uint32_t b = 2U * w + myPhase;
             if (myPhase == 0U && w == 0U) {
-                const uint32_t uniqueN = StageWave0PreReducedStreaming(
-                    expertGm, head[b], head[b] + count[b], senderCore, m);
+                const uint32_t uniqueN = StageWave0SelectiveStreaming(
+                    expertGm, head[b], head[b] + count[b], senderCore, myOwner, weightsLoaded, m);
                 slot += uniqueN;
                 WriteMarker(m, base_ + StageW0ProgOff(bank_, senderCore), (epoch_ << 16U) | uint64_t(uniqueN));
             } else {
-                slot += StageWavePreReduced(expertGm, w, head[b], head[b] + count[b], senderCore, slot);
+                slot += StageWaveSelective(expertGm, w, head[b], head[b] + count[b],
+                                           senderCore, slot, myOwner, weightsLoaded);
                 WriteMarker(m, base_ + StageReadyOff(bank_, senderCore, b), epoch_);
             }
         }
-        // Core 42 (FM peer 0 Relay stager) finishes early and helps core 9 copy odd Local Direct waves.
         if (core_ == 42U) {
             CopyDirectWaves<false>(expertAddr, rank_, base_, 1U, 2U);
         }
@@ -1256,7 +1414,6 @@ private:
         const bool meshDirect = MeshNeighbor(core_);
 
         if (isLocal) {
-            // Core 9 writes this rank's local 2-owner weights into local SHMEM at t=0.
             PublishMyWeights(planAddr, rank_, base_);
         }
 
@@ -1269,43 +1426,40 @@ private:
 
         if (isLocal) {
             auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
-            // Core 42 handles odd self DIRECT waves. Each remote peer has exactly one payload/marker writer.
-            LoadOwnerWeights(relayOwner);
+            bool weightsLoaded = false;
             for (uint32_t w = 0; w < waves_; ++w) {
                 const uint32_t b = 2U * w;
-                PreReduceMeshWave<false>(expertGm, w, head[b], head[b] + count[b], base_);
+                CopySelectiveMeshWave<false, 2U>(expertGm, w, head[b], head[b] + count[b], base_, relayOwner, weightsLoaded);
             }
             CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-            LoadOwnerWeights(directOwner);
+            weightsLoaded = false;
             for (uint32_t w = 0; w < waves_; w += 2U) {
                 const uint32_t b = 2U * w + 1U;
-                PreReduceMeshWave<true>(expertGm, w, head[b], head[b] + count[b], base_);
+                CopySelectiveMeshWave<true, 2U>(expertGm, w, head[b], head[b] + count[b], base_, directOwner, weightsLoaded);
             }
             WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
             return;
         }
 
         // URMA Stage-0 sender (core 0..6)
-        // For Clos senders, collect Direct routes right now while stagers pre-reduce Wave 0
-        // so Direct Wave 0 launches with zero mid-flight stall after Relay Wave 7.
-        if (!meshDirect) {
-            CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-        }
         WaitCredit(myPeer);
         UrmaBatch batch;
         batch.Init(base_, rank_, core_, qp, ub_[kWqeScratchUb]);
         auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
-        const uint32_t mySlot = rank_ & 7U;
+        bool directCollected = false;
 
         uint32_t slot = 0U;
         if (FirstRelayOnMesh(core_, count[0])) {
-            LoadOwnerWeights(relayOwner);
-            PreReduceMeshWave<false>(expertGm, 0U, head[0], head[0] + count[0], PeerUrmaBase(myPeer));
+            bool weightsLoaded = false;
+            CopySelectiveMeshWave<false, 2U>(expertGm, 0U, head[0], head[0] + count[0],
+                                             PeerUrmaBase(myPeer), relayOwner, weightsLoaded);
         } else {
-            // Wave 0 Relay: stream pre-reduced unique tokens as soon as stager publishes them.
-            const uint64_t w0Bm = ComputeWaveBitmap(head[0U], head[0U] + count[0U]);
-            const uint32_t w0Unique = uint32_t(__builtin_popcountll(w0Bm));
-            uint64_t remBm = w0Bm;
+            // Wave 0 Relay: ignite Clos NIC immediately on first 4 staged rows, then overlap Direct route collect.
+            uint8_t tokOrder[kWaveTokens];
+            uint8_t slotOrder[kWaveTokens];
+            const uint32_t w0Unique = BuildSenderWavePlan(head[0U], head[0U] + count[0U], tokOrder, slotOrder);
+            const uint64_t metaSrcOff = WaveMetaSrcOff(bank_, core_, 0U, 0U);
+            WriteWaveMeta(base_ + metaSrcOff);
             uint32_t sent = 0U;
             const uint64_t progAddr = base_ + StageW0ProgOff(bank_, core_);
             const uint64_t epTag = epoch_ << 16U;
@@ -1316,53 +1470,66 @@ private:
                     v = m.GetValue(0U);
                 } while (v < epTag || uint32_t(v & 0xFFFFU) <= sent);
                 const uint32_t avail = uint32_t(v & 0xFFFFU);
-                while (sent < avail && remBm) {
-                    const uint32_t tok = uint32_t(__builtin_ctzll(remBm));
-                    remBm &= remBm - 1ULL;
-                    batch.EnqueuePut(myPeer, RelayOff(bank_, tok, mySlot),
+                while (sent < avail && sent < w0Unique) {
+                    batch.EnqueuePut(myPeer, RelayOff(bank_, tokOrder[sent], slotOrder[sent]),
                                      base_ + ExpertStageOff(bank_, core_, slot), kRowBytes);
                     ++slot;
                     ++sent;
                 }
-                if (sent <= 4U) batch.FlushBatch();
+                if (sent <= 4U) {
+                    batch.FlushBatch();
+                    if (!meshDirect && !directCollected) {
+                        CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                        directCollected = true;
+                    }
+                }
             }
-            const uint64_t srcOff = WaveMarkerSrcOff(bank_, core_, 0U, 0U);
-            WriteWaveMarker(m, base_ + srcOff, w0Bm, epoch_);
-            batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, 0U), srcOff);
+            batch.EnqueuePut(myPeer, WaveMetaOff(bank_, 0U, rank_, 0U), base_ + metaSrcOff, kWaveMetaBytes);
+            batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, 0U));
         }
         for (uint32_t w = 1U; w < waves_; ++w) {
             const uint32_t b = 2U * w;
+            uint8_t tokOrder[kWaveTokens];
+            uint8_t slotOrder[kWaveTokens];
+            const uint32_t wUnique = BuildSenderWavePlan(head[b], head[b] + count[b], tokOrder, slotOrder);
+            const uint64_t metaSrcOff = WaveMetaSrcOff(bank_, core_, 0U, w);
+            WriteWaveMeta(base_ + metaSrcOff);
             const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
             do {
                 ReadGm(m, rAddr, kLine, true);
             } while (m.GetValue(0U) < epoch_);
-            const uint64_t wBm = ComputeWaveBitmap(head[b], head[b] + count[b]);
-            for (uint64_t bm = wBm; bm; bm &= bm - 1ULL) {
-                const uint32_t tok = w * kWaveTokens + uint32_t(__builtin_ctzll(bm));
-                batch.EnqueuePut(myPeer, RelayOff(bank_, tok, mySlot),
-                                 base_ + ExpertStageOff(bank_, core_, slot++), kRowBytes);
+            for (uint32_t i = 0; i < wUnique; ++i, ++slot) {
+                const uint32_t tok = w * kWaveTokens + tokOrder[i];
+                batch.EnqueuePut(myPeer, RelayOff(bank_, tok, slotOrder[i]),
+                                 base_ + ExpertStageOff(bank_, core_, slot), kRowBytes);
             }
-            const uint64_t srcOff = WaveMarkerSrcOff(bank_, core_, 0U, w);
-            WriteWaveMarker(m, base_ + srcOff, wBm, epoch_);
-            batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w), srcOff);
+            batch.EnqueuePut(myPeer, WaveMetaOff(bank_, 0U, rank_, w), base_ + metaSrcOff, kWaveMetaBytes);
+            batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w));
         }
         if (!meshDirect) {
+            if (!directCollected) {
+                CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                directCollected = true;
+            }
             slot = kMaxTokens;
             for (uint32_t w = 0; w < waves_; ++w) {
                 const uint32_t b = 2U * w + 1U;
+                uint8_t tokOrder[kWaveTokens];
+                uint8_t slotOrder[kWaveTokens];
+                const uint32_t wUnique = BuildSenderWavePlan(head[b], head[b] + count[b], tokOrder, slotOrder);
+                const uint64_t metaSrcOff = WaveMetaSrcOff(bank_, core_, 1U, w);
+                WriteWaveMeta(base_ + metaSrcOff);
                 const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
                 do {
                     ReadGm(m, rAddr, kLine, true);
                 } while (m.GetValue(0U) < epoch_);
-                const uint64_t wBm = ComputeWaveBitmap(head[b], head[b] + count[b]);
-                for (uint64_t bm = wBm; bm; bm &= bm - 1ULL) {
-                    const uint32_t tok = w * kWaveTokens + uint32_t(__builtin_ctzll(bm));
-                    batch.EnqueuePut(myPeer, DirectOff(bank_, tok, mySlot),
-                                     base_ + ExpertStageOff(bank_, core_, slot++), kRowBytes);
+                for (uint32_t i = 0; i < wUnique; ++i, ++slot) {
+                    const uint32_t tok = w * kWaveTokens + tokOrder[i];
+                    batch.EnqueuePut(myPeer, DirectOff(bank_, tok, slotOrder[i]),
+                                     base_ + ExpertStageOff(bank_, core_, slot), kRowBytes);
                 }
-                const uint64_t srcOff = WaveMarkerSrcOff(bank_, core_, 1U, w);
-                WriteWaveMarker(m, base_ + srcOff, wBm, epoch_);
-                batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w), srcOff);
+                batch.EnqueuePut(myPeer, WaveMetaOff(bank_, 1U, rank_, w), base_ + metaSrcOff, kWaveMetaBytes);
+                batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
             }
         }
         batch.QuietAll();
@@ -1400,31 +1567,39 @@ private:
             } while (m.GetValue(0U) < epoch_);
 
             returns.Submit(active);
-            // Even an empty wave needs one strongly ordered notification.
-            batch.PublishWave(partner, WaveStage1Off(bank_, w), EpochSrcOff(core_));
+            batch.PublishWave(partner, WaveStage1Off(bank_, w));
         }
         batch.QuietAll();
         WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
-    __aicore__ inline void PublishReplicasWithBitmaps(
-        uint64_t baseOff, LocalTensor<uint64_t>& bmBuf, LocalTensor<uint64_t>& epMark)
+    __aicore__ inline void PublishReplicas(uint64_t baseOff, LocalTensor<uint64_t>& epMark)
     {
-        Fence<HardEvent::S_MTE3>(EVENT_ID6);
         for (uint32_t rep = 0; rep < kReadyReplicas; ++rep) {
-            DataCopy(Gm<uint64_t>(base_ + baseOff + rep * kReplicaStride, true), bmBuf, 8U);
-        }
-        Fence<HardEvent::MTE3_S>(EVENT_ID6);
-        Fence<HardEvent::S_MTE3>(EVENT_ID6);
-        for (uint32_t rep = 0; rep < kReadyReplicas; ++rep) {
-            DataCopy(Gm<uint64_t>(base_ + baseOff + rep * kReplicaStride + 64ULL, true), epMark, 4U);
+            DataCopy(Gm<uint64_t>(base_ + baseOff + rep * kReplicaStride, true), epMark, 4U);
         }
     }
 
-    __aicore__ inline void PublishFinal(uint32_t w, LocalTensor<uint64_t>& directBms, LocalTensor<uint64_t>& epMark)
+    __aicore__ inline void MergeAndStoreWaveMeta(uint32_t phase, uint32_t w, uint32_t halfBase)
     {
-        auto slice = directBms[w * 8U];
-        PublishReplicasWithBitmaps(WaveFinalReadyOff(bank_, w, 0U), slice, epMark);
+        auto st = ub_[kStatusUb].ReinterpretCast<uint64_t>();
+        auto merged = ub_[kWaveMetaUb].ReinterpretCast<uint64_t>();
+        ReadGm(st, base_ + WaveMetaOff(bank_, phase, halfBase, w), 8U * kWaveMetaBytes, true);
+        for (uint32_t j = 0; j < 16U; ++j) {
+            uint64_t acc = 0ULL;
+            for (uint32_t s = 0; s < 8U; ++s) {
+                acc |= st.GetValue(s * 16U + j);
+            }
+            merged.SetValue(j, acc);
+        }
+        Fence<HardEvent::S_MTE3>(EVENT_ID6);
+        DataCopy(Gm<uint64_t>(base_ + WaveMergedMetaOff(bank_, phase, w), true), merged, 16U);
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
+    }
+
+    __aicore__ inline void PublishFinal(uint32_t w, LocalTensor<uint64_t>& epMark)
+    {
+        PublishReplicas(WaveFinalReadyOff(bank_, w, 0U), epMark);
     }
 
     __aicore__ inline void RunCoordinator()
@@ -1434,8 +1609,6 @@ private:
         Fence<HardEvent::S_MTE3>(EVENT_ID6);
 
         auto st = ub_[kStatusUb].ReinterpretCast<uint64_t>();
-        auto directBms = ub_[kPayloadUb].ReinterpretCast<uint64_t>();
-        auto relayBm = ub_[kPayloadUb + kMaxWaves * 64U].ReinterpretCast<uint64_t>();
         const uint32_t halfBase = rank_ & ~7U;
         uint32_t relayW = 0U, directW = 0U, stage1W = 0U, partialW = 0U;
 
@@ -1444,11 +1617,11 @@ private:
                 ReadGm(st, base_ + WaveRelayOff(bank_, halfBase, relayW), 8U * kLine, true);
                 bool ok = true;
                 for (uint32_t i = 0; i < 8U; ++i) {
-                    if (st.GetValue(i * 4U + 3U) < epoch_) { ok = false; break; }
+                    if (st.GetValue(i * 4U) < epoch_) { ok = false; break; }
                 }
                 if (ok) {
-                    for (uint32_t i = 0; i < 8U; ++i) relayBm.SetValue(i, st.GetValue(i * 4U));
-                    PublishReplicasWithBitmaps(WaveRelayReadyOff(bank_, relayW, 0U), relayBm, epMark);
+                    MergeAndStoreWaveMeta(0U, relayW, halfBase);
+                    PublishReplicas(WaveRelayReadyOff(bank_, relayW, 0U), epMark);
                     ++relayW;
                 }
             }
@@ -1456,18 +1629,18 @@ private:
                 ReadGm(st, base_ + WaveDirectOff(bank_, halfBase, directW), 8U * kLine, true);
                 bool ok = true;
                 for (uint32_t i = 0; i < 8U; ++i) {
-                    if (st.GetValue(i * 4U + 3U) < epoch_) { ok = false; break; }
+                    if (st.GetValue(i * 4U) < epoch_) { ok = false; break; }
                 }
                 if (ok) {
-                    for (uint32_t i = 0; i < 8U; ++i) directBms.SetValue(directW * 8U + i, st.GetValue(i * 4U));
-                    if (directW < stage1W) PublishFinal(directW, directBms, epMark);
+                    MergeAndStoreWaveMeta(1U, directW, halfBase);
+                    if (directW < stage1W) PublishFinal(directW, epMark);
                     ++directW;
                 }
             }
             if (stage1W < waves_) {
                 ReadGm(st, base_ + WaveStage1Off(bank_, stage1W), kLine, true);
-                if (st.GetValue(3U) >= epoch_) {
-                    if (stage1W < directW) PublishFinal(stage1W, directBms, epMark);
+                if (st.GetValue(0U) >= epoch_) {
+                    if (stage1W < directW) PublishFinal(stage1W, epMark);
                     ++stage1W;
                 }
             }
@@ -1488,7 +1661,8 @@ private:
         WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
-    __aicore__ inline void ReduceMaskUnweighted(uint32_t mask, uint64_t rowBase)
+    __aicore__ inline void ReduceMaskSelective(
+        uint32_t mask, uint32_t preMask, uint64_t rowBase, LocalTensor<float>& weights)
     {
         auto accum = ub_[kRedAccumUb].ReinterpretCast<float>();
         auto* sum = reinterpret_cast<__ubuf__ float*>(accum.GetPhyAddr());
@@ -1496,6 +1670,7 @@ private:
         while (mask) {
             const uint32_t a = __builtin_ctz(mask);
             mask &= mask - 1U;
+            const float wa = (preMask & (1U << a)) ? 1.0f : weights.GetValue(a);
             const uint32_t al = queue_.Acquire();
             auto inA = ub_[kRedInputsUb + al * kRowBytes].ReinterpretCast<uint16_t>();
             DataCopy(inA, Gm<uint16_t>(rowBase + uint64_t(a) * kRowBytes, true), kHidden);
@@ -1503,9 +1678,9 @@ private:
             if (!mask) {
                 queue_.WaitLoaded(al);
                 if (!hasAccum) {
-                    UnweightedInit(sum, reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()));
+                    ScaleToAccum(sum, reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()), wa);
                 } else {
-                    UnweightedAdd(sum, reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()));
+                    WeightedAdd(sum, reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()), wa);
                 }
                 PipeBarrier<PIPE_V>();
                 queue_.Release(al);
@@ -1513,6 +1688,7 @@ private:
             }
             const uint32_t b = __builtin_ctz(mask);
             mask &= mask - 1U;
+            const float wb = (preMask & (1U << b)) ? 1.0f : weights.GetValue(b);
             const uint32_t bl = queue_.Acquire();
             auto inB = ub_[kRedInputsUb + bl * kRowBytes].ReinterpretCast<uint16_t>();
             DataCopy(inB, Gm<uint16_t>(rowBase + uint64_t(b) * kRowBytes, true), kHidden);
@@ -1520,14 +1696,16 @@ private:
             queue_.WaitLoaded(al);
             queue_.WaitLoaded(bl);
             if (!hasAccum) {
-                UnweightedInitTwo(sum,
-                                  reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
-                                  reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inB.GetPhyAddr()));
+                WeightedAddTwoToAccum(sum,
+                                      reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
+                                      reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inB.GetPhyAddr()),
+                                      wa, wb);
                 hasAccum = true;
             } else {
-                UnweightedAddTwo(sum,
-                                 reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
-                                 reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inB.GetPhyAddr()));
+                Pair8Reduce::AddTwo(sum,
+                                    reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inA.GetPhyAddr()),
+                                    reinterpret_cast<__ubuf__ Pair8Reduce::Element*>(inB.GetPhyAddr()),
+                                    wa, wb);
             }
             PipeBarrier<PIPE_V>();
             queue_.Release(al);
@@ -1539,16 +1717,17 @@ private:
     {
         auto inputs = ub_[offset].ReinterpretCast<uint16_t>();
         for (uint32_t pending = directMask; pending; pending &= pending - 1U) {
-            const uint32_t s = __builtin_ctz(pending);
-            DataCopy(inputs[s * kHidden], Gm<uint16_t>(base_ + DirectOff(bank_, tok, s)), kHidden);
+            const uint32_t k = __builtin_ctz(pending);
+            DataCopy(inputs[k * kHidden], Gm<uint16_t>(base_ + DirectOff(bank_, tok, k)), kHidden);
         }
         if (needPartial) {
             DataCopy(inputs[kSlots * kHidden], Gm<uint16_t>(base_ + RetOff(bank_, tok)), kHidden);
         }
     }
 
-    __aicore__ inline void FinishFinalUnweighted(
-        uint32_t tok, uint32_t directMask, bool needPartial, uint32_t offset, GlobalTensor<uint16_t>& outputGm)
+    __aicore__ inline void FinishFinalSelective(
+        uint32_t tok, uint32_t directMask, uint32_t preMask, bool needPartial, uint32_t offset,
+        LocalTensor<float> weights, GlobalTensor<uint16_t>& outputGm)
     {
         auto accum = ub_[kRedAccumUb].ReinterpretCast<float>();
         auto outEl = ub_[kRedOutUb].ReinterpretCast<Pair8Reduce::Element>();
@@ -1558,31 +1737,33 @@ private:
         while (directMask) {
             const uint32_t a = __builtin_ctz(directMask);
             directMask &= directMask - 1U;
+            const float wa = (preMask & (1U << a)) ? 1.0f : weights.GetValue(a);
             if (directMask) {
                 const uint32_t b = __builtin_ctz(directMask);
                 directMask &= directMask - 1U;
+                const float wb = (preMask & (1U << b)) ? 1.0f : weights.GetValue(b);
                 if (!hasAccum) {
-                    UnweightedInitTwo(sum, rows + a * kHidden, rows + b * kHidden);
+                    WeightedAddTwoToAccum(sum, rows + a * kHidden, rows + b * kHidden, wa, wb);
                     hasAccum = true;
                 } else {
-                    UnweightedAddTwo(sum, rows + a * kHidden, rows + b * kHidden);
+                    Pair8Reduce::AddTwo(sum, rows + a * kHidden, rows + b * kHidden, wa, wb);
                 }
             } else {
                 if (!hasAccum) {
-                    UnweightedInit(sum, rows + a * kHidden);
+                    ScaleToAccum(sum, rows + a * kHidden, wa);
                     hasAccum = true;
                 } else {
-                    UnweightedAdd(sum, rows + a * kHidden);
+                    WeightedAdd(sum, rows + a * kHidden, wa);
                 }
             }
             PipeBarrier<PIPE_V>();
         }
         if (needPartial) {
             if (!hasAccum) {
-                UnweightedInit(sum, rows + kSlots * kHidden);
+                ScaleToAccum(sum, rows + kSlots * kHidden, 1.0f);
                 hasAccum = true;
             } else {
-                UnweightedAdd(sum, rows + kSlots * kHidden);
+                WeightedAdd(sum, rows + kSlots * kHidden, 1.0f);
             }
             PipeBarrier<PIPE_V>();
         }
@@ -1594,15 +1775,6 @@ private:
         Fence<HardEvent::V_MTE3>(EVENT_ID6);
         DataCopy(outputGm[uint64_t(tok) * kRowHidden + column_], outEl.ReinterpretCast<uint16_t>(), ValidWidth());
         Fence<HardEvent::MTE3_S>(EVENT_ID6);
-    }
-
-    __aicore__ inline uint32_t ExtractPresentMask(const LocalTensor<uint64_t>& bmBuf, uint32_t t) const
-    {
-        uint32_t mask = 0U;
-        for (uint32_t s = 0U; s < 8U; ++s) {
-            mask |= uint32_t((bmBuf.GetValue(s) >> t) & 1ULL) << s;
-        }
-        return mask;
     }
 
     __aicore__ inline void RunReducer(
@@ -1709,33 +1881,39 @@ private:
 
         auto accum = ub_[kRedAccumUb].ReinterpretCast<float>();
         auto outEl = ub_[kRedOutUb].ReinterpretCast<Pair8Reduce::Element>();
-        auto bmBuf = ub_[kRedBitmapsUb].ReinterpretCast<uint64_t>();
+        auto mergeMeta = ub_[kRedMergeMetaUb].ReinterpretCast<uint64_t>();
+        auto* dropArr = reinterpret_cast<__ubuf__ const uint8_t*>(ub_[kRedMergeMetaUb].GetPhyAddr());
+        auto* preArr = dropArr + kWaveTokens;
         auto localPlans = ub_[kLocalPlanUb].ReinterpretCast<int32_t>();
-        // Publish the routing directory first. Read only local plan records needed
-        // for needPartial (remote half non-empty mask).
+        auto peerPlans = ub_[kPeerPlanUb].ReinterpretCast<int32_t>();
         static_assert(Pair8Layout::compactTokenLimit >= kReducers);
         constexpr uint16_t blocks = kPlanBytes / kLine;
         constexpr uint16_t gap = (kReducers - 1U) * blocks;
         const uint16_t ownCount = uint16_t((ownBs_ + kReducers - 1U - r) / kReducers);
+        const uint16_t peerCount = uint16_t((peerBs_ + kReducers - 1U - r) / kReducers);
         Fence<HardEvent::S_MTE2>(EVENT_ID6);
         DataCopy(localPlans, plansGm[r * kPlanWords], DataCopyParams{ownCount, blocks, gap, 0U});
+        DataCopy(peerPlans, plansGm[(planPitch_ + r) * kPlanWords], DataCopyParams{peerCount, blocks, gap, 0U});
         Fence<HardEvent::MTE2_S>(EVENT_ID6);
         uint32_t partialW = 0U, finalW = 0U;
         bool consumerSignaled = false;
 
         while (partialW < waves_ || finalW < waves_) {
             if (partialW < waves_) {
-                const uint64_t readyBase = base_ + WaveRelayReadyOff(bank_, partialW, rep);
-                ReadGm(m, readyBase + 64ULL, kLine, true);
+                ReadGm(m, base_ + WaveRelayReadyOff(bank_, partialW, rep), kLine, true);
                 if (m.GetValue(0U) >= epoch_) {
-                    ReadGm(bmBuf, readyBase, 64U, true);
+                    ReadGm(mergeMeta, base_ + WaveMergedMetaOff(bank_, 0U, partialW), kWaveMetaBytes, true);
                     for (uint32_t sub = 0; sub < (kWaveTokens / kReducers); ++sub) {
                         const uint32_t t = sub * kReducers + r;
                         const uint32_t tok = partialW * kWaveTokens + t;
                         if (tok < peerBs_) {
-                            const uint32_t presentMask = ExtractPresentMask(bmBuf, t);
-                            if (presentMask != 0U) {
-                                ReduceMaskUnweighted(presentMask, base_ + RelayOff(bank_, tok, 0U));
+                            auto planBuf = peerPlans[(tok / kReducers) * kPlanWords];
+                            auto weights = planBuf[8U].ReinterpretCast<float>();
+                            const uint32_t rawMask = planBuf.ReinterpretCast<uint32_t>().GetValue(0U) >> 8U;
+                            const uint32_t activeMask = rawMask & ~uint32_t(dropArr[t]);
+                            if (activeMask != 0U) {
+                                ReduceMaskSelective(activeMask, uint32_t(preArr[t]),
+                                                    base_ + RelayOff(bank_, tok, 0U), weights);
                                 Cast(outEl, accum, RoundMode::CAST_RINT, kHidden);
                                 Fence<HardEvent::V_MTE3>(EVENT_ID6);
                                 DataCopy(Gm<uint16_t>(base_ + StageOff(bank_, tok), true), outEl.ReinterpretCast<uint16_t>(), kHidden);
@@ -1745,16 +1923,13 @@ private:
                     }
                     WriteMarker(m, base_ + PartialDoneOff(bank_, r, partialW), epoch_);
                     ++partialW;
-                    // Unblock the peer's return first. A miss on the next
-                    // ordered wave falls through to local final reduction.
                     continue;
                 }
             }
             if (finalW < waves_) {
-                const uint64_t readyBase = base_ + WaveFinalReadyOff(bank_, finalW, rep);
-                ReadGm(m, readyBase + 64ULL, kLine, true);
+                ReadGm(m, base_ + WaveFinalReadyOff(bank_, finalW, rep), kLine, true);
                 if (m.GetValue(0U) >= epoch_) {
-                    ReadGm(bmBuf, readyBase, 64U, true);
+                    ReadGm(mergeMeta, base_ + WaveMergedMetaOff(bank_, 1U, finalW), kWaveMetaBytes, true);
                     for (uint32_t sub = 0; sub < kWaveTokens / kReducers; sub += kFinalBanks) {
                         const uint32_t t0 = sub * kReducers + r;
                         const uint32_t tok = finalW * kWaveTokens + t0;
@@ -1762,16 +1937,20 @@ private:
                         const uint32_t next = tok + kReducers;
                         const bool paired = kFinalBanks == 2U && next < ownBs_;
                         auto planBuf = localPlans[(tok / kReducers) * kPlanWords];
-                        const bool needPartial0 = (planBuf.ReinterpretCast<uint32_t>().GetValue(0U) >> 8U) != 0U;
-                        const bool needPartial1 = paired && ((planBuf.ReinterpretCast<uint32_t>().GetValue(kPlanWords) >> 8U) != 0U);
-                        const uint32_t directMask0 = ExtractPresentMask(bmBuf, t0);
-                        const uint32_t directMask1 = paired ? ExtractPresentMask(bmBuf, t0 + kReducers) : 0U;
+                        auto weights = planBuf[8U].ReinterpretCast<float>();
+                        const uint32_t masks = planBuf.ReinterpretCast<uint32_t>().GetValue(0U);
+                        const uint32_t masks1 = paired ? planBuf.ReinterpretCast<uint32_t>().GetValue(kPlanWords) : 0U;
+                        const uint32_t activeDirect0 = (masks & 255U) & ~uint32_t(dropArr[t0]);
+                        const uint32_t preMask0 = uint32_t(preArr[t0]);
+                        const bool needPartial0 = (masks >> 8U) != 0U;
+                        const uint32_t t1 = t0 + kReducers;
+                        const uint32_t activeDirect1 = paired ? ((masks1 & 255U) & ~uint32_t(dropArr[t1])) : 0U;
+                        const uint32_t preMask1 = paired ? uint32_t(preArr[t1]) : 0U;
+                        const bool needPartial1 = paired && ((masks1 >> 8U) != 0U);
                         Fence<HardEvent::V_MTE2>(EVENT_ID6);
-                        IssueFinalInputs(tok, directMask0, needPartial0, kFinalInputsUb);
-                        // The first event covers only token 0. Token 1 may still
-                        // be loading while the vector pipe consumes token 0.
+                        IssueFinalInputs(tok, activeDirect0, needPartial0, kFinalInputsUb);
                         SetFlag<HardEvent::MTE2_V>(EVENT_ID6);
-                        if (paired) IssueFinalInputs(next, directMask1, needPartial1, kFinalInputsUb + kFinalBankBytes);
+                        if (paired) IssueFinalInputs(next, activeDirect1, needPartial1, kFinalInputsUb + kFinalBankBytes);
                         const bool isLastSub = (sub + kFinalBanks >= kWaveTokens / kReducers) ||
                                                (tok + kFinalBanks * kReducers >= ownBs_);
                         if (partialW == waves_ && finalW + 1U == waves_ && isLastSub) {
@@ -1783,10 +1962,12 @@ private:
                             consumerSignaled = true;
                         }
                         WaitFlag<HardEvent::MTE2_V>(EVENT_ID6);
-                        FinishFinalUnweighted(tok, directMask0, needPartial0, kFinalInputsUb, outputGm);
+                        FinishFinalSelective(tok, activeDirect0, preMask0, needPartial0, kFinalInputsUb, weights, outputGm);
                         if (paired) {
                             Fence<HardEvent::MTE2_V>(EVENT_ID6);
-                            FinishFinalUnweighted(next, directMask1, needPartial1, kFinalInputsUb + kFinalBankBytes, outputGm);
+                            FinishFinalSelective(next, activeDirect1, preMask1, needPartial1,
+                                                 kFinalInputsUb + kFinalBankBytes,
+                                                 planBuf[kPlanWords + 8U].ReinterpretCast<float>(), outputGm);
                         }
                     }
                     ++finalW;
