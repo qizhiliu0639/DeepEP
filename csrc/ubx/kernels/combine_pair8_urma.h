@@ -139,6 +139,26 @@ __aicore__ inline void ReadGm(LocalTensor<T> dst, uint64_t src, uint32_t bytes, 
     Fence<HardEvent::MTE2_S>(EVENT_ID6);
 }
 
+__aicore__ inline uint64_t ReadMarker(uint64_t addr)
+{
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+    return AscendC::ReadGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(addr));
+#else
+    (void)addr;
+    return 0ULL;
+#endif
+}
+
+__aicore__ inline void WriteMarkerScalar(uint64_t dst, uint64_t value)
+{
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+    AscendC::WriteGmBypassDCache(reinterpret_cast<__gm__ uint64_t*>(dst), value);
+#else
+    (void)dst;
+    (void)value;
+#endif
+}
+
 __aicore__ inline void WriteMarker(LocalTensor<uint64_t> scratch, uint64_t dst, uint64_t epoch)
 {
     for (uint32_t i = 0; i < 4U; ++i) scratch.SetValue(i, epoch);
@@ -522,8 +542,10 @@ private:
         ++epoch_;
         if (!epoch_) { Trap(); return; }
         bank_ = uint32_t(epoch_ & 1ULL);
-        WriteMarker(m, base_ + EpochOff(core_), epoch_);
-        WriteMarker(m, base_ + EpochSrcOff(core_), epoch_);
+        WriteMarkerScalar(base_ + EpochOff(core_), epoch_);
+        if (core_ <= 7U) {
+            WriteMarker(m, base_ + EpochSrcOff(core_), epoch_);
+        }
 
         if (core_ >= 42U) {
             RunStage0Stager(expert);
@@ -639,27 +661,15 @@ private:
     {
         if (epoch_ <= 2ULL) return;
         const uint64_t need = epoch_ - 2ULL;
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
         const uint64_t addr = base_ + CreditOff(peer, bank_);
-        do {
-            ReadGm(m, addr, kLine, true);
-        } while (m.GetValue(0U) < need);
+        while (ReadMarker(addr) < need) {}
     }
 
     __aicore__ inline void WaitAllConsumerDone()
     {
-        auto st = ub_[kStatusUb].ReinterpretCast<uint64_t>();
-        const uint64_t addr = base_ + ConsumerDoneOff(bank_, 0U);
-        while (true) {
-            ReadGm(st, addr, kCores * kLine, true);
-            bool ok = true;
-            for (uint32_t c = 1U; c < kCores; ++c) {
-                if (st.GetValue(c * (kLine / sizeof(uint64_t))) < epoch_) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) return;
+        for (uint32_t c = 1U; c < kCores; ++c) {
+            const uint64_t addr = base_ + ConsumerDoneOff(bank_, c);
+            while (ReadMarker(addr) < epoch_) {}
         }
     }
 
@@ -832,7 +842,7 @@ private:
     }
 
     __aicore__ inline void StageWave0Streaming(
-        GlobalTensor<uint16_t>& expertGm, uint32_t cur, uint32_t end, uint32_t senderCore, LocalTensor<uint64_t>& m)
+        GlobalTensor<uint16_t>& expertGm, uint32_t cur, uint32_t end, uint32_t senderCore)
     {
         auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
         const uint64_t progAddr = base_ + StageW0ProgOff(bank_, senderCore);
@@ -854,7 +864,7 @@ private:
             DataCopy(Gm<uint16_t>(base_ + ExpertStageOff(bank_, senderCore, c), true), buf, kHidden);
         }
         Fence<HardEvent::MTE3_S>(EVENT_ID6);
-        WriteMarker(m, progAddr, epTag | uint64_t(chunk));
+        WriteMarkerScalar(progAddr, epTag | uint64_t(chunk));
         // Remaining rows of Wave 0: full ping-pong pipelined staging.
         if (cur < end) {
             StageBucketPipelined(expertGm, cur, end, senderCore, chunk);
@@ -947,8 +957,7 @@ private:
             const uint32_t peer = PeerForSender(senderCore);
             WaitCredit(peer);
             CopyDirectWaves<true>(expertAddr, peer, PeerUrmaBase(peer), 0U, 1U);
-            auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
-            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+            WriteMarkerScalar(base_ + ConsumerDoneOff(bank_, core_), epoch_);
             return;
         }
         const uint32_t myPeer = PeerForSender(senderCore);
@@ -959,7 +968,6 @@ private:
         WaitScanDoneAndReadCounts();
         const uint32_t relayTotal = SumOwnerCount(relayOwner);
         const uint32_t directTotal = meshDirect ? 0U : SumOwnerCount(directOwner);
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
         if (relayTotal + directTotal <= kStageRingRows) {
             uint16_t head[2U * kMaxWaves];
             uint16_t count[2U * kMaxWaves];
@@ -974,16 +982,16 @@ private:
                 const uint32_t b = 2U * w + myPhase;
                 if (myPhase == 0U && w == 0U) {
                     if (count[b] != 0U) {
-                        StageWave0Streaming(expertGm, head[b], head[b] + count[b], senderCore, m);
+                        StageWave0Streaming(expertGm, head[b], head[b] + count[b], senderCore);
                         slot += count[b];
                     }
-                    WriteMarker(m, base_ + StageW0ProgOff(bank_, senderCore), (epoch_ << 16U) | uint64_t(count[b]));
+                    WriteMarkerScalar(base_ + StageW0ProgOff(bank_, senderCore), (epoch_ << 16U) | uint64_t(count[b]));
                 } else {
                     if (count[b] != 0U) {
                         StageBucketPipelined(expertGm, head[b], head[b] + count[b], senderCore, slot);
                         slot += count[b];
                     }
-                    WriteMarker(m, base_ + StageReadyOff(bank_, senderCore, b), epoch_);
+                    WriteMarkerScalar(base_ + StageReadyOff(bank_, senderCore, b), epoch_);
                 }
             }
         }
@@ -991,7 +999,7 @@ private:
         if (core_ == 42U) {
             CopyDirectWaves<false>(expertAddr, rank_, base_, 1U, 2U);
         }
-        WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+        WriteMarkerScalar(base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
     __aicore__ inline void RunStage0Sender(GM_ADDR expertAddr)
@@ -1016,7 +1024,6 @@ private:
         expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
 
         if (isLocal) {
-            auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
             // Core 42 handles odd self DIRECT waves. Each remote peer has exactly one payload/marker writer.
             constexpr uint32_t phases = 2U;
             for (uint32_t phase = 0; phase < phases; ++phase) {
@@ -1066,10 +1073,10 @@ private:
                     }
                     Fence<HardEvent::MTE3_S>(EVENT_ID6);
                     const uint64_t wOff = (phase == 0U) ? WaveRelayOff(bank_, rank_, w) : WaveDirectOff(bank_, rank_, w);
-                    WriteMarker(m, base_ + wOff, epoch_);
+                    WriteMarkerScalar(base_ + wOff, epoch_);
                 }
             }
-            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+            WriteMarkerScalar(base_ + ConsumerDoneOff(bank_, core_), epoch_);
             return;
         }
 
@@ -1077,7 +1084,6 @@ private:
         WaitCredit(myPeer);
         UrmaBatch batch;
         batch.Init(base_, rank_, core_, qp, ub_[kWqeScratchUb]);
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
 
         if (total <= kStageRingRows) {
             uint32_t slot = 0U;
@@ -1095,8 +1101,7 @@ private:
                 while (sent < w0Count) {
                     uint64_t v = 0ULL;
                     do {
-                        ReadGm(m, progAddr, kLine, true);
-                        v = m.GetValue(0U);
+                        v = ReadMarker(progAddr);
                     } while (v < epTag || uint32_t(v & 0xFFFFU) <= sent);
                     const uint32_t avail = uint32_t(v & 0xFFFFU);
                     while (sent < avail && sent < w0Count) {
@@ -1115,9 +1120,7 @@ private:
             for (uint32_t w = 1U; w < waves_; ++w) {
                 const uint32_t b = 2U * w;
                 const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
-                do {
-                    ReadGm(m, rAddr, kLine, true);
-                } while (m.GetValue(0U) < epoch_);
+                while (ReadMarker(rAddr) < epoch_) {}
                 for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur, ++slot) {
                     const uint32_t packed = mp[cur];
                     const uint32_t tok = (packed >> 3U) & 511U;
@@ -1133,9 +1136,7 @@ private:
                 for (uint32_t w = 0; w < waves_; ++w) {
                     const uint32_t b = 2U * w + 1U;
                     const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
-                    do {
-                        ReadGm(m, rAddr, kLine, true);
-                    } while (m.GetValue(0U) < epoch_);
+                    while (ReadMarker(rAddr) < epoch_) {}
                     for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur, ++slot) {
                         const uint32_t packed = mp[cur];
                         const uint32_t tok = (packed >> 3U) & 511U;
@@ -1196,7 +1197,7 @@ private:
         }
         batch.QuietAll();
         if (core_ != 0U) {
-            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+            WriteMarkerScalar(base_ + ConsumerDoneOff(bank_, core_), epoch_);
         }
     }
 
@@ -1212,7 +1213,6 @@ private:
         GlobalTensor<int32_t> plansGm;
         plansGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planAddr));
         auto planBuf = ub_[kStage1PlanUb].ReinterpretCast<uint32_t>();
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
 
         for (uint32_t w = 0; w < waves_; ++w) {
             const uint32_t t0 = w * kWaveTokens;
@@ -1224,87 +1224,76 @@ private:
                 active = returns.Prepare(planBuf, n, base_ + StageOff(bank_, t0), RetOff(bank_, t0));
             }
             const uint64_t readyAddr = base_ + PartialWaveReadyOff(bank_, w);
-            do {
-                ReadGm(m, readyAddr, kLine, true);
-            } while (m.GetValue(0U) < epoch_);
+            while (ReadMarker(readyAddr) < epoch_) {}
 
             returns.Submit(active);
             // Even an empty wave needs one strongly ordered notification.
             batch.PublishWave(partner, WaveStage1Off(bank_, w));
         }
         batch.QuietAll();
-        WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+        WriteMarkerScalar(base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
-    __aicore__ inline void PublishReplicas(uint64_t baseOff, LocalTensor<uint64_t>& epMark)
+    __aicore__ inline void PublishReplicas(uint64_t baseOff)
     {
         for (uint32_t rep = 0; rep < kReadyReplicas; ++rep) {
-            DataCopy(Gm<uint64_t>(base_ + baseOff + rep * kReplicaStride, true), epMark, 4U);
+            WriteMarkerScalar(base_ + baseOff + rep * kReplicaStride, epoch_);
         }
     }
 
-    // Only the second of the two monotone ready cursors publishes this
-    // wave. Keep the original per-replica 32-byte writes and epoch protocol.
-    __aicore__ inline void PublishFinal(uint32_t w, LocalTensor<uint64_t>& epMark)
+    __aicore__ inline void PublishFinal(uint32_t w)
     {
-        PublishReplicas(WaveFinalReadyOff(bank_, w, 0U), epMark);
+        PublishReplicas(WaveFinalReadyOff(bank_, w, 0U));
     }
 
     __aicore__ inline void RunCoordinator()
     {
-        auto epMark = ub_[kEpochMarkerUb].ReinterpretCast<uint64_t>();
-        for (uint32_t i = 0; i < 4U; ++i) epMark.SetValue(i, epoch_);
-        Fence<HardEvent::S_MTE3>(EVENT_ID6);
-
-        auto st = ub_[kStatusUb].ReinterpretCast<uint64_t>();
         const uint32_t halfBase = rank_ & ~7U;
         uint32_t relayW = 0U, directW = 0U, stage1W = 0U, partialW = 0U;
+        uint32_t relayIdx = 0U, directIdx = 0U, partialIdx = 0U;
 
         while (relayW < waves_ || directW < waves_ || stage1W < waves_ || partialW < waves_) {
             if (relayW < waves_) {
-                ReadGm(st, base_ + WaveRelayOff(bank_, halfBase, relayW), 8U * kLine, true);
-                bool ok = true;
-                for (uint32_t i = 0; i < 8U; ++i) {
-                    if (st.GetValue(i * (kLine / sizeof(uint64_t))) < epoch_) { ok = false; break; }
+                while (relayIdx < 8U &&
+                       ReadMarker(base_ + WaveRelayOff(bank_, halfBase + relayIdx, relayW)) >= epoch_) {
+                    ++relayIdx;
                 }
-                if (ok) {
-                    PublishReplicas(WaveRelayReadyOff(bank_, relayW, 0U), epMark);
+                if (relayIdx == 8U) {
+                    PublishReplicas(WaveRelayReadyOff(bank_, relayW, 0U));
                     ++relayW;
+                    relayIdx = 0U;
                 }
             }
             if (directW < waves_) {
-                ReadGm(st, base_ + WaveDirectOff(bank_, halfBase, directW), 8U * kLine, true);
-                bool ok = true;
-                for (uint32_t i = 0; i < 8U; ++i) {
-                    if (st.GetValue(i * (kLine / sizeof(uint64_t))) < epoch_) { ok = false; break; }
+                while (directIdx < 8U &&
+                       ReadMarker(base_ + WaveDirectOff(bank_, halfBase + directIdx, directW)) >= epoch_) {
+                    ++directIdx;
                 }
-                if (ok) {
-                    if (directW < stage1W) PublishFinal(directW, epMark);
+                if (directIdx == 8U) {
+                    if (directW < stage1W) PublishFinal(directW);
                     ++directW;
+                    directIdx = 0U;
                 }
             }
             if (stage1W < waves_) {
-                ReadGm(st, base_ + WaveStage1Off(bank_, stage1W), kLine, true);
-                if (st.GetValue(0U) >= epoch_) {
-                    if (stage1W < directW) PublishFinal(stage1W, epMark);
+                if (ReadMarker(base_ + WaveStage1Off(bank_, stage1W)) >= epoch_) {
+                    if (stage1W < directW) PublishFinal(stage1W);
                     ++stage1W;
                 }
             }
             if (partialW < waves_) {
-                ReadGm(st, base_ + PartialDoneOff(bank_, 0U, partialW), kReducers * kLine, true);
-                bool ok = true;
-                for (uint32_t r = 0; r < kReducers; ++r) {
-                    if (st.GetValue(r * (kLine / sizeof(uint64_t))) < epoch_) { ok = false; break; }
+                while (partialIdx < kReducers &&
+                       ReadMarker(base_ + PartialDoneOff(bank_, partialIdx, partialW)) >= epoch_) {
+                    ++partialIdx;
                 }
-                if (ok) {
-                    DataCopy(Gm<uint64_t>(base_ + PartialWaveReadyOff(bank_, partialW), true), epMark, 4U);
+                if (partialIdx == kReducers) {
+                    WriteMarkerScalar(base_ + PartialWaveReadyOff(bank_, partialW), epoch_);
                     ++partialW;
+                    partialIdx = 0U;
                 }
             }
         }
-        Fence<HardEvent::MTE3_S>(EVENT_ID6);
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
-        WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+        WriteMarkerScalar(base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
     __aicore__ inline void ReduceMask(uint32_t mask, uint64_t rowBase, LocalTensor<float>& weights)
@@ -1396,7 +1385,6 @@ private:
     {
         const uint32_t r = core_ - 10U;
         const uint32_t rep = core_ & (kReadyReplicas - 1U);
-        auto m = ub_[kRedMarkerUb].ReinterpretCast<uint64_t>();
 
         // Phase 0 (t=0): all 32 reducers partition destinations[0..rows) into 16 owner buckets in parallel.
         {
@@ -1513,8 +1501,7 @@ private:
 
         while (partialW < waves_ || finalW < waves_) {
             if (partialW < waves_) {
-                ReadGm(m, base_ + WaveRelayReadyOff(bank_, partialW, rep), kLine, true);
-                if (m.GetValue(0U) >= epoch_) {
+                if (ReadMarker(base_ + WaveRelayReadyOff(bank_, partialW, rep)) >= epoch_) {
                     for (uint32_t sub = 0; sub < (kWaveTokens / kReducers); ++sub) {
                         const uint32_t tok = partialW * kWaveTokens + sub * kReducers + r;
                         if (tok < peerBs_) {
@@ -1532,7 +1519,7 @@ private:
                             }
                         }
                     }
-                    WriteMarker(m, base_ + PartialDoneOff(bank_, r, partialW), epoch_);
+                    WriteMarkerScalar(base_ + PartialDoneOff(bank_, r, partialW), epoch_);
                     ++partialW;
                     // Unblock the peer's return first. A miss on the next
                     // ordered wave falls through to local final reduction.
@@ -1540,8 +1527,7 @@ private:
                 }
             }
             if (finalW < waves_) {
-                ReadGm(m, base_ + WaveFinalReadyOff(bank_, finalW, rep), kLine, true);
-                if (m.GetValue(0U) >= epoch_) {
+                if (ReadMarker(base_ + WaveFinalReadyOff(bank_, finalW, rep)) >= epoch_) {
                     for (uint32_t sub = 0; sub < kWaveTokens / kReducers; sub += kFinalBanks) {
                         const uint32_t tok = finalW * kWaveTokens + sub * kReducers + r;
                         if (tok >= ownBs_) break;
@@ -1574,7 +1560,8 @@ private:
             }
         }
         queue_.Drain();
-        WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
+        WriteMarkerScalar(base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
     const __gm__ UbxDispatch::CommArgs* args_ = nullptr;
