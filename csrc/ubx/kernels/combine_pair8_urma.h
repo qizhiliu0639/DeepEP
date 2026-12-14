@@ -362,7 +362,8 @@ class Kernel {
     static constexpr uint32_t kQ3PlanUb = kPeerPlanUb + kPlanSliceBytes;    // q=3 (rank ^ 12)
     static constexpr uint32_t kRedScanOutUb = 45568U;           // 16 * 32 * 4 = 2048 B
     static constexpr uint32_t kRedScanCntUb = kRedScanOutUb + kRanks * kScanCompactStride * 4U; // 64 B
-    static constexpr uint32_t kPartitionUb = kRedScanCntUb + 64U;
+    static constexpr uint32_t kRedChunkCntUb = kRedScanCntUb + 64U; // 64 B
+    static constexpr uint32_t kPartitionUb = kRedChunkCntUb + 64U;
     static_assert(kRedOutUb + kRowBytes <= kRedMarkerUb);
     static_assert(kQ3PlanUb + kPlanSliceBytes <= kRedScanOutUb);
     static_assert(kPartitionUb + kRanks * kScanChunkRows * 4U <= kUbBytes);
@@ -1099,7 +1100,28 @@ private:
                 auto dstTile = ub_[kRedAccumUb].ReinterpretCast<int32_t>();
                 auto* outPtr = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kRedScanOutUb].GetPhyAddr());
                 auto* partPtr = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kPartitionUb].GetPhyAddr());
-                auto* chunkCnt = reinterpret_cast<__ubuf__ uint16_t*>(ub_[kRedScanCntUb + 64U].GetPhyAddr());
+                auto* chunkCnt = reinterpret_cast<__ubuf__ uint16_t*>(ub_[kRedChunkCntUb].GetPhyAddr());
+                const uint32_t n = end - beg;
+                if (n <= kScanChunkRows) {
+                    const uint32_t words = (n * 3U + 7U) & ~7U;
+                    Fence<HardEvent::S_MTE2>(EVENT_ID6);
+                    DataCopy(dstTile, destGm[beg * 3U], words);
+                    Fence<HardEvent::MTE2_V>(EVENT_ID6);
+                    asc_vf_call<PartitionChunk>(dim3(32),
+                        reinterpret_cast<__ubuf__ const int32_t*>(dstTile.GetPhyAddr()),
+                        beg, n, partPtr, cntPtr);
+                    Fence<HardEvent::V_S>(EVENT_ID6);
+                    Fence<HardEvent::S_MTE3>(EVENT_ID6);
+                    for (uint32_t o = 0U; o < kRanks; ++o) {
+                        const uint32_t c = cntPtr[o];
+                        if (c == 0U) continue;
+                        const uint64_t dst = c <= kScanCompactStride ? ScanCompactOff(bank_, o, r)
+                                                                     : ScanDataOff(bank_, o, r);
+                        auto slice = ub_[kPartitionUb + o * kScanChunkRows * 4U].ReinterpretCast<uint32_t>();
+                        DataCopy(Gm<uint32_t>(base_ + dst, true), slice, (c + 7U) & ~7U);
+                    }
+                    Fence<HardEvent::MTE3_S>(EVENT_ID6);
+                } else {
                 uint32_t flushed[kRanks]{};
                 uint32_t localCnt[kRanks]{};
 
@@ -1159,6 +1181,7 @@ private:
                     }
                 }
                 Fence<HardEvent::MTE3_S>(EVENT_ID6);
+                }
             }
             meta64[4U] = epoch_;
             Fence<HardEvent::S_MTE3>(EVENT_ID6);
