@@ -1237,6 +1237,73 @@ private:
         batch.PublishWave(myPeer, doneOff);
     }
 
+    __aicore__ inline void CollectFmExtraBuckets(
+        uint32_t off2, uint32_t q3Owner, uint16_t* head3, uint16_t* count3,
+        uint32_t directOwner, uint16_t* head0, uint16_t* count0, bool& extraCollected)
+    {
+        uint32_t off3 = off2;
+        if (offloadWaves_ > 0U) {
+            off3 = CollectOwnerBuckets(q3Owner, head3, count3, off2);
+        }
+        CollectOwnerBuckets(directOwner, head0, count0, off3);
+        extraCollected = true;
+    }
+
+    __aicore__ inline void SendInlineWave(
+        GlobalTensor<uint16_t>& expertGm, UrmaBatch& batch, uint32_t myPeer, uint32_t& ringSlot,
+        uint32_t cur, uint32_t end, uint32_t kind, uint32_t w, bool trackMask)
+    {
+        auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
+        auto mask64 = ub_[kWaveMaskUb].ReinterpretCast<uint64_t>();
+        auto* maskBytes = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kWaveMaskUb].GetPhyAddr());
+        if (trackMask) for (uint32_t i = 0U; i < 8U; ++i) mask64.SetValue(i, 0ULL);
+        while (cur < end) {
+            if (ringSlot + 4U > kStageRingRows) {
+                batch.QuietAll();
+                ringSlot = 0U;
+            }
+            uint32_t expRows[4];
+            uint64_t dstOffs[4];
+            uint64_t srcAddrs[4];
+            uint32_t chunk = 0U;
+            while (cur < end && chunk < 4U) {
+                const uint32_t packed = mp[cur++];
+                expRows[chunk] = packed >> 12U;
+                const uint32_t tok = (packed >> 3U) & 511U;
+                const uint32_t k = packed & 7U;
+                if (trackMask) maskBytes[tok & 63U] |= uint8_t(1U << k);
+                dstOffs[chunk] = (kind == 0U) ? RelayOff(bank_, tok, k)
+                                              : ((kind == 1U) ? RelayQ3Off(bank_, tok, k)
+                                                              : DirectOff(bank_, tok, k));
+                srcAddrs[chunk] = base_ + ExpertStageOff(bank_, core_, ringSlot + chunk);
+                ++chunk;
+            }
+            for (uint32_t c = 0; c < chunk; ++c) {
+                auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
+                ReadExpert(buf, expertGm, expRows[c]);
+            }
+            Fence<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            for (uint32_t c = 0; c < chunk; ++c) {
+                auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
+                DataCopy(Gm<uint16_t>(srcAddrs[c], true), buf, kHidden);
+            }
+            Fence<HardEvent::MTE3_S>(EVENT_ID6);
+            for (uint32_t c = 0; c < chunk; ++c) {
+                batch.EnqueuePut(myPeer, dstOffs[c], srcAddrs[c], kRowBytes);
+            }
+            ringSlot += chunk;
+            Fence<HardEvent::S_MTE2>(EVENT_ID6);
+        }
+        const uint64_t doneOff = (kind == 0U) ? WaveRelayOff(bank_, rank_, w)
+                                              : ((kind == 1U) ? WaveRelayQ3Off(bank_, rank_ & 3U, w)
+                                                              : WaveDirectOff(bank_, rank_, w));
+        if (trackMask) {
+            FlushSlotMaskAndPublish(batch, myPeer, kind == 1U ? 1U : 0U, w, doneOff);
+        } else {
+            batch.PublishWave(myPeer, doneOff);
+        }
+    }
+
     __aicore__ inline void RunStage0Sender(GM_ADDR expertAddr)
     {
         const bool isLocal = (core_ == 9U);
@@ -1295,14 +1362,6 @@ private:
                 uint16_t head0[kMaxWaves], count0[kMaxWaves];
                 const uint32_t off2 = CollectOwnerBuckets(relayOwner, head2, count2, 0U);
                 bool extraCollected = false;
-                auto collectExtra = [&]() {
-                    uint32_t off3 = off2;
-                    if (offloadWaves_ > 0U) {
-                        off3 = CollectOwnerBuckets(q3Owner, head3, count3, off2);
-                    }
-                    CollectOwnerBuckets(directOwner, head0, count0, off3);
-                    extraCollected = true;
-                };
                 uint32_t slot = 0U;
                 // Wave 0 Q2 streaming to ignite FM URMA immediately, overlapping Q3+Q0 bucket collects.
                 {
@@ -1329,12 +1388,16 @@ private:
                             ++sent;
                             if (sent == 4U) {
                                 batch.FlushBatch();
-                                if (!extraCollected) collectExtra();
+                                if (!extraCollected) {
+                                    CollectFmExtraBuckets(off2, q3Owner, head3, count3, directOwner, head0, count0, extraCollected);
+                                }
                             }
                         }
                         if (sent < 4U) {
                             batch.FlushBatch();
-                            if (!extraCollected) collectExtra();
+                            if (!extraCollected) {
+                                CollectFmExtraBuckets(off2, q3Owner, head3, count3, directOwner, head0, count0, extraCollected);
+                            }
                         }
                     }
                     if (trackMask) {
@@ -1342,7 +1405,9 @@ private:
                     } else {
                         batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, 0U));
                     }
-                    if (!extraCollected) collectExtra();
+                    if (!extraCollected) {
+                        CollectFmExtraBuckets(off2, q3Owner, head3, count3, directOwner, head0, count0, extraCollected);
+                    }
                 }
                 if (offloadWaves_ > 0U) {
                     for (uint32_t i = 0U; i < 8U; ++i) mask64.SetValue(i, 0ULL);
@@ -1525,82 +1590,34 @@ private:
         } else {
             // Skew fallback (>2048 rows to one peer): inline pipelined staging with ring wrap.
             uint32_t ringSlot = 0U;
-            auto sendInlineWave = [&](uint32_t cur, uint32_t end, uint32_t kind, uint32_t w, bool trackMask) {
-                if (trackMask) for (uint32_t i = 0U; i < 8U; ++i) mask64.SetValue(i, 0ULL);
-                while (cur < end) {
-                    if (ringSlot + 4U > kStageRingRows) {
-                        batch.QuietAll();
-                        ringSlot = 0U;
-                    }
-                    uint32_t expRows[4];
-                    uint64_t dstOffs[4];
-                    uint64_t srcAddrs[4];
-                    uint32_t chunk = 0U;
-                    while (cur < end && chunk < 4U) {
-                        const uint32_t packed = mp[cur++];
-                        expRows[chunk] = packed >> 12U;
-                        const uint32_t tok = (packed >> 3U) & 511U;
-                        const uint32_t k = packed & 7U;
-                        if (trackMask) maskBytes[tok & 63U] |= uint8_t(1U << k);
-                        dstOffs[chunk] = (kind == 0U) ? RelayOff(bank_, tok, k)
-                                                      : ((kind == 1U) ? RelayQ3Off(bank_, tok, k)
-                                                                      : DirectOff(bank_, tok, k));
-                        srcAddrs[chunk] = base_ + ExpertStageOff(bank_, core_, ringSlot + chunk);
-                        ++chunk;
-                    }
-                    for (uint32_t c = 0; c < chunk; ++c) {
-                        auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
-                        ReadExpert(buf, expertGm, expRows[c]);
-                    }
-                    Fence<HardEvent::MTE2_MTE3>(EVENT_ID0);
-                    for (uint32_t c = 0; c < chunk; ++c) {
-                        auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
-                        DataCopy(Gm<uint16_t>(srcAddrs[c], true), buf, kHidden);
-                    }
-                    Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                    for (uint32_t c = 0; c < chunk; ++c) {
-                        batch.EnqueuePut(myPeer, dstOffs[c], srcAddrs[c], kRowBytes);
-                    }
-                    ringSlot += chunk;
-                    Fence<HardEvent::S_MTE2>(EVENT_ID6);
-                }
-                const uint64_t doneOff = (kind == 0U) ? WaveRelayOff(bank_, rank_, w)
-                                                      : ((kind == 1U) ? WaveRelayQ3Off(bank_, rank_ & 3U, w)
-                                                                      : WaveDirectOff(bank_, rank_, w));
-                if (trackMask) {
-                    FlushSlotMaskAndPublish(batch, myPeer, kind == 1U ? 1U : 0U, w, doneOff);
-                } else {
-                    batch.PublishWave(myPeer, doneOff);
-                }
-            };
             if (isFm) {
                 uint16_t head2[kMaxWaves], count2[kMaxWaves];
                 uint16_t head3[kMaxWaves], count3[kMaxWaves];
                 const uint32_t off2 = CollectOwnerBuckets(relayOwner, head2, count2, 0U);
                 if (offloadWaves_ > 0U) CollectOwnerBuckets(q3Owner, head3, count3, off2);
                 for (uint32_t w = 0U; w < waves_; ++w) {
-                    sendInlineWave(head2[w], head2[w] + count2[w], 0U, w, w < offloadWaves_);
+                    SendInlineWave(expertGm, batch, myPeer, ringSlot, head2[w], head2[w] + count2[w], 0U, w, w < offloadWaves_);
                     if (w < offloadWaves_) {
-                        sendInlineWave(head3[w], head3[w] + count3[w], 1U, w, true);
+                        SendInlineWave(expertGm, batch, myPeer, ringSlot, head3[w], head3[w] + count3[w], 1U, w, true);
                     }
                 }
                 uint16_t head0[kMaxWaves], count0[kMaxWaves];
                 CollectOwnerBuckets(directOwner, head0, count0, 0U);
                 for (uint32_t w = 0U; w < waves_; ++w) {
-                    sendInlineWave(head0[w], head0[w] + count0[w], 2U, w, false);
+                    SendInlineWave(expertGm, batch, myPeer, ringSlot, head0[w], head0[w] + count0[w], 2U, w, false);
                 }
             } else {
                 if (offloadWaves_ < waves_) {
                     uint16_t headR[kMaxWaves], countR[kMaxWaves];
                     CollectOwnerBuckets(relayOwner, headR, countR, 0U);
                     for (uint32_t w = offloadWaves_; w < waves_; ++w) {
-                        sendInlineWave(headR[w], headR[w] + countR[w], 0U, w, false);
+                        SendInlineWave(expertGm, batch, myPeer, ringSlot, headR[w], headR[w] + countR[w], 0U, w, false);
                     }
                 }
                 uint16_t headD[kMaxWaves], countD[kMaxWaves];
                 CollectOwnerBuckets(directOwner, headD, countD, 0U);
                 for (uint32_t w = 0U; w < waves_; ++w) {
-                    sendInlineWave(headD[w], headD[w] + countD[w], 2U, w, false);
+                    SendInlineWave(expertGm, batch, myPeer, ringSlot, headD[w], headD[w] + countD[w], 2U, w, false);
                 }
             }
         }
