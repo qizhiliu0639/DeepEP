@@ -121,7 +121,8 @@ class Kernel {
     static constexpr uint32_t bytes = Pair8Layout::ArenaBytes(hidden, kWaves);
     static_assert(zeros + fragments * 32 <= bytes);
 #ifdef DEEPEP_PAIR8_URMA_STRIPE
-    static constexpr uint32_t arena = bytes + UrmaPayload::scratchBytes;
+    static constexpr uint32_t udmaScratchOffset = (bytes + 511U) & ~511U;
+    static constexpr uint32_t arena = udmaScratchOffset + UrmaPayload::scratchBytes;
 #else
     static constexpr uint32_t arena = bytes;
 #endif
@@ -181,7 +182,7 @@ public:
         static_assert(24U / qpStride <= 8U);
         if (schedule_.stripe && relayWorker < schedule_.relays && relayWorker % qpStride == 0U) {
             const uint64_t symmetric = reinterpret_cast<uint64_t>(args->peerMems[rank_]) - uint64_t(rank_) * 1024U;
-            writer_.Init(symmetric, core, rank_ ^ 8U, relayWorker / qpStride, ub_[bytes]);
+            writer_.Init(symmetric, core, rank_ ^ 8U, relayWorker / qpStride, ub_[udmaScratchOffset]);
         }
 #endif
         if (core < senders) {
@@ -204,6 +205,9 @@ public:
             for (uint32_t i = 0; i < Pair8Layout::Tiles(rowHidden); ++i) {
                 column_ = i * hidden;
                 Receive(core - senders, bs, peerBs, planPitch);
+#ifdef DEEPEP_PAIR8_URMA_STRIPE
+                writer_.Flush();
+#endif
                 if (i + 1U < Pair8Layout::Tiles(rowHidden)) PipeBarrier<PIPE_ALL>();
                 base_ += deep_ep::kPair8ShapeStripe;
             }

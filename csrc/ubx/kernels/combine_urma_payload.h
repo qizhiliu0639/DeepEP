@@ -10,16 +10,17 @@ using PayloadProbe::payloadBytes;
 // Withhold one encoded witness until all bytes (and any escape record) are visible.
 constexpr uint32_t commitOffset = payloadBytes - PayloadProbe::fragmentBytes + PayloadProbe::witness;
 constexpr uint32_t commitSource = payloadBytes + 32U;
-constexpr uint32_t ringRows = 32U, scratchBytes = Pair8Layout::udmaScratchBytes;
+constexpr uint32_t ringRows = 32U, batchRows = 4U, scratchBytes = Pair8Layout::udmaScratchBytes;
 constexpr uint64_t stageBase = deep_ep::kEp16CombineUrmaBase + Pair8Layout::dafStageOffset;
-static_assert(scratchBytes >= 3U * 64U);
+static_assert(scratchBytes >= batchRows * 2U * 64U);
+static_assert(ringRows % batchRows == 0U);
 static_assert(commitSource + 32U <= Pair8Layout::mailboxBytes);
 static_assert(Pair8Layout::dafStageOffset + 56ULL * ringRows * Pair8Layout::mailboxBytes <=
               deep_ep::kEp16CombineUrmaBytes);
 
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
-inline constexpr aclshmemx_udma_op_config_t bodyOrder{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
-inline constexpr aclshmemx_udma_op_config_t commitOrder{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
+inline constexpr aclshmemx_udma_op_config_t bodyDefer{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
+inline constexpr aclshmemx_udma_op_config_t bodySoSubmit{1U, 0U, 0U, ACLSHMEMX_UDMA_ODR_SO};
 #endif
 
 class Writer {
@@ -55,28 +56,77 @@ public:
         staging.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         DataCopy(staging, packet, commitSource + 32U);
         UbxTransport::Sync<HardEvent::MTE3_S>(7);
+        pendingDst_[pending_] = dst;
+        pendingSrc_[pending_] = src;
+        pendingEsc_[pending_] = escaped ? 1U : 0U;
+        ++pending_;
+        if (pending_ == batchRows) Flush();
+#endif
+    }
+
+    __aicore__ inline void Flush()
+    {
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+        if (pending_ == 0U) return;
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(scratch_.GetPhyAddr());
-        aclshmemx_submit_state_t batch{};
-        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, bodyOrder>(
-            reinterpret_cast<__gm__ uint8_t*>(dst), reinterpret_cast<__gm__ uint8_t*>(src), scratch,
-            payloadBytes, peer_, qp_, EVENT_ID5, aclshmemx_defer_t(batch));
-        if (escaped)
-            aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, bodyOrder>(
-                reinterpret_cast<__gm__ uint8_t*>(dst + PayloadProbe::footer),
-                reinterpret_cast<__gm__ uint8_t*>(src + payloadBytes), scratch,
-                32U, peer_, qp_, EVENT_ID5, aclshmemx_defer_t(batch));
-        // Same PE, QP, scratch and type across the entire batch. SO orders this
-        // aligned payload word after the earlier RO body and optional footer.
-        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, commitOrder>(
-            reinterpret_cast<__gm__ uint8_t*>(dst + commitOffset),
-            reinterpret_cast<__gm__ uint8_t*>(src + commitSource), scratch,
-            sizeof(uint32_t), peer_, qp_, EVENT_ID5, aclshmemx_submit_t(batch));
+        // Phase 1: submit all relaxed-order bodies (and optional escape footers) in one doorbell,
+        // with SO on the final WQE so quiet() guarantees every prior RO body has landed before
+        // any witness commit is issued (otherwise a late RO body could overwrite the witness with 0).
+        aclshmemx_submit_state_t bodyBatch{};
+        for (uint32_t i = 0; i < pending_; ++i) {
+            const bool last = (i + 1U == pending_);
+            const bool escaped = pendingEsc_[i] != 0U;
+            if (last && !escaped) {
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, bodySoSubmit>(
+                    reinterpret_cast<__gm__ uint8_t*>(pendingDst_[i]),
+                    reinterpret_cast<__gm__ uint8_t*>(pendingSrc_[i]), scratch,
+                    payloadBytes, peer_, qp_, EVENT_ID5, aclshmemx_submit_t(bodyBatch));
+            } else {
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, bodyDefer>(
+                    reinterpret_cast<__gm__ uint8_t*>(pendingDst_[i]),
+                    reinterpret_cast<__gm__ uint8_t*>(pendingSrc_[i]), scratch,
+                    payloadBytes, peer_, qp_, EVENT_ID5, aclshmemx_defer_t(bodyBatch));
+            }
+            if (escaped) {
+                if (last) {
+                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, bodySoSubmit>(
+                        reinterpret_cast<__gm__ uint8_t*>(pendingDst_[i] + PayloadProbe::footer),
+                        reinterpret_cast<__gm__ uint8_t*>(pendingSrc_[i] + payloadBytes), scratch,
+                        32U, peer_, qp_, EVENT_ID5, aclshmemx_submit_t(bodyBatch));
+                } else {
+                    aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, bodyDefer>(
+                        reinterpret_cast<__gm__ uint8_t*>(pendingDst_[i] + PayloadProbe::footer),
+                        reinterpret_cast<__gm__ uint8_t*>(pendingSrc_[i] + payloadBytes), scratch,
+                        32U, peer_, qp_, EVENT_ID5, aclshmemx_defer_t(bodyBatch));
+                }
+            }
+        }
+        // Wait for the trailing SO WQE CQE: every body/footer in the batch is now visible remotely.
+        aclshmemx_udma_qp_quiet(peer_, qp_);
+        // Phase 2: publish all witness commits in a single doorbell, with SO on the last
+        // 4B commit so Drain()'s quiet() guarantees all commits have finished reading stage_.
+        aclshmemx_submit_state_t commitBatch{};
+        for (uint32_t i = 0; i < pending_; ++i) {
+            if (i + 1U == pending_) {
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, bodySoSubmit>(
+                    reinterpret_cast<__gm__ uint8_t*>(pendingDst_[i] + commitOffset),
+                    reinterpret_cast<__gm__ uint8_t*>(pendingSrc_[i] + commitSource), scratch,
+                    sizeof(uint32_t), peer_, qp_, EVENT_ID5, aclshmemx_submit_t(commitBatch));
+            } else {
+                aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_MTE3, bodyDefer>(
+                    reinterpret_cast<__gm__ uint8_t*>(pendingDst_[i] + commitOffset),
+                    reinterpret_cast<__gm__ uint8_t*>(pendingSrc_[i] + commitSource), scratch,
+                    sizeof(uint32_t), peer_, qp_, EVENT_ID5, aclshmemx_defer_t(commitBatch));
+            }
+        }
+        pending_ = 0U;
 #endif
     }
 
     __aicore__ inline void Drain()
     {
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+        Flush();
         if (next_) aclshmemx_udma_qp_quiet(peer_, qp_);
         next_ = 0;
 #endif
@@ -85,6 +135,9 @@ public:
 private:
     LocalTensor<uint8_t> scratch_;
     uint64_t stage_ = 0, remote_ = 0;
-    uint32_t peer_ = 0, qp_ = 0, next_ = 0;
+    uint64_t pendingDst_[batchRows]{};
+    uint64_t pendingSrc_[batchRows]{};
+    uint32_t pendingEsc_[batchRows]{};
+    uint32_t peer_ = 0, qp_ = 0, next_ = 0, pending_ = 0;
 };
 }  // namespace UbxCombine::UrmaPayload
