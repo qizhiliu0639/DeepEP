@@ -52,7 +52,7 @@ __aicore__ inline void RunDevice(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinati
 #ifdef DEEPEP_PAIR8_WAVE_MAILBOX
     if (schedule.waveMailbox) {
         Pair8Urma::Kernel wave;
-        wave.Run(comm, expert, destinations, counts, plan, output, experts, high, rowLimit, pitch);
+        wave.Run(comm, expert, destinations, counts, plan, output, experts, high, rowLimit, pitch, own);
     } else
 #endif
     {

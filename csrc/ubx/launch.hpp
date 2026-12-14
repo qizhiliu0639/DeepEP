@@ -52,10 +52,10 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
 #define DEEPEP_PAIR8_FP16 {}
 #include <ubx/kernels/combine_pair8_urma.h>
 extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_put_jit(
-    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR plan, GM_ADDR output, uint32_t bs, uint32_t rowLimit, uint32_t pitch)
+    GM_ADDR comm, GM_ADDR expert, GM_ADDR destination, GM_ADDR counts, GM_ADDR plan, GM_ADDR output, uint32_t bs, uint32_t rowLimit, uint32_t pitch, uint32_t ownBs)
 {{
     UbxCombine::Pair8Urma::Kernel kernel;
-    kernel.Run(comm, expert, destination, counts, plan, output, {}, bs, rowLimit, pitch);
+    kernel.Run(comm, expert, destination, counts, plan, output, {}, bs, rowLimit, pitch, ownBs);
 }}
 static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
 )", finalPair, h, int(!bf16), e);
@@ -108,7 +108,7 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
         return;
     }
     if (pair8Urma) {
-        jit->launch(kernel, launch, comm, expert, destination, counts, relay, output, bs, plan.capacityRows, pitch);
+        jit->launch(kernel, launch, comm, expert, destination, counts, relay, output, maxBs, plan.capacityRows, pitch, bs);
         return;
     }
     if (pair8) {

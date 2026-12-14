@@ -458,7 +458,7 @@ class Kernel {
 public:
     __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR counts,
                                GM_ADDR plan, GM_ADDR output, uint32_t experts, uint32_t bs, uint32_t rowLimit,
-                               uint32_t planPitch)
+                               uint32_t planPitch, uint32_t ownBs)
     {
         args_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
         rank_ = args_->rank;
@@ -471,6 +471,7 @@ public:
         // Undo peer_buffer_base()'s per-rank 1024B bias to recover the exact symmetric SHMEM heap base.
         base_ = PeerUrmaBase(rank_);
         bs_ = bs;
+        ownBs_ = ownBs < bs ? ownBs : bs;
         planPitch_ = planPitch;
         waves_ = (bs + kWaveTokens - 1U) / kWaveTokens;
         ub_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, kUbBytes);
@@ -1533,9 +1534,9 @@ private:
                 if (m.GetValue(0U) >= epoch_) {
                     for (uint32_t sub = 0; sub < kWaveTokens / kReducers; sub += kFinalBanks) {
                         const uint32_t tok = finalW * kWaveTokens + sub * kReducers + r;
-                        if (tok >= bs_) break;
+                        if (tok >= ownBs_) break;
                         const uint32_t next = tok + kReducers;
-                        const bool paired = kFinalBanks == 2U && next < bs_;
+                        const bool paired = kFinalBanks == 2U && next < ownBs_;
                         auto planBuf = localPlans[(tok / kReducers) * kPlanWords];
                         auto weights = planBuf[8U].ReinterpretCast<float>();
                         Duplicate(accum, 0.0f, kHidden);
@@ -1573,6 +1574,6 @@ private:
     uint64_t base_ = 0ULL;
     uint32_t planPitch_ = 0;
     uint64_t epoch_ = 0ULL;
-    uint32_t rank_ = 0U, core_ = 0U, bank_ = 0U, bs_ = 0U, waves_ = 0U;
+    uint32_t rank_ = 0U, core_ = 0U, bank_ = 0U, bs_ = 0U, ownBs_ = 0U, waves_ = 0U;
 };
 }  // namespace UbxCombine::Pair8Urma
