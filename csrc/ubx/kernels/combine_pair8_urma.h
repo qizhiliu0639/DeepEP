@@ -1206,29 +1206,48 @@ private:
         WaitCredit(partner);
         UrmaBatch batch;
         constexpr uint32_t qp = 4U;
+        constexpr uint32_t kStage1MaxRun = 16U;
         batch.Init(base_, rank_, core_, qp, ub_[kWqeScratchUb]);
-        ReturnWrites returns;
-        returns.Init(base_, partner, qp, ub_[kReturnWqeUb]);
         GlobalTensor<int32_t> plansGm;
         plansGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planAddr));
         auto planBuf = ub_[kStage1PlanUb].ReinterpretCast<uint32_t>();
         auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        uint16_t runStart[kWaveTokens];
+        uint16_t runCount[kWaveTokens];
 
         for (uint32_t w = 0; w < waves_; ++w) {
             const uint32_t t0 = w * kWaveTokens;
             const uint32_t n = t0 < peerBs_ ? ((peerBs_ - t0) < kWaveTokens ? (peerBs_ - t0) : kWaveTokens) : 0U;
-            uint32_t active = 0U;
+            uint32_t runs = 0U;
             if (n != 0U) {
                 Fence<HardEvent::S_MTE2>(EVENT_ID6);
                 DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[(planPitch_ + t0) * 16U], n * 16U);
-                active = returns.Prepare(planBuf, n, base_ + StageOff(bank_, t0), RetOff(bank_, t0));
+                Fence<HardEvent::MTE2_S>(EVENT_ID6);
+                uint32_t i = 0U;
+                while (i < n) {
+                    if ((planBuf.GetValue(i * 16U) >> 8U) == 0U) {
+                        ++i;
+                        continue;
+                    }
+                    const uint32_t start = i;
+                    while (i < n && (i - start) < kStage1MaxRun && (planBuf.GetValue(i * 16U) >> 8U) != 0U) {
+                        ++i;
+                    }
+                    runStart[runs] = static_cast<uint16_t>(start);
+                    runCount[runs] = static_cast<uint16_t>(i - start);
+                    ++runs;
+                }
             }
             const uint64_t readyAddr = base_ + PartialWaveReadyOff(bank_, w);
             do {
                 ReadGm(m, readyAddr, kLine, true);
             } while (m.GetValue(0U) < epoch_);
 
-            returns.Submit(active);
+            for (uint32_t r = 0; r < runs; ++r) {
+                const uint32_t tok = t0 + runStart[r];
+                const uint32_t bytes = uint32_t(runCount[r]) * kRowBytes;
+                batch.EnqueuePut(partner, RetOff(bank_, tok), base_ + StageOff(bank_, tok), bytes);
+            }
             // Even an empty wave needs one strongly ordered notification.
             batch.PublishWave(partner, WaveStage1Off(bank_, w));
         }
