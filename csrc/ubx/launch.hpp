@@ -1,5 +1,6 @@
 // Copyright (c) 2026, Lu Lu
 #pragma once
+#include <cstdlib>
 #include <format>
 #include <string>
 #include <deep_ep/layout/ep/dispatch_ep16.hpp>
@@ -23,6 +24,9 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
             defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
             if (pitch > UbxCombine::Pair8Layout::compactTokenLimit) {
                 defines += "#define DEEPEP_PAIR8_WAVE_MAILBOX 1\n";
+                if (const char* wt = std::getenv("DEEPEP_PAIR8_WAVE_TOKENS")) {
+                    if (std::string(wt) == "128") defines += "#define DEEPEP_PAIR8_WAVE_TOKENS 128U\n";
+                }
                 if (ub_bytes >= 192U * 1024U) defines += "#define DEEPEP_PAIR8_FINAL_PAIR 1\n";
             }
         }
