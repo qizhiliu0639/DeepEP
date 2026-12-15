@@ -8,7 +8,7 @@ constexpr uint32_t udmaScratchBytes = 256U;  // Up to three 64 B WQEs in the dat
 constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 20U);
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
 constexpr uint32_t txLanes = 4U;
-constexpr uint32_t compactTokenLimit = 13U * 32U;
+constexpr uint32_t compactTokenLimit = 4U * 32U;
 #ifndef DEEPEP_PAIR8_WAVE_TOKENS
 #define DEEPEP_PAIR8_WAVE_TOKENS 64U
 #endif
@@ -30,9 +30,9 @@ struct Schedule {
 __aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, uint32_t low, uint32_t high,
                                                   bool fullArena)
 {
-    // Every source has the same number of nonempty 64-token ranges.
-    // Only the number of valid records in the final range can differ.
-    const bool wave = fullArena && low > compactTokenLimit && WaveCount(low) == WaveCount(high);
+    // Admit BS=256 and BS=512 (including near-balanced distributions across
+    // wave boundaries) onto the wave-coalesced URMA mailbox.
+    const bool wave = fullArena && high > compactTokenLimit && low * 2U > high;
     const bool prefetch = !wave && low != high && high > 256U;
     const bool skew = prefetch && low * 2U <= high;
     uint32_t relays = 16U;
