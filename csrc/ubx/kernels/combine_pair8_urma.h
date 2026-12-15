@@ -525,14 +525,14 @@ private:
         for (uint32_t i = 0U; i < 4U; ++i) m.SetValue(i, epoch_);
         Fence<HardEvent::S_MTE3>(EVENT_ID6);
         DataCopy(Gm<uint64_t>(base_ + EpochOff(core_), true), m, 4U);
-        if ((core_ >= 3U && core_ <= 7U) || (core_ >= 48U && core_ < 52U)) {
+        if ((core_ >= 3U && core_ <= 7U) || (core_ >= 48U && core_ < 51U)) {
             DataCopy(Gm<uint64_t>(base_ + EpochSrcOff(core_), true), m, 4U);
         }
         Fence<HardEvent::MTE3_S>(EVENT_ID6);
 
-        if ((core_ >= 42U && core_ < 48U) || core_ >= 52U) {
+        if ((core_ >= 42U && core_ < 48U) || core_ >= 51U) {
             RunStage0Stager(expert);
-        } else if (core_ < 7U || core_ == 9U || (core_ >= 48U && core_ < 52U)) {
+        } else if (core_ < 7U || core_ == 9U || (core_ >= 48U && core_ < 51U)) {
             RunStage0Sender(expert);
         } else if (core_ == 7U) {
             RunStage1Sender(plan);
@@ -1000,8 +1000,12 @@ private:
             WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
             return;
         }
+        if (core_ == 51U) {
+            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+            return;
+        }
 
-        // Clos stagers (cores 52..55 = 1 stager per Clos peer 0..3, feeding 2 Clos QPs/peer).
+        // Clos stagers (cores 52..55 = 1 stager per Clos peer 0..3).
         const uint32_t senderCore = core_ - 49U;  // 3..6
         const uint32_t myPeer = PeerForSender(senderCore);
         const uint32_t relayOwner = myPeer ^ 8U;
@@ -1043,21 +1047,112 @@ private:
         WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
+    __aicore__ inline void SendClosDirectRange(
+        GlobalTensor<uint16_t>& expertGm, UrmaBatch& batch, uint32_t senderCore, uint32_t scratchRingCore,
+        uint32_t wStart, uint32_t wEnd)
+    {
+        if (wStart >= waves_) return;
+        const uint32_t limit = wEnd < waves_ ? wEnd : waves_;
+        const uint32_t myPeer = PeerForSender(senderCore);
+        const uint32_t relayTotal = SumOwnerCount(myPeer ^ 8U);
+        uint16_t head[2U * kMaxWaves];
+        uint16_t count[2U * kMaxWaves];
+        const uint32_t directTotal = CollectOwnerBuckets(myPeer, 1U, head, count, 0U);
+        auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
+        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        if (relayTotal + directTotal <= kStageRingRows) {
+            for (uint32_t w = wStart; w < limit; ++w) {
+                const uint32_t b = 2U * w + 1U;
+                const uint64_t rAddr = base_ + StageReadyOff(bank_, senderCore, b);
+                do {
+                    ReadGm(m, rAddr, kLine, true);
+                } while (m.GetValue(0U) < epoch_);
+                for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur) {
+                    const uint32_t packed = mp[cur];
+                    const uint32_t tok = (packed >> 3U) & 511U;
+                    const uint32_t k = packed & 7U;
+                    batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k),
+                                     base_ + ExpertStageOff(bank_, senderCore, relayTotal + cur), kRowBytes);
+                }
+                batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
+            }
+        } else {
+            // Skew fallback: dedicated ring core (0..2, unused since FM is pure MTE).
+            uint32_t ringSlot = 0U;
+            for (uint32_t w = wStart; w < limit; ++w) {
+                uint32_t cur = head[2U * w + 1U];
+                const uint32_t end = cur + count[2U * w + 1U];
+                while (cur < end) {
+                    if (ringSlot + 4U > kStageRingRows) {
+                        batch.QuietAll();
+                        ringSlot = 0U;
+                    }
+                    uint32_t expRows[4];
+                    uint64_t dstOffs[4];
+                    uint64_t srcAddrs[4];
+                    uint32_t chunk = 0U;
+                    while (cur < end && chunk < 4U) {
+                        const uint32_t packed = mp[cur++];
+                        expRows[chunk] = packed >> 12U;
+                        const uint32_t tok = (packed >> 3U) & 511U;
+                        const uint32_t k = packed & 7U;
+                        dstOffs[chunk] = DirectOff(bank_, tok, k);
+                        srcAddrs[chunk] = base_ + ExpertStageOff(bank_, scratchRingCore, ringSlot + chunk);
+                        ++chunk;
+                    }
+                    for (uint32_t c = 0; c < chunk; ++c) {
+                        auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
+                        ReadExpert(buf, expertGm, expRows[c]);
+                    }
+                    Fence<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                    for (uint32_t c = 0; c < chunk; ++c) {
+                        auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
+                        DataCopy(Gm<uint16_t>(srcAddrs[c], true), buf, kHidden);
+                    }
+                    Fence<HardEvent::MTE3_S>(EVENT_ID6);
+                    for (uint32_t c = 0; c < chunk; ++c) {
+                        batch.EnqueuePut(myPeer, dstOffs[c], srcAddrs[c], kRowBytes);
+                    }
+                    ringSlot += chunk;
+                    Fence<HardEvent::S_MTE2>(EVENT_ID6);
+                }
+                batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
+            }
+            batch.QuietAll();
+        }
+    }
+
     __aicore__ inline void RunStage0Sender(GM_ADDR expertAddr)
     {
         const bool isLocal = (core_ == 9U);
-        const bool isOddClos = (core_ >= 48U && core_ < 52U);
-        const uint32_t senderCore = isOddClos ? (core_ - 45U) : core_;  // 3..6 for Clos
-        const uint32_t myPeer = PeerForSender(senderCore);
-        const uint32_t qp = isOddClos ? (core_ - 44U) : ((core_ < 3U) ? 0U : (core_ - 3U));
-        const uint32_t relayOwner = myPeer ^ 8U;
-        const uint32_t directOwner = myPeer;
-
-        WaitScanDoneAndReadCounts();
-        const bool meshDirect = !isOddClos && MeshNeighbor(core_);
+        const bool isAuxClos = (core_ >= 48U && core_ < 51U);
+        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
         GlobalTensor<uint16_t> expertGm;
         expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+
+        WaitScanDoneAndReadCounts();
+
+        if (isAuxClos) {
+            // 3 dedicated aux Clos QPs (cores 48..50 -> qp 5,6,7; core 7 owns qp 4; zero SQ sharing!).
+            // Each aux QP handles Direct w=0..5 for peer h (0..2) plus 2 waves of Direct w=0..5 for peer 3.
+            const uint32_t h = core_ - 48U;  // 0, 1, 2
+            const uint32_t qp = 5U + h;
+            WaitCredit(PeerForSender(3U + h));
+            WaitCredit(PeerForSender(6U));
+            UrmaBatch batch;
+            batch.Init(base_, rank_, core_, qp, ub_[kWqeScratchUb]);
+            SendClosDirectRange(expertGm, batch, 3U + h, h, 0U, 6U);
+            SendClosDirectRange(expertGm, batch, 6U, h, 2U * h, 2U * h + 2U);
+            batch.QuietAll();
+            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+            return;
+        }
+
+        const uint32_t myPeer = PeerForSender(core_);
+        const uint32_t qp = (core_ < 3U) ? 0U : (core_ - 3U);
+        const uint32_t relayOwner = myPeer ^ 8U;
+        const uint32_t directOwner = myPeer;
+        const bool meshDirect = MeshNeighbor(core_);
 
         if (isLocal) {
             // Core 9 handles even local Relay + Direct waves; core 43 handles odd waves.
@@ -1080,7 +1175,7 @@ private:
             return;
         }
 
-        // Clos 8-QP URMA Stage-0 sender: cores 3..6 (qp 0..3, even waves) + cores 48..51 (qp 4..7, odd waves).
+        // Primary Clos URMA Stage-0 senders (cores 3..6, qp 0..3): all 8 Relay waves + Direct w=6..7.
         const uint32_t directTotal = SumOwnerCount(directOwner);
         uint16_t head[2U * kMaxWaves];
         uint16_t count[2U * kMaxWaves];
@@ -1093,39 +1188,28 @@ private:
         batch.Init(base_, rank_, core_, qp, ub_[kWqeScratchUb]);
 
         if (total <= kStageRingRows) {
-            if (!isOddClos) {
-                bool directCollected = false;
-                {
-                    // Wave 0 Relay: stream chunks as soon as stager finishes each 4-row chunk,
-                    // and overlap Direct route collection while the first 4 rows fly on the wire.
-                    uint32_t sent = 0U;
-                    uint32_t cur = head[0U];
-                    const uint32_t w0Count = count[0U];
-                    const uint64_t progAddr = base_ + StageW0ProgOff(bank_, senderCore);
-                    const uint64_t epTag = epoch_ << 16U;
-                    while (sent < w0Count) {
-                        uint64_t v = 0ULL;
-                        do {
-                            ReadGm(m, progAddr, kLine, true);
-                            v = m.GetValue(0U);
-                        } while (v < epTag || uint32_t(v & 0xFFFFU) <= sent);
-                        const uint32_t avail = uint32_t(v & 0xFFFFU);
-                        while (sent < avail && sent < w0Count) {
-                            const uint32_t packed = mp[cur];
-                            const uint32_t tok = (packed >> 3U) & 511U;
-                            const uint32_t k = packed & 7U;
-                            batch.EnqueuePut(myPeer, RelayOff(bank_, tok, k), base_ + ExpertStageOff(bank_, senderCore, cur), kRowBytes);
-                            ++cur;
-                            ++sent;
-                            if (sent == 4U) {
-                                batch.FlushBatch();
-                                if (!directCollected) {
-                                    CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-                                    directCollected = true;
-                                }
-                            }
-                        }
-                        if (sent < 4U) {
+            bool directCollected = (waves_ <= 6U);
+            {
+                uint32_t sent = 0U;
+                uint32_t cur = head[0U];
+                const uint32_t w0Count = count[0U];
+                const uint64_t progAddr = base_ + StageW0ProgOff(bank_, core_);
+                const uint64_t epTag = epoch_ << 16U;
+                while (sent < w0Count) {
+                    uint64_t v = 0ULL;
+                    do {
+                        ReadGm(m, progAddr, kLine, true);
+                        v = m.GetValue(0U);
+                    } while (v < epTag || uint32_t(v & 0xFFFFU) <= sent);
+                    const uint32_t avail = uint32_t(v & 0xFFFFU);
+                    while (sent < avail && sent < w0Count) {
+                        const uint32_t packed = mp[cur];
+                        const uint32_t tok = (packed >> 3U) & 511U;
+                        const uint32_t k = packed & 7U;
+                        batch.EnqueuePut(myPeer, RelayOff(bank_, tok, k), base_ + ExpertStageOff(bank_, core_, cur), kRowBytes);
+                        ++cur;
+                        ++sent;
+                        if (sent == 4U) {
                             batch.FlushBatch();
                             if (!directCollected) {
                                 CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
@@ -1133,84 +1217,58 @@ private:
                             }
                         }
                     }
-                    batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, 0U));
-                }
-                for (uint32_t w = 2U; w < waves_; w += 2U) {
-                    const uint32_t b = 2U * w;
-                    const uint64_t rAddr = base_ + StageReadyOff(bank_, senderCore, b);
-                    do {
-                        ReadGm(m, rAddr, kLine, true);
-                    } while (m.GetValue(0U) < epoch_);
-                    for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur) {
-                        const uint32_t packed = mp[cur];
-                        const uint32_t tok = (packed >> 3U) & 511U;
-                        const uint32_t k = packed & 7U;
-                        batch.EnqueuePut(myPeer, RelayOff(bank_, tok, k), base_ + ExpertStageOff(bank_, senderCore, cur), kRowBytes);
+                    if (sent < 4U) {
+                        batch.FlushBatch();
+                        if (!directCollected) {
+                            CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                            directCollected = true;
+                        }
                     }
-                    batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w));
                 }
-                if (!directCollected) {
-                    CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
+                batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, 0U));
+            }
+            for (uint32_t w = 1U; w < waves_; ++w) {
+                const uint32_t b = 2U * w;
+                const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
+                do {
+                    ReadGm(m, rAddr, kLine, true);
+                } while (m.GetValue(0U) < epoch_);
+                for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur) {
+                    const uint32_t packed = mp[cur];
+                    const uint32_t tok = (packed >> 3U) & 511U;
+                    const uint32_t k = packed & 7U;
+                    batch.EnqueuePut(myPeer, RelayOff(bank_, tok, k), base_ + ExpertStageOff(bank_, core_, cur), kRowBytes);
                 }
-                for (uint32_t w = 0U; w < waves_; w += 2U) {
-                    const uint32_t b = 2U * w + 1U;
-                    const uint64_t rAddr = base_ + StageReadyOff(bank_, senderCore, b);
-                    do {
-                        ReadGm(m, rAddr, kLine, true);
-                    } while (m.GetValue(0U) < epoch_);
-                    for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur) {
-                        const uint32_t packed = mp[cur];
-                        const uint32_t tok = (packed >> 3U) & 511U;
-                        const uint32_t k = packed & 7U;
-                        batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k), base_ + ExpertStageOff(bank_, senderCore, cur), kRowBytes);
-                    }
-                    batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
-                }
-            } else {
-                // Odd Clos QP (cores 48..51, qp 4..7): overlap Direct bucket collect while stager stages Wave 0+1.
+                batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w));
+            }
+            if (!directCollected) {
                 CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-                for (uint32_t w = 1U; w < waves_; w += 2U) {
-                    const uint32_t b = 2U * w;
-                    const uint64_t rAddr = base_ + StageReadyOff(bank_, senderCore, b);
-                    do {
-                        ReadGm(m, rAddr, kLine, true);
-                    } while (m.GetValue(0U) < epoch_);
-                    for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur) {
-                        const uint32_t packed = mp[cur];
-                        const uint32_t tok = (packed >> 3U) & 511U;
-                        const uint32_t k = packed & 7U;
-                        batch.EnqueuePut(myPeer, RelayOff(bank_, tok, k), base_ + ExpertStageOff(bank_, senderCore, cur), kRowBytes);
-                    }
-                    batch.PublishWave(myPeer, WaveRelayOff(bank_, rank_, w));
+            }
+            for (uint32_t w = 6U; w < waves_; ++w) {
+                const uint32_t b = 2U * w + 1U;
+                const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
+                do {
+                    ReadGm(m, rAddr, kLine, true);
+                } while (m.GetValue(0U) < epoch_);
+                for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur) {
+                    const uint32_t packed = mp[cur];
+                    const uint32_t tok = (packed >> 3U) & 511U;
+                    const uint32_t k = packed & 7U;
+                    batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k), base_ + ExpertStageOff(bank_, core_, cur), kRowBytes);
                 }
-                for (uint32_t w = 1U; w < waves_; w += 2U) {
-                    const uint32_t b = 2U * w + 1U;
-                    const uint64_t rAddr = base_ + StageReadyOff(bank_, senderCore, b);
-                    do {
-                        ReadGm(m, rAddr, kLine, true);
-                    } while (m.GetValue(0U) < epoch_);
-                    for (uint32_t cur = head[b], end = cur + count[b]; cur < end; ++cur) {
-                        const uint32_t packed = mp[cur];
-                        const uint32_t tok = (packed >> 3U) & 511U;
-                        const uint32_t k = packed & 7U;
-                        batch.EnqueuePut(myPeer, DirectOff(bank_, tok, k), base_ + ExpertStageOff(bank_, senderCore, cur), kRowBytes);
-                    }
-                    batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
-                }
+                batch.PublishWave(myPeer, WaveDirectOff(bank_, rank_, w));
             }
         } else {
-            // Skew fallback (>2048 rows to one peer): even/odd senders use disjoint halves of the 2048-row ring.
-            CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
-            const uint32_t ringBase = isOddClos ? (kStageRingRows / 2U) : 0U;
-            const uint32_t ringCap = kStageRingRows / 2U;
+            // Skew fallback: primary core sends Relay w=0..waves_-1 and Direct w=6..waves_-1 using its own ring core_.
+            if (waves_ > 6U) CollectOwnerBuckets(directOwner, 1U, head, count, relayTotal);
             uint32_t ringSlot = 0U;
-            constexpr uint32_t phases = 2U;
-            for (uint32_t phase = 0; phase < phases; ++phase) {
-                for (uint32_t w = isOddClos ? 1U : 0U; w < waves_; w += 2U) {
+            for (uint32_t phase = 0U; phase < 2U; ++phase) {
+                const uint32_t wFirst = (phase == 0U) ? 0U : 6U;
+                for (uint32_t w = wFirst; w < waves_; ++w) {
                     uint32_t cur = head[2U * w + phase];
                     const uint32_t end = cur + count[2U * w + phase];
                     while (cur < end) {
-                        if (ringSlot + 4U > ringCap) {
+                        if (ringSlot + 4U > kStageRingRows) {
                             batch.QuietAll();
                             ringSlot = 0U;
                         }
@@ -1219,14 +1277,13 @@ private:
                         uint64_t srcAddrs[4];
                         uint32_t chunk = 0U;
                         while (cur < end && chunk < 4U) {
-                            const uint32_t packed = mp[cur];
+                            const uint32_t packed = mp[cur++];
                             expRows[chunk] = packed >> 12U;
                             const uint32_t tok = (packed >> 3U) & 511U;
                             const uint32_t k = packed & 7U;
                             dstOffs[chunk] = (phase == 0U) ? RelayOff(bank_, tok, k) : DirectOff(bank_, tok, k);
-                            srcAddrs[chunk] = base_ + ExpertStageOff(bank_, senderCore, ringBase + ringSlot + chunk);
+                            srcAddrs[chunk] = base_ + ExpertStageOff(bank_, core_, ringSlot + chunk);
                             ++chunk;
-                            ++cur;
                         }
                         for (uint32_t c = 0; c < chunk; ++c) {
                             auto buf = ub_[kPayloadUb + c * kRowBytes].ReinterpretCast<uint16_t>();
