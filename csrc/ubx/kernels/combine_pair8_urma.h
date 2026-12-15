@@ -814,30 +814,12 @@ private:
         return total;
     }
 
-    // Stage one (senderCore, phase, wave) contiguously: 512 B direct LUT followed by count payload rows.
-    __aicore__ inline void StageWaveCoalesced(
-        GlobalTensor<uint16_t>& expertGm, uint32_t cur, uint32_t end,
-        uint32_t senderCore, uint32_t phase, uint32_t w)
+    // Copy contiguous range [cur, end) of matched expert rows into GM starting at dstRowBase
+    // using 4-row ping-pong UB bursts (1 contiguous MTE3 burst per 4 rows).
+    __aicore__ inline void StageWaveRows(
+        GlobalTensor<uint16_t>& expertGm, uint32_t cur, uint32_t end, uint64_t dstRowBase)
     {
         auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
-        auto* lut32 = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kWqeScratchUb].GetPhyAddr());
-        auto* lut8 = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kWqeScratchUb].GetPhyAddr());
-        for (uint32_t i = 0U; i < kWaveInboxLutBytes / sizeof(uint32_t); ++i) {
-            lut32[i] = 0xFFFFFFFFU;
-        }
-        const uint32_t count = end - cur;
-        for (uint32_t i = 0U; i < count; ++i) {
-            const uint32_t packed = mp[cur + i];
-            const uint32_t tok = (packed >> 3U) & (kWaveTokens - 1U);
-            const uint32_t k = packed & 7U;
-            lut8[tok * kSlots + k] = uint8_t(i);
-        }
-        const uint64_t waveBase = base_ + ExpertWaveStageOff(bank_, senderCore, phase, w);
-        Fence<HardEvent::S_MTE3>(EVENT_ID6);
-        DataCopy(Gm<uint32_t>(waveBase, true), ub_[kWqeScratchUb].ReinterpretCast<uint32_t>(),
-                 kWaveInboxLutBytes / sizeof(uint32_t));
-        Fence<HardEvent::MTE3_S>(EVENT_ID6);
-
         uint32_t slot = 0U;
         uint32_t ping = 0U;
         bool inFlight[2]{false, false};
@@ -859,11 +841,9 @@ private:
             }
             SetFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
             WaitFlag<HardEvent::MTE2_MTE3>(static_cast<event_t>(ping));
-            for (uint32_t c = 0; c < chunk; ++c) {
-                auto buf = ub_[ubBase + c * kRowBytes].ReinterpretCast<uint16_t>();
-                const uint64_t dst = waveBase + kWaveInboxLutBytes + uint64_t(slot + c) * kRowBytes;
-                DataCopy(Gm<uint16_t>(dst, true), buf, kHidden);
-            }
+            auto burst = ub_[ubBase].ReinterpretCast<uint16_t>();
+            const uint64_t dst = dstRowBase + uint64_t(slot) * kRowBytes;
+            DataCopy(Gm<uint16_t>(dst, true), burst, chunk * kHidden);
             SetFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(ping));
             inFlight[ping] = true;
             slot += chunk;
@@ -873,6 +853,41 @@ private:
             if (inFlight[p]) WaitFlag<HardEvent::MTE3_MTE2>(static_cast<event_t>(p));
         }
         Fence<HardEvent::MTE3_S>(EVENT_ID6);
+    }
+
+    // Write 512 B direct LUT for [cur, end) into waveBase and stage rows [cur, cur + stageCount).
+    __aicore__ inline void StageWaveCoalescedPrefix(
+        GlobalTensor<uint16_t>& expertGm, uint32_t cur, uint32_t end, uint32_t stageCount,
+        uint32_t senderCore, uint32_t phase, uint32_t w)
+    {
+        auto* mp = reinterpret_cast<__ubuf__ const uint32_t*>(ub_[kMatchedUb].GetPhyAddr());
+        auto* lut32 = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kWqeScratchUb].GetPhyAddr());
+        auto* lut8 = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kWqeScratchUb].GetPhyAddr());
+        for (uint32_t i = 0U; i < kWaveInboxLutBytes / sizeof(uint32_t); ++i) {
+            lut32[i] = 0xFFFFFFFFU;
+        }
+        const uint32_t count = end - cur;
+        for (uint32_t i = 0U; i < count; ++i) {
+            const uint32_t packed = mp[cur + i];
+            const uint32_t tok = (packed >> 3U) & (kWaveTokens - 1U);
+            const uint32_t k = packed & 7U;
+            lut8[tok * kSlots + k] = uint8_t(i);
+        }
+        const uint64_t waveBase = base_ + ExpertWaveStageOff(bank_, senderCore, phase, w);
+        Fence<HardEvent::S_MTE3>(EVENT_ID6);
+        DataCopy(Gm<uint32_t>(waveBase, true), ub_[kWqeScratchUb].ReinterpretCast<uint32_t>(),
+                 kWaveInboxLutBytes / sizeof(uint32_t));
+        // Overlap the 512 B LUT MTE3 write with the first ReadExpert MTE2 batch;
+        // StageWaveRows drains all MTE3 operations before returning.
+        StageWaveRows(expertGm, cur, cur + stageCount, waveBase + kWaveInboxLutBytes);
+    }
+
+    // Stage one (senderCore, phase, wave) contiguously: 512 B direct LUT followed by count payload rows.
+    __aicore__ inline void StageWaveCoalesced(
+        GlobalTensor<uint16_t>& expertGm, uint32_t cur, uint32_t end,
+        uint32_t senderCore, uint32_t phase, uint32_t w)
+    {
+        StageWaveCoalescedPrefix(expertGm, cur, end, end - cur, senderCore, phase, w);
     }
 
     template <bool direct, uint32_t slots = 2U>
@@ -958,21 +973,50 @@ private:
         const uint32_t myPeer = PeerForSender(senderCore);
         const uint32_t relayOwner = myPeer ^ 8U;
         const uint32_t directOwner = myPeer;
-        const uint32_t myOwner = myPhase ? directOwner : relayOwner;
 
         WaitScanDoneAndReadCounts();
         auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
         uint16_t head[2U * kMaxWaves];
         uint16_t count[2U * kMaxWaves];
-        CollectOwnerBuckets(myOwner, myPhase, head, count, 0U);
         GlobalTensor<uint16_t> expertGm;
         expertGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(expertAddr));
-        for (uint32_t w = 0U; w < waves_; ++w) {
-            const uint32_t b = 2U * w + myPhase;
-            if (count[b] > 0U && count[b] <= kWaveInboxRows) {
-                StageWaveCoalesced(expertGm, head[b], head[b] + count[b], senderCore, myPhase, w);
+
+        // 2-core cooperative Wave-0 Relay staging: eliminates Direct-vs-Relay HBM contention
+        // at t=0 and halves Wave-0 cold-start by splitting [0, mid) and [mid, c0) across the pair.
+        if (myPhase == 0U) {
+            CollectOwnerBuckets(relayOwner, 0U, head, count, 0U);
+            const uint32_t c0 = count[0U];
+            if (c0 > 0U && c0 <= kWaveInboxRows) {
+                const uint32_t mid = (c0 > 4U) ? ((c0 + 1U) >> 1U) : c0;
+                StageWaveCoalescedPrefix(expertGm, head[0U], head[0U] + c0, mid, senderCore, 0U, 0U);
             }
-            WriteMarker(m, base_ + StageReadyOff(bank_, senderCore, b), epoch_);
+            WriteMarker(m, base_ + StageW0ProgOff(bank_, senderCore), epoch_);
+            for (uint32_t w = 1U; w < waves_; ++w) {
+                const uint32_t b = 2U * w;
+                if (count[b] > 0U && count[b] <= kWaveInboxRows) {
+                    StageWaveCoalesced(expertGm, head[b], head[b] + count[b], senderCore, 0U, w);
+                }
+                WriteMarker(m, base_ + StageReadyOff(bank_, senderCore, b), epoch_);
+            }
+        } else {
+            CollectOwnerBuckets(relayOwner, 0U, head, count, 0U);
+            const uint32_t c0 = count[0U];
+            if (c0 > 4U && c0 <= kWaveInboxRows) {
+                const uint32_t mid = (c0 + 1U) >> 1U;
+                const uint64_t dst2 = base_ + ExpertWaveStageOff(bank_, senderCore, 0U, 0U) +
+                                      kWaveInboxLutBytes + uint64_t(mid) * kRowBytes;
+                StageWaveRows(expertGm, head[0U] + mid, head[0U] + c0, dst2);
+            }
+            WriteMarker(m, base_ + StageReadyOff(bank_, senderCore, 0U), epoch_);
+
+            CollectOwnerBuckets(directOwner, 1U, head, count, 0U);
+            for (uint32_t w = 0U; w < waves_; ++w) {
+                const uint32_t b = 2U * w + 1U;
+                if (count[b] > 0U && count[b] <= kWaveInboxRows) {
+                    StageWaveCoalesced(expertGm, head[b], head[b] + count[b], senderCore, 1U, w);
+                }
+                WriteMarker(m, base_ + StageReadyOff(bank_, senderCore, b), epoch_);
+            }
         }
         // Core 42 (FM peer 0 Relay stager) finishes early and helps core 9 copy odd Local Direct waves.
         if (core_ == 42U) {
@@ -1116,12 +1160,33 @@ private:
             }
             for (uint32_t w = 0U; w < waves_; ++w) {
                 const uint32_t b = 2U * w + phase;
+                const uint32_t c = count[b];
+                const uint64_t wOff = (phase == 0U) ? WaveRelayOff(bank_, rank_, w) : WaveDirectOff(bank_, rank_, w);
+                if (phase == 0U && w == 0U) {
+                    const uint64_t pAddr = base_ + StageW0ProgOff(bank_, core_);
+                    do {
+                        ReadGm(m, pAddr, kLine, true);
+                    } while (m.GetValue(0U) < epoch_);
+                    if (c > 4U && c <= kWaveInboxRows) {
+                        const uint32_t mid = (c + 1U) >> 1U;
+                        const uint32_t bytes1 = kWaveInboxLutBytes + mid * kRowBytes;
+                        const uint64_t rOff = WaveInboxOff(bank_, mySlot, 0U, 0U);
+                        const uint64_t sAddr = base_ + ExpertWaveStageOff(bank_, core_, 0U, 0U);
+                        batch.EnqueuePut(myPeer, rOff, sAddr, bytes1);
+                        batch.FlushBatch();
+                        const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, 0U);
+                        do {
+                            ReadGm(m, rAddr, kLine, true);
+                        } while (m.GetValue(0U) < epoch_);
+                        batch.EnqueuePut(myPeer, rOff + bytes1, sAddr + bytes1, (c - mid) * kRowBytes);
+                        batch.PublishWave(myPeer, wOff, false);
+                        continue;
+                    }
+                }
                 const uint64_t rAddr = base_ + StageReadyOff(bank_, core_, b);
                 do {
                     ReadGm(m, rAddr, kLine, true);
                 } while (m.GetValue(0U) < epoch_);
-                const uint32_t c = count[b];
-                const uint64_t wOff = (phase == 0U) ? WaveRelayOff(bank_, rank_, w) : WaveDirectOff(bank_, rank_, w);
                 if (c == 0U) {
                     batch.PublishWave(myPeer, wOff, true);
                 } else if (c <= kWaveInboxRows) {
