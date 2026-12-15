@@ -9,7 +9,11 @@ constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 2
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
 constexpr uint32_t txLanes = 4U;
 constexpr uint32_t compactTokenLimit = 13U * 32U;
-constexpr uint32_t waveTokens = 64U;
+#ifndef DEEPEP_PAIR8_WAVE_TOKENS
+#define DEEPEP_PAIR8_WAVE_TOKENS 64U
+#endif
+constexpr uint32_t waveTokens = DEEPEP_PAIR8_WAVE_TOKENS;
+static_assert(waveTokens == 64U || waveTokens == 128U);
 
 __aicore__ inline constexpr uint32_t WaveCount(uint32_t tokens)
 {
