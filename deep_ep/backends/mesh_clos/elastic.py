@@ -1132,6 +1132,15 @@ class ElasticBuffer:
                 runtime.notify_failed = True
                 raise
 
+    def prescan_combine(self, handle: EPHandle, dtype: str = "bfloat16") -> Optional[EventOverlap]:
+        """Pre-partition EP16 Combine routes on comm_stream to overlap with MoE GEMM."""
+        runtime = runtime_of(self)
+        if runtime.ll_backend == "rdma" and issubclass(type(handle), EPHandle) and handle.is_low_latency:
+            from ..ubx.elastic import prescan_combine
+
+            return prescan_combine(self, handle, dtype=dtype)
+        return None
+
     def combine(
         self,
         x: torch.Tensor,

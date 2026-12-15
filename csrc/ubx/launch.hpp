@@ -20,15 +20,13 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
         // Capacity bounds the compiled variants. The device chooses the
         // active schedule from the current Dispatch counts on each replay.
         std::string defines;
-        if (ub_bytes >= 128U * 1024U && pitch > 256U) {
+        if (ub_bytes >= 128U * 1024U && pitch > UbxCombine::Pair8Layout::compactTokenLimit) {
             defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
-            if (pitch > UbxCombine::Pair8Layout::compactTokenLimit) {
-                defines += "#define DEEPEP_PAIR8_WAVE_MAILBOX 1\n";
-                if (const char* wt = std::getenv("DEEPEP_PAIR8_WAVE_TOKENS")) {
-                    if (std::string(wt) == "128") defines += "#define DEEPEP_PAIR8_WAVE_TOKENS 128U\n";
-                }
-                if (ub_bytes >= 192U * 1024U) defines += "#define DEEPEP_PAIR8_FINAL_PAIR 1\n";
+            defines += "#define DEEPEP_PAIR8_WAVE_MAILBOX 1\n";
+            if (const char* wt = std::getenv("DEEPEP_PAIR8_WAVE_TOKENS")) {
+                if (std::string(wt) == "128") defines += "#define DEEPEP_PAIR8_WAVE_TOKENS 128U\n";
             }
+            if (ub_bytes >= 192U * 1024U) defines += "#define DEEPEP_PAIR8_FINAL_PAIR 1\n";
         }
         source = std::format(R"(
 {}#define DEEPEP_PAIR8_ROW_HIDDEN {}
@@ -73,5 +71,37 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
     }
     jit->launch(kernel, launch, comm, expert, destination, counts, weights, types, relay, mask, output, tiling,
                 plan.capacityRows);
+}
+
+inline void launch_combine_prescan(void* stream, uint32_t ub_bytes, int h, int e, bool bf16,
+                                   void* comm, void* destination, void* counts, uint32_t rowLimit, uint32_t pitch)
+{
+    std::string defines;
+    if (const char* wt = std::getenv("DEEPEP_PAIR8_WAVE_TOKENS")) {
+        if (std::string(wt) == "128") defines += "#define DEEPEP_PAIR8_WAVE_TOKENS 128U\n";
+    }
+    if (ub_bytes >= 192U * 1024U) defines += "#define DEEPEP_PAIR8_FINAL_PAIR 1\n";
+    const std::string source = std::format(R"(
+{}#define DEEPEP_PAIR8_ROW_HIDDEN {}
+#define DEEPEP_PAIR8_WAVES {}
+#define DEEPEP_PAIR8_FP16 {}
+#include <ubx/kernels/combine_pair8_urma.h>
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void combine_prescan_jit(
+    GM_ADDR comm, GM_ADDR destination, GM_ADDR counts, uint32_t rowLimit)
+{{
+    UbxCombine::Pair8Urma::Kernel::RunPrescan(comm, destination, counts, {}, rowLimit);
+}}
+static void __instantiate_kernel() {{ (void)&combine_prescan_jit; }}
+)", defines, h, (pitch + 31U) / 32U, int(!bf16), e);
+    deep_jit::ascend::CompilerOptions options;
+    options.extra_bisheng_flags = dispatch_flags();
+    options.extra_bisheng_flags.emplace_back("-ffp-contract=off");
+    options.extra_bisheng_flags.emplace_back("-I" + jit->backend.toolkit.asc_devkit_include.parent_path().string());
+    const auto kernel = jit->compile("combine_prescan", source, options);
+    auto launch = jit->default_launch_options;
+    launch.stream = static_cast<aclrtStream>(stream);
+    launch.num_blocks = 32U;  // Matches Pair8Urma::kReducers.
+    launch.num_ubuf_bytes = ub_bytes;
+    jit->launch(kernel, launch, comm, destination, counts, rowLimit);
 }
 }  // namespace deep_ep

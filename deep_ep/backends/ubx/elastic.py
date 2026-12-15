@@ -126,3 +126,42 @@ def combine(
         except Exception:
             runtime.notify_failed = True
             raise
+
+
+def prescan_combine(buffer, handle, dtype="bfloat16"):
+    """Asynchronously pre-scan Dispatch routes on comm_stream during MoE GEMM."""
+    import torch
+
+    runtime = runtime_of(buffer)
+    runtime.ensure_alive()
+    if runtime.world_size != 16 or runtime.ll_backend != "rdma":
+        return None
+    if handle._buffer_token is not buffer._handle_token or handle.metadata_only:
+        raise ValueError("prescan_combine requires this buffer's successful LL Dispatch handle")
+    if getattr(handle, "_put_route_tag", None) != _PAIR8_ROUTE_TAG:
+        raise ValueError("prescan_combine requires a Pair8 EP16 Dispatch handle")
+    native, npu = require_native("ElasticBuffer.prescan_combine"), npu_api()
+    with runtime.notify_lock:
+        if runtime.notify_failed:
+            raise RuntimeError("A previous communication launch failed; restart the distributed job")
+        with npu.stream(runtime.stream):
+            tensors = {
+                "comm_args": runtime.low_latency_comm_args,
+                "destination_index": handle.destination_index,
+                "send_counts": handle.send_counts,
+            }
+            for value in tensors.values():
+                if not isinstance(value, torch.Tensor):
+                    raise ValueError("LL handle is missing a required prescan tensor")
+                value.record_stream(runtime.stream)
+            native.prescan_combine_low_latency(
+                runtime.native,
+                tensors,
+                handle.hidden,
+                handle.num_topk,
+                handle.num_experts,
+                handle.num_max_tokens_per_rank,
+                dtype,
+                runtime.stream.npu_stream,
+            )
+            return EventOverlap._from_resources(EventHandle(), (*tensors.values(), handle))
