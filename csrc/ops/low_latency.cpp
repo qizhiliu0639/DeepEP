@@ -620,5 +620,35 @@ void bind_low_latency(py::module_& module)
             combine_server_dedup_kernel_do(reinterpret_cast<void*>(stream_address), &args);
         }
     });
+    module.def("prescan_combine_low_latency", [](Session& session, py::dict tensors, int h, int k, int e, int capacity,
+                                                 const std::string& dtype, uintptr_t stream_address) {
+        if (!session.ll_rdma() || session.world() != 16 || !stream_address ||
+            session.capacity() != deep_ep::kEpServerDedupPeerBytes || (dtype != "bfloat16" && dtype != "float16")) {
+            throw std::invalid_argument("prescan_combine_low_latency requires EP16 RDMA LL Session");
+        }
+        const uint32_t ub_bytes = device_combine_ub_bytes();
+        const uint64_t world = uint64_t(session.world());
+        const uint64_t perRankExperts = uint64_t(e) / world;
+        const int64_t c =
+            int64_t(world * uint64_t(capacity) * (uint64_t(k) < perRankExperts ? uint64_t(k) : perRankExperts));
+        int32_t device = -1;
+        if (aclrtGetDevice(&device) != 0) throw std::runtime_error("LL Combine prescan requires a current NPU");
+        auto get = [&](const char* name, Shape shape, const char* type) {
+            auto value = py::reinterpret_borrow<py::object>(tensors[name]);
+            auto* pointer = tensor(value, shape, type);
+            if (value.attr("device").attr("type").cast<std::string>() != "npu" ||
+                value.attr("device").attr("index").cast<int>() != device)
+                throw std::invalid_argument("LL Combine prescan tensors must be on the current NPU");
+            return pointer;
+        };
+        void* comm_args = get("comm_args", {sizeof(deep_ep::CommArgs)}, "uint8");
+        void* dest_index = get("destination_index", {c, 3}, "int32");
+        void* send_counts = get("send_counts", {e}, "int32");
+        session.workspace();
+        py::gil_scoped_release release;
+        deep_ep::launch_combine_prescan(
+            reinterpret_cast<void*>(stream_address), ub_bytes, h, e, dtype == "bfloat16",
+            comm_args, dest_index, send_counts, uint32_t(c), uint32_t(capacity));
+    });
 }
 }  // namespace deepep

@@ -90,6 +90,8 @@ constexpr uint64_t kWaveFinalReadyCtrl = 229376ULL;
 constexpr uint64_t kStageReadyCtrl = 294912ULL;
 constexpr uint64_t kScanMetaCtrl = 327680ULL;
 constexpr uint64_t kStageW0ProgCtrl = 339968ULL;
+constexpr uint64_t kPrescanDoneCtrl = 352256ULL;
+static_assert(kPrescanDoneCtrl + 2ULL * kLine <= (2ULL << 20U));
 
 // Keep each replica's two banks and eight waves together. Concurrent
 // polls of different replicas then address different 512-byte regions.
@@ -396,7 +398,7 @@ public:
         DataCopy(dst, Gm<uint64_t>(base + EpochOff(core), true), kLine / sizeof(uint64_t));
     }
     __aicore__ inline void Run(GM_ADDR comm, GM_ADDR expert, GM_ADDR destinations, GM_ADDR plan,
-                               GM_ADDR output, uint32_t ownBs, uint32_t peerBs,
+                               GM_ADDR output, uint32_t ownBs, uint32_t peerBs, uint32_t maxBs,
                                uint32_t rowLimit, uint32_t planPitch)
     {
         args_ = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
@@ -412,14 +414,65 @@ public:
         ownBs_ = ownBs;
         peerBs_ = peerBs;
         planPitch_ = planPitch;
-        // MakeSchedule admits only groups with identical wave counts.
-        waves_ = Pair8Layout::WaveCount(ownBs);
+        // All 16 ranks share the group-wide wave count derived from maxBs.
+        waves_ = Pair8Layout::WaveCount(maxBs);
         ub_ = LocalTensor<uint8_t>(TPosition::VECCALC, 0U, kUbBytes);
 
         for (uint32_t tile = 0; tile < Pair8Layout::Tiles(kRowHidden); ++tile) {
             column_ = tile * kHidden;
             RunTile(expert, destinations, plan, output, rowLimit);
         }
+    }
+
+    // Standalone 32-core pre-scan kernel launched on comm_stream right after Dispatch
+    // (overlapping with MoE Grouped GEMM) so Combine starts with 0 us route-scan overhead.
+    __aicore__ static inline void RunPrescan(
+        GM_ADDR comm, GM_ADDR destinations, GM_ADDR counts, uint32_t experts, uint32_t rowLimit)
+    {
+        const uint32_t r = GetBlockIdx();
+        if (r >= kReducers) {
+            PipeBarrier<PIPE_ALL>();
+            return;
+        }
+        const auto* args = reinterpret_cast<const __gm__ UbxDispatch::CommArgs*>(comm);
+        const uint32_t rank = args->rank;
+        util_set_ffts_config(args->fftsVal);
+        const uint64_t base =
+            reinterpret_cast<uint64_t>(args->peerMems[rank]) - uint64_t(rank) * 1024ULL + kUrmaBase;
+        LocalTensor<uint8_t> ub(TPosition::VECCALC, 0U, kUbBytes);
+
+        auto m = ub[kRedMarkerUb].ReinterpretCast<uint64_t>();
+        ReadGm(m, base + EpochOff(10U), kLine, true);
+        const uint64_t nextEpoch = m.GetValue(0U) + 1ULL;
+        const uint32_t nextBank = uint32_t(nextEpoch & 1ULL);
+
+        auto last = ub[0U].ReinterpretCast<int32_t>();
+        GlobalTensor<int32_t> prefix;
+        prefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(counts));
+        Fence<HardEvent::S_MTE2>(EVENT_ID6);
+        DataCopyPad(last, prefix[experts - 1U], {1U, 4U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
+        Fence<HardEvent::MTE2_S>(EVENT_ID6);
+        const uint32_t rows = uint32_t(last.GetValue(0U));
+
+        PartitionDestinations(ub, base, r, nextBank, nextEpoch, rows, rowLimit, destinations);
+
+        if (r == 0U) {
+            auto meta = ub[kStatusUb].ReinterpretCast<uint64_t>();
+            const uint64_t metaAddr = base + ScanMetaOff(nextBank, 0U);
+            while (true) {
+                ReadGm(meta, metaAddr, kReducers * 64U, true);
+                bool ok = true;
+                for (uint32_t i = 0U; i < kReducers; ++i) {
+                    if (meta.GetValue(i * 8U + 4U) < nextEpoch) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) break;
+            }
+            WriteMarker(m, base + PrescanDoneOff(nextBank), nextEpoch);
+        }
+        PipeBarrier<PIPE_ALL>();
     }
 
 private:
@@ -557,6 +610,10 @@ private:
     __aicore__ static constexpr uint64_t StageW0ProgOff(uint32_t b, uint32_t senderCore)
     {
         return kControlOffset + kStageW0ProgCtrl + (uint64_t(b) * 7U + senderCore) * kLine;
+    }
+    __aicore__ static constexpr uint64_t PrescanDoneOff(uint32_t b)
+    {
+        return kControlOffset + kPrescanDoneCtrl + uint64_t(b) * kLine;
     }
     __aicore__ static constexpr uint64_t ScanMetaOff(uint32_t b, uint32_t r)
     {
@@ -1388,6 +1445,95 @@ private:
         Fence<HardEvent::MTE3_S>(EVENT_ID6);
     }
 
+    __aicore__ static inline void PartitionDestinations(
+        LocalTensor<uint8_t>& ub, uint64_t base, uint32_t r, uint32_t bank, uint64_t targetEpoch,
+        uint32_t rows, uint32_t rowLimit, GM_ADDR destAddr)
+    {
+        if (rows > rowLimit) { Trap(); return; }
+        const uint32_t beg = (r * rows) / kReducers;
+        const uint32_t end = ((r + 1U) * rows) / kReducers;
+        if (end - beg > kScanMaxPerReducer) { Trap(); return; }
+
+        auto metaBuf = ub[kRedScanCntUb].ReinterpretCast<uint64_t>();
+        auto* cntPtr = reinterpret_cast<__ubuf__ uint16_t*>(metaBuf.GetPhyAddr());
+        auto* meta64 = reinterpret_cast<__ubuf__ uint64_t*>(metaBuf.GetPhyAddr());
+        for (uint32_t i = 0; i < 8U; ++i) meta64[i] = 0ULL;
+
+        if (end > beg) {
+            GlobalTensor<int32_t> destGm;
+            destGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(destAddr));
+            auto tile = ub[0U].ReinterpretCast<int32_t>();
+            if (end - beg <= kScanChunkRows) {
+                const uint32_t n = end - beg;
+                Fence<HardEvent::S_MTE2>(EVENT_ID6);
+                DataCopyPad(tile, destGm[3U * beg], {1U, n * 12U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
+                Fence<HardEvent::MTE2_V>(EVENT_ID6);
+                asc_vf_call<PartitionRoutes>(dim3(32),
+                    reinterpret_cast<__ubuf__ const int32_t*>(tile.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint32_t*>(ub[kPartitionUb].GetPhyAddr()), cntPtr, beg, n);
+                Fence<HardEvent::V_S>(EVENT_ID6);
+                Fence<HardEvent::S_MTE3>(EVENT_ID6);
+                for (uint32_t o = 0U; o < kRanks; ++o) {
+                    const uint32_t c = cntPtr[o];
+                    if (c == 0U) continue;
+                    const uint64_t dst = c <= kScanCompactStride ? ScanCompactOff(bank, o, r)
+                                                                 : ScanDataOff(bank, o, r);
+                    auto slice = ub[kPartitionUb + o * kScanChunkRows * 4U].ReinterpretCast<uint32_t>();
+                    DataCopy(Gm<uint32_t>(base + dst, true), slice, (c + 7U) & ~7U);
+                }
+                Fence<HardEvent::MTE3_S>(EVENT_ID6);
+            } else {
+                // Retain the streaming path for slices of 257..2048 rows.
+                uint32_t flushed[kRanks]{};
+                uint32_t localCnt[kRanks]{};
+                auto* tp = reinterpret_cast<__ubuf__ const int32_t*>(tile.GetPhyAddr());
+                auto* outPtr = reinterpret_cast<__ubuf__ uint32_t*>(ub[kRedScanOutUb].GetPhyAddr());
+                for (uint32_t off = beg; off < end; off += kScanChunkRows) {
+                    const uint32_t n = (end - off < kScanChunkRows) ? (end - off) : kScanChunkRows;
+                    Fence<HardEvent::S_MTE2>(EVENT_ID6);
+                    DataCopyPad(tile, destGm[3U * off], {1U, n * 12U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
+                    Fence<HardEvent::MTE2_S>(EVENT_ID6);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const uint32_t owner = uint32_t(tp[3U * i]);
+                        const uint32_t tok = uint32_t(tp[3U * i + 1U]);
+                        const uint32_t k = uint32_t(tp[3U * i + 2U]);
+                        const uint32_t packed = ((off + i) << 12U) | (tok << 3U) | k;
+                        if (localCnt[owner] == kScanCompactStride) {
+                            Fence<HardEvent::S_MTE3>(EVENT_ID6);
+                            auto slice = ub[kRedScanOutUb + owner * kScanCompactStride * 4U].ReinterpretCast<uint32_t>();
+                            DataCopy(Gm<uint32_t>(base + ScanDataOff(bank, owner, r) + uint64_t(flushed[owner]) * 4ULL, true),
+                                     slice, kScanCompactStride);
+                            Fence<HardEvent::MTE3_S>(EVENT_ID6);
+                            flushed[owner] += kScanCompactStride;
+                            localCnt[owner] = 0U;
+                        }
+                        outPtr[owner * kScanCompactStride + localCnt[owner]++] = packed;
+                    }
+                }
+                Fence<HardEvent::S_MTE3>(EVENT_ID6);
+                for (uint32_t o = 0; o < kRanks; ++o) {
+                    const uint32_t lc = localCnt[o];
+                    const uint32_t totalC = flushed[o] + lc;
+                    cntPtr[o] = uint16_t(totalC);
+                    if (lc == 0U) continue;
+                    const uint32_t aligned = (lc + 7U) & ~7U;
+                    auto slice = ub[kRedScanOutUb + o * kScanCompactStride * 4U].ReinterpretCast<uint32_t>();
+                    if (totalC <= kScanCompactStride) {
+                        DataCopy(Gm<uint32_t>(base + ScanCompactOff(bank, o, r), true), slice, aligned);
+                    } else {
+                        DataCopy(Gm<uint32_t>(base + ScanDataOff(bank, o, r) + uint64_t(flushed[o]) * 4ULL, true),
+                                 slice, aligned);
+                    }
+                }
+                Fence<HardEvent::MTE3_S>(EVENT_ID6);
+            }
+        }
+        meta64[4U] = targetEpoch;
+        Fence<HardEvent::S_MTE3>(EVENT_ID6);
+        DataCopy(Gm<uint64_t>(base + ScanMetaOff(bank, r), true), metaBuf, 8U);
+        Fence<HardEvent::MTE3_S>(EVENT_ID6);
+    }
+
     __aicore__ inline void RunReducer(
         GM_ADDR destAddr, uint32_t rowLimit,
         GM_ADDR planAddr, GM_ADDR outputAddr)
@@ -1396,93 +1542,10 @@ private:
         const uint32_t rep = core_ & (kReadyReplicas - 1U);
         auto m = ub_[kRedMarkerUb].ReinterpretCast<uint64_t>();
 
-        // Phase 0 (t=0): all 32 reducers partition destinations[0..rows) into 16 owner buckets in parallel.
-        {
-            const uint32_t rows = entryRows_;
-            if (rows > rowLimit) { Trap(); return; }
-
-            const uint32_t beg = (r * rows) / kReducers;
-            const uint32_t end = ((r + 1U) * rows) / kReducers;
-            if (end - beg > kScanMaxPerReducer) { Trap(); return; }
-
-            auto metaBuf = ub_[kRedScanCntUb].ReinterpretCast<uint64_t>();
-            auto* cntPtr = reinterpret_cast<__ubuf__ uint16_t*>(metaBuf.GetPhyAddr());
-            auto* meta64 = reinterpret_cast<__ubuf__ uint64_t*>(metaBuf.GetPhyAddr());
-            for (uint32_t i = 0; i < 8U; ++i) meta64[i] = 0ULL;
-
-            if (end > beg) {
-                GlobalTensor<int32_t> destGm;
-                destGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(destAddr));
-                auto tile = ub_[0U].ReinterpretCast<int32_t>();
-                if (end - beg <= kScanChunkRows) {
-                    const uint32_t n = end - beg;
-                    Fence<HardEvent::S_MTE2>(EVENT_ID6);
-                    DataCopyPad(tile, destGm[3U * beg], {1U, n * 12U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
-                    Fence<HardEvent::MTE2_V>(EVENT_ID6);
-                    asc_vf_call<PartitionRoutes>(dim3(32),
-                        reinterpret_cast<__ubuf__ const int32_t*>(tile.GetPhyAddr()),
-                        reinterpret_cast<__ubuf__ uint32_t*>(ub_[kPartitionUb].GetPhyAddr()), cntPtr, beg, n);
-                    Fence<HardEvent::V_S>(EVENT_ID6);
-                    Fence<HardEvent::S_MTE3>(EVENT_ID6);
-                    for (uint32_t o = 0U; o < kRanks; ++o) {
-                        const uint32_t c = cntPtr[o];
-                        if (c == 0U) continue;
-                        const uint64_t dst = c <= kScanCompactStride ? ScanCompactOff(bank_, o, r)
-                                                                    : ScanDataOff(bank_, o, r);
-                        auto slice = ub_[kPartitionUb + o * kScanChunkRows * 4U].ReinterpretCast<uint32_t>();
-                        DataCopy(Gm<uint32_t>(base_ + dst, true), slice, (c + 7U) & ~7U);
-                    }
-                    Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                } else {
-                    // Retain the streaming path for slices of 257..2048 rows.
-                    uint32_t flushed[kRanks]{};
-                    uint32_t localCnt[kRanks]{};
-                    auto* tp = reinterpret_cast<__ubuf__ const int32_t*>(tile.GetPhyAddr());
-                    auto* outPtr = reinterpret_cast<__ubuf__ uint32_t*>(ub_[kRedScanOutUb].GetPhyAddr());
-                    for (uint32_t off = beg; off < end; off += kScanChunkRows) {
-                        const uint32_t n = (end - off < kScanChunkRows) ? (end - off) : kScanChunkRows;
-                        Fence<HardEvent::S_MTE2>(EVENT_ID6);
-                        DataCopyPad(tile, destGm[3U * off], {1U, n * 12U, 0U, 0U, 0U}, {false, 0U, 0U, 0});
-                        Fence<HardEvent::MTE2_S>(EVENT_ID6);
-                        for (uint32_t i = 0; i < n; ++i) {
-                            const uint32_t owner = uint32_t(tp[3U * i]);
-                            const uint32_t tok = uint32_t(tp[3U * i + 1U]);
-                            const uint32_t k = uint32_t(tp[3U * i + 2U]);
-                            const uint32_t packed = ((off + i) << 12U) | (tok << 3U) | k;
-                            if (localCnt[owner] == kScanCompactStride) {
-                                Fence<HardEvent::S_MTE3>(EVENT_ID6);
-                                auto slice = ub_[kRedScanOutUb + owner * kScanCompactStride * 4U].ReinterpretCast<uint32_t>();
-                                DataCopy(Gm<uint32_t>(base_ + ScanDataOff(bank_, owner, r) + uint64_t(flushed[owner]) * 4ULL, true),
-                                         slice, kScanCompactStride);
-                                Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                                flushed[owner] += kScanCompactStride;
-                                localCnt[owner] = 0U;
-                            }
-                            outPtr[owner * kScanCompactStride + localCnt[owner]++] = packed;
-                        }
-                    }
-                    Fence<HardEvent::S_MTE3>(EVENT_ID6);
-                    for (uint32_t o = 0; o < kRanks; ++o) {
-                        const uint32_t lc = localCnt[o];
-                        const uint32_t totalC = flushed[o] + lc;
-                        cntPtr[o] = uint16_t(totalC);
-                        if (lc == 0U) continue;
-                        const uint32_t aligned = (lc + 7U) & ~7U;
-                        auto slice = ub_[kRedScanOutUb + o * kScanCompactStride * 4U].ReinterpretCast<uint32_t>();
-                        if (totalC <= kScanCompactStride) {
-                            DataCopy(Gm<uint32_t>(base_ + ScanCompactOff(bank_, o, r), true), slice, aligned);
-                        } else {
-                            DataCopy(Gm<uint32_t>(base_ + ScanDataOff(bank_, o, r) + uint64_t(flushed[o]) * 4ULL, true),
-                                     slice, aligned);
-                        }
-                    }
-                    Fence<HardEvent::MTE3_S>(EVENT_ID6);
-                }
-            }
-            meta64[4U] = epoch_;
-            Fence<HardEvent::S_MTE3>(EVENT_ID6);
-            DataCopy(Gm<uint64_t>(base_ + ScanMetaOff(bank_, r), true), metaBuf, 8U);
-            Fence<HardEvent::MTE3_S>(EVENT_ID6);
+        // Phase 0 (t=0): skip entirely when RunPrescan already partitioned this epoch during GEMM.
+        ReadGm(m, base_ + PrescanDoneOff(bank_), kLine, true);
+        if (m.GetValue(0U) != epoch_) {
+            PartitionDestinations(ub_, base_, r, bank_, epoch_, entryRows_, rowLimit, destAddr);
         }
 
         GlobalTensor<int32_t> plansGm;
