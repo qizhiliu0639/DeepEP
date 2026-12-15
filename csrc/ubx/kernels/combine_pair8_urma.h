@@ -25,15 +25,18 @@ constexpr uint32_t kMaxTokens = deep_ep::kEp16MaxTokens;
 constexpr uint32_t kSlots = 8U;
 constexpr uint32_t kWaveTokens = Pair8Layout::waveTokens;
 constexpr uint32_t kMaxWaves = (kMaxTokens + kWaveTokens - 1U) / kWaveTokens;
+constexpr uint32_t kWaveShift = (kWaveTokens == 128U) ? 10U : 9U;
+constexpr uint32_t kWaveMask = kMaxWaves - 1U;
 constexpr uint32_t kRanks = 16U;
 constexpr uint32_t kCores = 56U;
 constexpr uint32_t kReducers = 32U;
+constexpr uint32_t kStage1Qps = 4U;
 constexpr uint32_t kReadyReplicas = 16U;
 constexpr uint32_t kLine = 32U;
 constexpr uint32_t kUrmaBatch = 32U;
 constexpr uint32_t kStageRingRows = 2048U;
-constexpr uint32_t kWaveInboxRows = 80U;
-constexpr uint32_t kWaveInboxLutBytes = 512U;
+constexpr uint32_t kWaveInboxRows = (kWaveTokens == 128U) ? 160U : 80U;
+constexpr uint32_t kWaveInboxLutBytes = kWaveTokens * kSlots;
 constexpr uint32_t kMaxMatched = kMaxTokens * kSlots * 2U;
 constexpr uint32_t kScanMaxPerReducer = 2048U;
 constexpr uint32_t kScanCompactStride = 32U;
@@ -80,6 +83,7 @@ constexpr uint64_t kWaveRelayCtrl = 32768ULL;
 constexpr uint64_t kWaveDirectCtrl = 65536ULL;
 constexpr uint64_t kWaveStage1Ctrl = 98304ULL;
 constexpr uint64_t kPartialDoneCtrl = 114688ULL;
+static_assert(kWaveStage1Ctrl + 2ULL * kMaxWaves * kStage1Qps * kLine <= kPartialDoneCtrl);
 constexpr uint64_t kPartialWaveReadyCtrl = 163840ULL;
 constexpr uint64_t kWaveRelayReadyCtrl = 196608ULL;
 constexpr uint64_t kWaveFinalReadyCtrl = 229376ULL;
@@ -93,14 +97,17 @@ constexpr uint64_t kReplicaStride = 2ULL * kMaxWaves * kLine;
 static_assert(kWaveRelayReadyCtrl + kReadyReplicas * kReplicaStride <= kWaveFinalReadyCtrl);
 static_assert(kWaveFinalReadyCtrl + kReadyReplicas * kReplicaStride <= kStageReadyCtrl);
 
-#ifdef DEEPEP_PAIR8_FINAL_PAIR
+#if defined(DEEPEP_PAIR8_FINAL_PAIR) && (DEEPEP_PAIR8_WAVE_TOKENS == 64U)
 constexpr uint32_t kUbBytes = 192U * 1024U;
 constexpr uint32_t kFinalBanks = 2U;
+#elif defined(DEEPEP_PAIR8_FINAL_PAIR)
+constexpr uint32_t kUbBytes = 192U * 1024U;
+constexpr uint32_t kFinalBanks = 1U;
 #else
 constexpr uint32_t kUbBytes = 128U * 1024U;
 constexpr uint32_t kFinalBanks = 1U;
 #endif
-static_assert(kWaveTokens == 2U * kReducers && 2U % kFinalBanks == 0U);
+static_assert((kWaveTokens % kReducers == 0U) && ((kWaveTokens / kReducers) % kFinalBanks == 0U));
 
 #if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
 inline constexpr aclshmemx_udma_op_config_t kRoDefer{0U, 0U, 0U, ACLSHMEMX_UDMA_ODR_RO};
@@ -248,7 +255,7 @@ private:
 
 // A warp processes one owner. Lane r owns the r-th reducer's compact
 // slice, so stable partitioning by wave preserves the staging slot order.
-static_assert(kReducers == 32U && kScanCompactStride == 32U && kMaxWaves == 8U && kWaveTokens == 64U);
+static_assert(kReducers == 32U && kScanCompactStride == 32U && (kMaxWaves == 8U || kMaxWaves == 4U));
 __simt_vf__ __launch_bounds__(32) inline void BucketOwner(
     __ubuf__ const uint16_t* meta, __ubuf__ const uint32_t* compact,
     __ubuf__ uint32_t* out, __ubuf__ uint32_t* sizes, uint32_t owner)
@@ -265,7 +272,7 @@ __simt_vf__ __launch_bounds__(32) inline void BucketOwner(
     const __ubuf__ uint32_t* src = compact + lane * kScanCompactStride;
     uint64_t lo = 0, hi = 0;
     for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t w = (src[i] >> 9U) & 7U;
+        const uint32_t w = (src[i] >> kWaveShift) & kWaveMask;
         const uint64_t unit = 1ULL << (16U * (w & 3U));
         lo += w < 4U ? unit : 0ULL;
         hi += w < 4U ? 0ULL : unit;
@@ -281,7 +288,7 @@ __simt_vf__ __launch_bounds__(32) inline void BucketOwner(
     }
     const uint64_t allLo = asc_shfl(scanLo, 31, 32);
     const uint64_t allHi = asc_shfl(scanHi, 31, 32);
-    if (lane < 8U) sizes[lane] = uint32_t(((lane < 4U ? allLo : allHi) >> (16U * (lane & 3U))) & 65535ULL);
+    if (lane < kMaxWaves) sizes[lane] = uint32_t(((lane < 4U ? allLo : allHi) >> (16U * (lane & 3U))) & 65535ULL);
 
     // Exclusive wave base + number of entries of that wave on earlier lanes.
     // Multiplication by [1,1,1,0] sums the preceding fields modulo 2^64.
@@ -291,7 +298,7 @@ __simt_vf__ __launch_bounds__(32) inline void BucketOwner(
     uint64_t posHi = allHi * prior + ((allLo * ones) >> 48U) * ones + (scanHi - hi);
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t packed = src[i];
-        const uint32_t w = (packed >> 9U) & 7U;
+        const uint32_t w = (packed >> kWaveShift) & kWaveMask;
         const uint32_t shift = 16U * (w & 3U);
         out[((w < 4U ? posLo : posHi) >> shift) & 65535ULL] = packed;
         const uint64_t unit = 1ULL << shift;
@@ -331,102 +338,9 @@ __simt_vf__ __launch_bounds__(32) inline void PartitionRoutes(
     if (lane < kRanks) counts[lane] = uint16_t(running);
 }
 
-// The return plan is immutable. Prepare the addresses before the partial
-// wave is ready, but submit payload WQEs only after observing the ready marker.
-constexpr uint32_t kWriteBytes = 64U;
-constexpr uint32_t kReturnScratchBytes = (kWaveTokens + 2U) * kWriteBytes + kLine;
-static_assert(kWaveTokens == 64U);
-
-__simt_vf__ __launch_bounds__(32) inline void BuildReturns(
-    __ubuf__ uint64_t* out, __ubuf__ const uint64_t* headers, __ubuf__ const uint32_t* plan,
-    __ubuf__ uint32_t* size, uint64_t src, uint64_t dstOffset, uint32_t n)
-{
-    const uint32_t lane = threadIdx.x;
-    const uint32_t lo = asc_ballot(lane < n && (plan[16U * lane] >> 8U) != 0U);
-    const uint32_t hi = asc_ballot(lane + 32U < n && (plan[16U * (lane + 32U)] >> 8U) != 0U);
-    const uint32_t first = __popc(lo);
-    const uint32_t count = first + __popc(hi);
-    if (lane == 0U) size[0] = count;
-    for (uint32_t part = 0; part < 2U; ++part) {
-        const uint32_t mask = part ? hi : lo;
-        const uint32_t bit = 1U << lane;
-        if (!(mask & bit)) continue;
-        const uint32_t i = (part ? first : 0U) + __popc(mask & (bit - 1U));
-        const uint64_t offset = uint64_t(lane + 32U * part) * kRowBytes;
-        const __ubuf__ uint64_t* header = headers + (i + 1U == count ? 8U : 0U);
-        __ubuf__ uint64_t* wqe = out + 8U * i;
-        wqe[0] = header[0];
-        wqe[1] = header[1];
-        wqe[2] = header[2];
-        wqe[3] = header[3];
-        wqe[4] = header[4];
-        wqe[5] = header[5] + dstOffset + offset;
-        wqe[6] = kRowBytes;
-        wqe[7] = src + offset;
-    }
-}
-
-class ReturnWrites {
-public:
-    __aicore__ inline void Init(uint64_t base, uint32_t peer, uint32_t qp, LocalTensor<uint8_t> arena)
-    {
-#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
-        static_assert(sizeof(aclshmemi_sqe_ctx_t) == 48U && sizeof(aclshmemi_sge_ctx_t) == 16U);
-        static_assert(ACLSHMEM_UDMA_DATA_MOVER_WQE_SIZE == kWriteBytes && kWaveTokens < shm::UDMA_SQ_BASKBLK_CNT);
-        qp_ = qp;
-        slot_ = aclshmemi_udma_compute_slot(peer, static_cast<uint32_t>(-1));
-        auto* info = aclshmemi_udma_qp_info_fetch();
-        context_ = aclshmemi_udma_get_qp_ctx(info, slot_, qp_);
-        auto* memory = aclshmemi_udma_get_mem_info(info, slot_, qp_);
-        const aclshmemi_udma_addr_ctx_t translation{
-            reinterpret_cast<uint64_t>(aclshmemi_get_state()->heap_base), memory->addr};
-        scratch_ = reinterpret_cast<__ubuf__ uint8_t*>(arena.GetPhyAddr());
-        auto* header = scratch_ + kWaveTokens * kWriteBytes;
-        // Use the SDK mapping of the symmetric base, not the peer's MTE VA.
-        auto* target = reinterpret_cast<__gm__ uint8_t*>(base);
-        aclshmemi_udma_fill_sqe_base_ctx<uint8_t, aclshmemi_udma_opcode_t::UDMA_OP_WRITE,
-            __ubuf__ aclshmemi_sqe_ctx_t*, kRoDefer>(
-            reinterpret_cast<__ubuf__ aclshmemi_sqe_ctx_t*>(header), target, memory, 0U, translation);
-        aclshmemi_udma_fill_sqe_base_ctx<uint8_t, aclshmemi_udma_opcode_t::UDMA_OP_WRITE,
-            __ubuf__ aclshmemi_sqe_ctx_t*, kRoSubmit>(
-            reinterpret_cast<__ubuf__ aclshmemi_sqe_ctx_t*>(header + kWriteBytes), target, memory, 0U, translation);
-#endif
-    }
-
-    __aicore__ inline uint32_t Prepare(LocalTensor<uint32_t> plan, uint32_t n, uint64_t src, uint64_t dst)
-    {
-#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
-        auto* header = scratch_ + kWaveTokens * kWriteBytes;
-        auto* size = reinterpret_cast<__ubuf__ uint32_t*>(header + 2U * kWriteBytes);
-        Fence<HardEvent::S_V>(EVENT_ID5);
-        Fence<HardEvent::MTE2_V>(EVENT_ID5);
-        asc_vf_call<BuildReturns>(dim3(32), reinterpret_cast<__ubuf__ uint64_t*>(scratch_),
-            reinterpret_cast<__ubuf__ const uint64_t*>(header),
-            reinterpret_cast<__ubuf__ const uint32_t*>(plan.GetPhyAddr()), size, src, dst, n);
-        Fence<HardEvent::V_S>(EVENT_ID5);
-        return size[0];
-#else
-        return 0U;
-#endif
-    }
-
-    __aicore__ inline void Submit(uint32_t count)
-    {
-#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
-        if (!count) return;
-        Fence<HardEvent::V_MTE3>(EVENT_ID5);
-        // A single signaled RO tail. The SDK owns SQ wrap, credits, UB
-        // read completion and the doorbell. PublishWave follows on this QP.
-        aclshmemi_udma_flush_aggregate_wqes(scratch_, context_, slot_, qp_, EVENT_ID5, count, kWriteBytes);
-#endif
-    }
-private:
-#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
-    __gm__ aclshmemi_udma_wq_ctx_t* context_ = nullptr;
-    __ubuf__ uint8_t* scratch_ = nullptr;
-    uint32_t slot_ = 0U, qp_ = 0U;
-#endif
-};
+// Multi-QP coalesced Stage-1 return scratch: 4 QPs (qp 4..7) x 2048 B each.
+constexpr uint32_t kStage1QpScratchBytes = 2048U;
+constexpr uint32_t kReturnScratchBytes = kStage1Qps * kStage1QpScratchBytes;
 
 class Kernel {
     // Shared control UB offsets (for senders / stagers / coordinator)
@@ -616,9 +530,9 @@ private:
     {
         return kControlOffset + kWaveDirectCtrl + ((uint64_t(b) * kMaxWaves + w) * kRanks + sender) * kLine;
     }
-    __aicore__ static constexpr uint64_t WaveStage1Off(uint32_t b, uint32_t w)
+    __aicore__ static constexpr uint64_t WaveStage1QpOff(uint32_t b, uint32_t w, uint32_t q)
     {
-        return kControlOffset + kWaveStage1Ctrl + (uint64_t(b) * kMaxWaves + w) * kLine;
+        return kControlOffset + kWaveStage1Ctrl + ((uint64_t(b) * kMaxWaves + w) * kStage1Qps + q) * kLine;
     }
     __aicore__ static constexpr uint64_t PartialDoneOff(uint32_t b, uint32_t r, uint32_t w)
     {
@@ -708,7 +622,8 @@ private:
         const uint32_t quadPos = rank_ & 3U;
         const uint32_t otherQuadBase = quadBase ^ 4U;
         if (senderCore < 3U) return quadBase + ((quadPos + senderCore + 1U) & 3U);
-        if (senderCore < 7U) return otherQuadBase + (senderCore - 3U);
+        // Conflict-free Latin-square rotation across the 4 Clos peers eliminates 4-to-1 lockstep incast.
+        if (senderCore < 7U) return otherQuadBase + ((quadPos + (senderCore - 3U)) & 3U);
         return rank_;
     }
 
@@ -766,7 +681,7 @@ private:
                 for (uint32_t i = 0; i < chunk; ++i) {
                     const uint32_t packed = src[i];
                     scratch[n++] = packed;
-                    ++sizes[(packed >> 9U) & 7U];
+                    ++sizes[(packed >> kWaveShift) & kWaveMask];
                 }
             }
         }
@@ -780,7 +695,7 @@ private:
         }
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t packed = scratch[i];
-            out[pos[(packed >> 9U) & 7U]++] = packed;
+            out[pos[(packed >> kWaveShift) & kWaveMask]++] = packed;
         }
         return total;
     }
@@ -1211,33 +1126,61 @@ private:
     {
         const uint32_t partner = rank_ ^ 8U;
         WaitCredit(partner);
-        UrmaBatch batch;
-        constexpr uint32_t qp = 4U;
-        batch.Init(base_, rank_, core_, qp, ub_[kWqeScratchUb]);
-        ReturnWrites returns;
-        returns.Init(base_, partner, qp, ub_[kReturnWqeUb]);
+        // Stripe Stage-1 across all 4 idle Clos QPs (qp 4..7) with contiguous run coalescing.
+        UrmaBatch batches[kStage1Qps];
+        for (uint32_t q = 0U; q < kStage1Qps; ++q) {
+            batches[q].Init(base_, rank_, core_, 4U + q, ub_[kReturnWqeUb + q * kStage1QpScratchBytes]);
+        }
         GlobalTensor<int32_t> plansGm;
         plansGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planAddr));
         auto planBuf = ub_[kStage1PlanUb].ReinterpretCast<uint32_t>();
         auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        auto* planPtr = reinterpret_cast<__ubuf__ const uint32_t*>(planBuf.GetPhyAddr());
 
-        for (uint32_t w = 0; w < waves_; ++w) {
+        for (uint32_t w = 0U; w < waves_; ++w) {
             const uint32_t t0 = w * kWaveTokens;
-            const uint32_t left = peerBs_ - t0;
-            const uint32_t n = left < kWaveTokens ? left : kWaveTokens;
-            Fence<HardEvent::S_MTE2>(EVENT_ID6);
-            DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[(planPitch_ + t0) * 16U], n * 16U);
-            const uint32_t active = returns.Prepare(planBuf, n, base_ + StageOff(bank_, t0), RetOff(bank_, t0));
+            const uint32_t n = t0 < peerBs_ ? ((peerBs_ - t0) < kWaveTokens ? (peerBs_ - t0) : kWaveTokens) : 0U;
+            // Pre-extract contiguous active token runs per QP while waiting for PartialWaveReady.
+            uint16_t runBeg[kStage1Qps][kWaveTokens / kStage1Qps];
+            uint16_t runLen[kStage1Qps][kWaveTokens / kStage1Qps];
+            uint32_t runCnt[kStage1Qps]{};
+            if (n != 0U) {
+                Fence<HardEvent::S_MTE2>(EVENT_ID6);
+                DataCopy(planBuf.ReinterpretCast<int32_t>(), plansGm[(planPitch_ + t0) * 16U], n * 16U);
+                Fence<HardEvent::MTE2_S>(EVENT_ID6);
+                for (uint32_t q = 0U; q < kStage1Qps; ++q) {
+                    const uint32_t beg = (q * n) / kStage1Qps;
+                    const uint32_t end = ((q + 1U) * n) / kStage1Qps;
+                    uint32_t t = beg;
+                    while (t < end) {
+                        while (t < end && (planPtr[16U * t] >> 8U) == 0U) ++t;
+                        const uint32_t rb = t;
+                        while (t < end && (planPtr[16U * t] >> 8U) != 0U) ++t;
+                        if (t > rb) {
+                            const uint32_t r = runCnt[q]++;
+                            runBeg[q][r] = uint16_t(rb);
+                            runLen[q][r] = uint16_t(t - rb);
+                        }
+                    }
+                }
+            }
             const uint64_t readyAddr = base_ + PartialWaveReadyOff(bank_, w);
             do {
                 ReadGm(m, readyAddr, kLine, true);
             } while (m.GetValue(0U) < epoch_);
 
-            returns.Submit(active);
-            // Even an empty wave needs one strongly ordered notification.
-            batch.PublishWave(partner, WaveStage1Off(bank_, w));
+            for (uint32_t q = 0U; q < kStage1Qps; ++q) {
+                for (uint32_t r = 0U; r < runCnt[q]; ++r) {
+                    const uint32_t tok = t0 + uint32_t(runBeg[q][r]);
+                    const uint32_t bytes = uint32_t(runLen[q][r]) * kRowBytes;
+                    batches[q].EnqueuePut(partner, RetOff(bank_, tok), base_ + StageOff(bank_, tok), bytes);
+                }
+                batches[q].PublishWave(partner, WaveStage1QpOff(bank_, w, q), true);
+            }
         }
-        batch.QuietAll();
+        for (uint32_t q = 0U; q < kStage1Qps; ++q) {
+            batches[q].QuietAll();
+        }
         WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
@@ -1302,8 +1245,12 @@ private:
                 }
             }
             if (stage1W < waves_) {
-                ReadGm(st, base_ + WaveStage1Off(bank_, stage1W), kLine, true);
-                if (st.GetValue(0U) >= waveEpoch) {
+                ReadGm(st, base_ + WaveStage1QpOff(bank_, stage1W, 0U), kStage1Qps * kLine, true);
+                bool ok = true;
+                for (uint32_t q = 0U; q < kStage1Qps; ++q) {
+                    if (st.GetValue(q * (kLine / sizeof(uint64_t))) < waveEpoch) { ok = false; break; }
+                }
+                if (ok) {
                     if (stage1W < directW) PublishFinal(stage1W, directMask[stage1W]);
                     ++stage1W;
                 }
