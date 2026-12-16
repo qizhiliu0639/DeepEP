@@ -26,6 +26,13 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
             if (const char* wt = std::getenv("DEEPEP_PAIR8_WAVE_TOKENS")) {
                 if (std::string(wt) == "128") defines += "#define DEEPEP_PAIR8_WAVE_TOKENS 128U\n";
             }
+            uint32_t rdma_qps = 2U;
+            if (const char* rq = std::getenv("DEEPEP_COMBINE_RDMA_QPS")) {
+                char* end = nullptr;
+                const unsigned long parsed = std::strtoul(rq, &end, 10);
+                if (*rq && !*end && parsed <= 4UL) rdma_qps = uint32_t(parsed);
+            }
+            defines += std::format("#define DEEPEP_PAIR8_RDMA_QPS {}U\n", rdma_qps);
             if (ub_bytes >= 192U * 1024U) defines += "#define DEEPEP_PAIR8_FINAL_PAIR 1\n";
         }
         source = std::format(R"(
@@ -76,7 +83,7 @@ static void __instantiate_kernel() {{ (void)&combine_put_jit; }}
 inline void launch_combine_prescan(void* stream, uint32_t ub_bytes, int h, int e, bool bf16,
                                    void* comm, void* destination, void* counts, uint32_t rowLimit, uint32_t pitch)
 {
-    std::string defines;
+    std::string defines = "#define DEEPEP_PAIR8_RDMA_QPS 0U\n";
     if (const char* wt = std::getenv("DEEPEP_PAIR8_WAVE_TOKENS")) {
         if (std::string(wt) == "128") defines += "#define DEEPEP_PAIR8_WAVE_TOKENS 128U\n";
     }

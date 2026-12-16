@@ -15,6 +15,19 @@
 #include <c_api/reg_compute/reg_convert.h>
 #include <c_api/reg_compute/store/storealign.h>
 
+#ifndef DEEPEP_PAIR8_RDMA_QPS
+#define DEEPEP_PAIR8_RDMA_QPS 2U
+#endif
+
+#if (defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)) && defined(ACLSHMEMI_RDMA_K_BACKEND_HNS_1825) && \
+    (DEEPEP_PAIR8_RDMA_QPS > 0U)
+#define DEEPEP_PAIR8_HAS_STAGE1_RDMA 1
+#include <deep_ep/comm/rdma.hpp>
+#include <deep_ep/layout/ep/ep16_rdma_state.hpp>
+#else
+#define DEEPEP_PAIR8_HAS_STAGE1_RDMA 0
+#endif
+
 namespace UbxCombine::Pair8Urma {
 using namespace AscendC;
 
@@ -31,6 +44,8 @@ constexpr uint32_t kRanks = 16U;
 constexpr uint32_t kCores = 56U;
 constexpr uint32_t kReducers = 32U;
 constexpr uint32_t kStage1Qps = 4U;
+constexpr uint32_t kStage1RdmaQps = DEEPEP_PAIR8_RDMA_QPS;
+static_assert(kStage1RdmaQps <= kStage1Qps, "Stage-1 RDMA QPs cannot exceed kStage1Qps");
 constexpr uint32_t kReadyReplicas = 16U;
 constexpr uint32_t kLine = 32U;
 constexpr uint32_t kUrmaBatch = 32U;
@@ -359,7 +374,13 @@ class Kernel {
     static_assert(kMaxWaves <= kScanChunkRows);
     static constexpr uint32_t kStage1PlanUb = 4608U;
     static constexpr uint32_t kReturnWqeUb = kStage1PlanUb + kWaveTokens * 64U;
-    static_assert(kReturnWqeUb % 512U == 0 && kReturnWqeUb + kReturnScratchBytes <= kRouteTileUb);
+    static constexpr uint32_t kStage1RdmaWqeUb = kReturnWqeUb + kReturnScratchBytes;
+    static constexpr uint32_t kStage1RdmaWqeBytes = 2048U;  // 32 x 64B WQE BBs (>= max 16 runs + 1 marker)
+    static constexpr uint32_t kStage1RdmaCtrlUb = kStage1RdmaWqeUb + kStage1RdmaWqeBytes;
+    static constexpr uint32_t kStage1RdmaCtrlBytes = 256U;  // 64B CQE + 64B DB + 64B ControlHeader
+    static_assert(kReturnWqeUb % 512U == 0 && kStage1RdmaWqeUb % 64U == 0U && kStage1RdmaCtrlUb % 64U == 0U &&
+                  kStage1RdmaCtrlUb + kStage1RdmaCtrlBytes <= kRouteTileUb);
+    static_assert((((kWaveTokens / kStage1Qps) + 1U) / 2U + 1U) * 64U <= kStage1RdmaWqeBytes);
     static_assert(kSkewUb + kMaxTokens * kSlots * 4U <= kUbBytes);
 
     // Reducer UB offsets. Partial and final passes use the same accumulator and output.
@@ -1183,11 +1204,44 @@ private:
     {
         const uint32_t partner = rank_ ^ 8U;
         WaitCredit(partner);
-        // Stripe Stage-1 across all 4 idle Clos QPs (qp 4..7) with contiguous run coalescing.
+        // Stripe Stage-1 across 4 QPs (qp 4..7 on Clos URMA, with optional Tri-Plane RoCE RDMA offload
+        // on QPs 0..kStage1RdmaQps-1 reusing PR #126's coherent cross-zone QPs 1..4).
         UrmaBatch batches[kStage1Qps];
         for (uint32_t q = 0U; q < kStage1Qps; ++q) {
             batches[q].Init(base_, rank_, core_, 4U + q, ub_[kReturnWqeUb + q * kStage1QpScratchBytes]);
         }
+#if DEEPEP_PAIR8_HAS_STAGE1_RDMA
+        deep_ep::rdma::QueueContext rdmaCtx[kStage1RdmaQps]{};
+        auto* rdmaWqeUb = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kStage1RdmaWqeUb].GetPhyAddr());
+        auto* rdmaCtrlUb = reinterpret_cast<__ubuf__ uint8_t*>(ub_[kStage1RdmaCtrlUb].GetPhyAddr());
+        const uint64_t rdmaStage = reinterpret_cast<uint64_t>(args_->reservedAddresses[1]);
+        if (rdmaStage != 0ULL && args_->reservedConfig[1] >= deep_ep::ep16_rdma::kRoceQpsPerPeer) {
+            auto ctrlWords = ub_[kStage1RdmaCtrlUb].ReinterpretCast<uint32_t>();
+            ReadGm(ctrlWords, rdmaStage + deep_ep::ep16_rdma::kControlOffset,
+                   sizeof(deep_ep::ep16_rdma::ControlHeader), true);
+            const uint32_t gidIndex = ctrlWords.GetValue(0U);
+            const uint32_t maxSendSge = ctrlWords.GetValue(2U);
+            const uint32_t enabled = ctrlWords.GetValue(3U);
+            if (enabled != 0U && gidIndex <= 127U) {
+                const uint32_t crossLane = partner & 7U;
+                auto* localBase = reinterpret_cast<__gm__ uint8_t*>(base_);
+                const uint32_t sges =
+                    (maxSendSge >= 1U && maxSendSge <= deep_ep::rdma::kMaxSges) ? maxSendSge : 4U;
+                for (uint32_t q = 0U; q < kStage1RdmaQps; ++q) {
+                    const uint32_t qIdx = deep_ep::ep16_rdma::QueueIndex(q, crossLane);
+                    const uint32_t rdmaQp = deep_ep::ep16_rdma::RdmaQpIndex(q);
+                    const uint64_t stateAddr = rdmaStage + deep_ep::ep16_rdma::QueueStateOffset(qIdx);
+                    const uint64_t pendingAddr = rdmaStage + deep_ep::ep16_rdma::QueuePendingOffset(qIdx);
+                    (void)deep_ep::rdma::bind_queue(
+                        rdmaCtx[q], partner, rdmaQp,
+                        localBase, deep_ep::kEp16CombineUrmaBytes,
+                        localBase, deep_ep::kEp16CombineUrmaBytes,
+                        stateAddr, pendingAddr, gidIndex,
+                        deep_ep::ep16_rdma::kPendingCapacity, sges);
+                }
+            }
+        }
+#endif
         GlobalTensor<int32_t> plansGm;
         plansGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planAddr));
         auto planBuf = ub_[kStage1PlanUb].ReinterpretCast<uint32_t>();
@@ -1227,6 +1281,48 @@ private:
             } while (m.GetValue(0U) < epoch_);
 
             for (uint32_t q = 0U; q < kStage1Qps; ++q) {
+#if DEEPEP_PAIR8_HAS_STAGE1_RDMA
+                if (q < kStage1RdmaQps && rdmaCtx[q].bound) {
+                    auto& ctx = rdmaCtx[q];
+                    deep_ep::rdma::detail::RawUbIo io(rdmaWqeUb, rdmaCtrlUb);
+                    const uint32_t wrCount = runCnt[q] + 1U;
+                    // Every WR is 1 SGE -> wqe_blocks(1) == 1 BB (64 B).
+                    while (ctx.state.sq_head - ctx.state.sq_completed >= ctx.queue.sq_depth - wrCount ||
+                           ctx.state.cq_head - ctx.state.cq_completed >= ctx.queue.pending_capacity ||
+                           ctx.state.cq_head - ctx.state.cq_completed >= ctx.queue.cq_depth) {
+                        const auto poll = deep_ep::rdma::poll_completion(ctx.queue, ctx.state, io);
+                        if (poll != deep_ep::rdma::Status::success && poll != deep_ep::rdma::Status::pending) {
+                            deep_ep::rdma::detail::save_state(ctx.state_address, ctx.state);
+                            Trap();
+                            return;
+                        }
+                    }
+                    uint32_t sq = ctx.state.sq_head;
+                    uint32_t wr = ctx.state.wr_head;
+                    for (uint32_t r = 0U; r < runCnt[q]; ++r) {
+                        const uint32_t tok = t0 + uint32_t(runBeg[q][r]);
+                        const uint32_t bytes = uint32_t(runLen[q][r]) * kRowBytes;
+                        const deep_ep::rdma::Sge sge{StageOff(bank_, tok), bytes, 0U};
+                        deep_ep::rdma::encode_write(ctx.queue, io, r * deep_ep::rdma::kBlockBytes, sq, wr,
+                                                    RetOff(bank_, tok), &sge, 1U, bytes, false);
+                        ++sq;
+                        ++wr;
+                    }
+                    // RC RoCE QP FIFO ordering guarantees all RetOff payload rows land in partner HBM
+                    // before this trailing signaled marker becomes visible to partner's Coordinator.
+                    const deep_ep::rdma::Sge markerSge{EpochSrcOff(core_, true), kLine, 0U};
+                    deep_ep::rdma::encode_write(ctx.queue, io, runCnt[q] * deep_ep::rdma::kBlockBytes, sq, wr,
+                                                WaveStage1QpOff(bank_, w, q), &markerSge, 1U, kLine, true);
+                    const auto postStatus =
+                        deep_ep::rdma::post_send_batch(ctx.queue, ctx.state, io, 0U, wrCount, wrCount);
+                    if (postStatus != deep_ep::rdma::Status::success) {
+                        deep_ep::rdma::detail::save_state(ctx.state_address, ctx.state);
+                        Trap();
+                        return;
+                    }
+                    continue;
+                }
+#endif
                 for (uint32_t r = 0U; r < runCnt[q]; ++r) {
                     const uint32_t tok = t0 + uint32_t(runBeg[q][r]);
                     const uint32_t bytes = uint32_t(runLen[q][r]) * kRowBytes;
@@ -1238,6 +1334,17 @@ private:
         for (uint32_t q = 0U; q < kStage1Qps; ++q) {
             batches[q].QuietAll();
         }
+#if DEEPEP_PAIR8_HAS_STAGE1_RDMA
+        for (uint32_t q = 0U; q < kStage1RdmaQps; ++q) {
+            if (rdmaCtx[q].bound) {
+                const auto qs = deep_ep::rdma::quiet_raw(rdmaCtx[q], rdmaWqeUb, rdmaCtrlUb);
+                if (qs != deep_ep::rdma::Status::success) {
+                    Trap();
+                    return;
+                }
+            }
+        }
+#endif
         WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
     }
 
