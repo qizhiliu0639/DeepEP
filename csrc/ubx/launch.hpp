@@ -31,6 +31,9 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
                     else if (mode == "2") stage1_mem = 2U;
                 }
                 defines += std::format("#define DEEPEP_PAIR8_STAGE1_MEM {}U\n", stage1_mem);
+                if (const char* fw = std::getenv("DEEPEP_COMBINE_FORCE_WAVE")) {
+                    if (std::string(fw) == "1") defines += "#define DEEPEP_PAIR8_FORCE_WAVE 1\n";
+                }
                 if (ub_bytes >= 192U * 1024U) defines += "#define DEEPEP_PAIR8_FINAL_PAIR 1\n";
             }
         }

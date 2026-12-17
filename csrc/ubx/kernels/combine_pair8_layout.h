@@ -8,7 +8,11 @@ constexpr uint32_t udmaScratchBytes = 256U;  // Up to three 64 B WQEs in the dat
 constexpr uint64_t dafStageOffset = deep_ep::kEp16CombineUrmaBytes - (16ULL << 20U);
 constexpr uint32_t maxTile = 4096, slots = 8, contexts = 4;
 constexpr uint32_t txLanes = 4U;
+#ifdef DEEPEP_PAIR8_FORCE_WAVE
+constexpr uint32_t compactTokenLimit = 64U;
+#else
 constexpr uint32_t compactTokenLimit = 13U * 32U;
+#endif
 constexpr uint32_t waveTokens = 64U;
 
 __aicore__ inline constexpr uint32_t WaveCount(uint32_t tokens)
