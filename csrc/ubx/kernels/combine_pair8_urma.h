@@ -15,6 +15,13 @@
 #include <c_api/reg_compute/reg_convert.h>
 #include <c_api/reg_compute/store/storealign.h>
 
+#ifndef DEEPEP_PAIR8_STAGE1_MEM
+#define DEEPEP_PAIR8_STAGE1_MEM 0U
+#endif
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+#include <c_api/sync/sync.h>
+#endif
+
 namespace UbxCombine::Pair8Urma {
 using namespace AscendC;
 
@@ -28,6 +35,11 @@ constexpr uint32_t kMaxWaves = (kMaxTokens + kWaveTokens - 1U) / kWaveTokens;
 constexpr uint32_t kRanks = 16U;
 constexpr uint32_t kCores = 56U;
 constexpr uint32_t kReducers = 32U;
+// 0 = all Stage-1 waves via Core 7 URMA (original bc2e453);
+// 1 = all Stage-1 waves via Reducer UB-direct remote MTE3 MEM write to partner RetOff;
+// 2 = hybrid: waves [0..waves-2] via Core 7 URMA, final tail wave via Reducer UB-direct MEM.
+constexpr uint32_t kStage1MemMode = DEEPEP_PAIR8_STAGE1_MEM;
+static_assert(kStage1MemMode <= 2U, "DEEPEP_PAIR8_STAGE1_MEM must be 0, 1, or 2");
 constexpr uint32_t kReadyReplicas = 16U;
 constexpr uint32_t kLine = 32U;
 constexpr uint32_t kUrmaBatch = 32U;
@@ -78,6 +90,8 @@ constexpr uint64_t kWaveFinalReadyCtrl = 229376ULL;
 constexpr uint64_t kStageReadyCtrl = 294912ULL;
 constexpr uint64_t kScanMetaCtrl = 327680ULL;
 constexpr uint64_t kStageW0ProgCtrl = 339968ULL;
+constexpr uint64_t kStage1MemDoneCtrl = 360448ULL;
+static_assert(kStage1MemDoneCtrl + 2ULL * kMaxWaves * kReducers * kLine <= (2ULL << 20U));
 
 // Keep each replica's two banks and eight waves together. Concurrent
 // polls of different replicas then address different 512-byte regions.
@@ -596,6 +610,20 @@ private:
     {
         return kControlOffset + kWaveStage1Ctrl + (uint64_t(b) * kMaxWaves + w) * kLine;
     }
+    __aicore__ static constexpr uint64_t Stage1MemDoneOff(uint32_t b, uint32_t r, uint32_t w)
+    {
+        return kControlOffset + kStage1MemDoneCtrl + ((uint64_t(b) * kMaxWaves + w) * kReducers + r) * kLine;
+    }
+    __aicore__ inline uint32_t Stage1Core7Waves() const
+    {
+        if constexpr (kStage1MemMode == 1U) {
+            return 0U;
+        } else if constexpr (kStage1MemMode == 2U) {
+            return waves_ > 0U ? (waves_ - 1U) : 0U;
+        } else {
+            return waves_;
+        }
+    }
     __aicore__ static constexpr uint64_t PartialDoneOff(uint32_t b, uint32_t r, uint32_t w)
     {
         return kControlOffset + kPartialDoneCtrl + ((uint64_t(b) * kMaxWaves + w) * kReducers + r) * kLine;
@@ -635,15 +663,20 @@ private:
                (uint64_t(owner) * kReducers + r) * kScanCompactStride * sizeof(uint32_t);
     }
 
-    __aicore__ inline void WaitCredit(uint32_t peer)
+    __aicore__ inline void WaitCreditAt(uint32_t peer, uint32_t markerUb)
     {
         if (epoch_ <= 2ULL) return;
         const uint64_t need = epoch_ - 2ULL;
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        auto m = ub_[markerUb].ReinterpretCast<uint64_t>();
         const uint64_t addr = base_ + CreditOff(peer, bank_);
         do {
             ReadGm(m, addr, kLine, true);
         } while (m.GetValue(0U) < need);
+    }
+
+    __aicore__ inline void WaitCredit(uint32_t peer)
+    {
+        WaitCreditAt(peer, kMarkerUb);
     }
 
     __aicore__ inline void WaitAllConsumerDone()
@@ -1202,6 +1235,12 @@ private:
 
     __aicore__ inline void RunStage1Sender(GM_ADDR planAddr)
     {
+        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
+        const uint32_t core7Waves = Stage1Core7Waves();
+        if (core7Waves == 0U) {
+            WriteMarker(m, base_ + ConsumerDoneOff(bank_, core_), epoch_);
+            return;
+        }
         const uint32_t partner = rank_ ^ 8U;
         WaitCredit(partner);
         UrmaBatch batch;
@@ -1212,9 +1251,8 @@ private:
         GlobalTensor<int32_t> plansGm;
         plansGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(planAddr));
         auto planBuf = ub_[kStage1PlanUb].ReinterpretCast<uint32_t>();
-        auto m = ub_[kMarkerUb].ReinterpretCast<uint64_t>();
 
-        for (uint32_t w = 0; w < waves_; ++w) {
+        for (uint32_t w = 0; w < core7Waves; ++w) {
             const uint32_t t0 = w * kWaveTokens;
             const uint32_t left = peerBs_ - t0;
             const uint32_t n = left < kWaveTokens ? left : kWaveTokens;
@@ -1256,9 +1294,10 @@ private:
 
         auto st = ub_[kStatusUb].ReinterpretCast<uint64_t>();
         const uint32_t halfBase = rank_ & ~7U;
+        const uint32_t core7Waves = Stage1Core7Waves();
         uint32_t relayW = 0U, directW = 0U, stage1W = 0U, partialW = 0U;
 
-        while (relayW < waves_ || directW < waves_ || stage1W < waves_ || partialW < waves_) {
+        while (relayW < waves_ || directW < waves_ || stage1W < waves_ || partialW < core7Waves) {
             if (relayW < waves_) {
                 ReadGm(st, base_ + WaveRelayOff(bank_, halfBase, relayW), 8U * kLine, true);
                 bool ok = true;
@@ -1282,13 +1321,23 @@ private:
                 }
             }
             if (stage1W < waves_) {
-                ReadGm(st, base_ + WaveStage1Off(bank_, stage1W), kLine, true);
-                if (st.GetValue(0U) >= epoch_) {
+                bool ok = false;
+                if (stage1W < core7Waves) {
+                    ReadGm(st, base_ + WaveStage1Off(bank_, stage1W), kLine, true);
+                    ok = st.GetValue(0U) >= epoch_;
+                } else {
+                    ReadGm(st, base_ + Stage1MemDoneOff(bank_, 0U, stage1W), kReducers * kLine, true);
+                    ok = true;
+                    for (uint32_t r = 0; r < kReducers; ++r) {
+                        if (st.GetValue(r * (kLine / sizeof(uint64_t))) < epoch_) { ok = false; break; }
+                    }
+                }
+                if (ok) {
                     if (stage1W < directW) PublishFinal(stage1W, epMark);
                     ++stage1W;
                 }
             }
-            if (partialW < waves_) {
+            if (partialW < core7Waves) {
                 ReadGm(st, base_ + PartialDoneOff(bank_, 0U, partialW), kReducers * kLine, true);
                 bool ok = true;
                 for (uint32_t r = 0; r < kReducers; ++r) {
@@ -1508,11 +1557,20 @@ private:
         DataCopy(peerPlans, plansGm[(planPitch_ + r) * kPlanWords], DataCopyParams{peerCount, blocks, gap, 0U});
         Fence<HardEvent::MTE2_S>(EVENT_ID6);
         uint32_t partialW = 0U, finalW = 0U;
+        const uint32_t partner = rank_ ^ 8U;
+        const uint64_t partnerBase = PeerUrmaBase(partner);
+        const uint32_t core7Waves = Stage1Core7Waves();
+        bool partnerCreditReady = false;
 
         while (partialW < waves_ || finalW < waves_) {
             if (partialW < waves_) {
                 ReadGm(m, base_ + WaveRelayReadyOff(bank_, partialW, rep), kLine, true);
                 if (m.GetValue(0U) >= epoch_) {
+                    const bool directMem = partialW >= core7Waves;
+                    if (directMem && !partnerCreditReady) {
+                        WaitCreditAt(partner, kRedMarkerUb);
+                        partnerCreditReady = true;
+                    }
                     for (uint32_t sub = 0; sub < (kWaveTokens / kReducers); ++sub) {
                         const uint32_t tok = partialW * kWaveTokens + sub * kReducers + r;
                         if (tok < peerBs_) {
@@ -1525,12 +1583,21 @@ private:
                                 ReduceMask(relayMask, base_ + RelayOff(bank_, tok, 0U), weights);
                                 Cast(outEl, accum, RoundMode::CAST_RINT, kHidden);
                                 Fence<HardEvent::V_MTE3>(EVENT_ID6);
-                                DataCopy(Gm<uint16_t>(base_ + StageOff(bank_, tok), true), outEl.ReinterpretCast<uint16_t>(), kHidden);
+                                const uint64_t dstAddr =
+                                    directMem ? (partnerBase + RetOff(bank_, tok)) : (base_ + StageOff(bank_, tok));
+                                DataCopy(Gm<uint16_t>(dstAddr, true), outEl.ReinterpretCast<uint16_t>(), kHidden);
                                 Fence<HardEvent::MTE3_S>(EVENT_ID6);
                             }
                         }
                     }
-                    WriteMarker(m, base_ + PartialDoneOff(bank_, r, partialW), epoch_);
+                    if (directMem) {
+#if defined(__CCE_AICORE__) || defined(__CCE_KT_TEST__)
+                        asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
+#endif
+                        WriteMarker(m, partnerBase + Stage1MemDoneOff(bank_, r, partialW), epoch_);
+                    } else {
+                        WriteMarker(m, base_ + PartialDoneOff(bank_, r, partialW), epoch_);
+                    }
                     ++partialW;
                     // Unblock the peer's return first. A miss on the next
                     // ordered wave falls through to local final reduction.
