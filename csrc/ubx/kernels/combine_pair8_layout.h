@@ -25,6 +25,13 @@ struct Schedule {
     bool waveMailbox, prefetch, stripe;
 };
 
+#ifndef DEEPEP_PAIR8_COMPACT_S1_URMA
+#define DEEPEP_PAIR8_COMPACT_S1_URMA 0U
+#endif
+constexpr uint32_t compactS1UrmaMode = DEEPEP_PAIR8_COMPACT_S1_URMA;
+static_assert(compactS1UrmaMode <= 4U, "DEEPEP_PAIR8_COMPACT_S1_URMA must be 0..4");
+constexpr uint32_t compactQpStride = (compactS1UrmaMode == 2U) ? 2U : (compactS1UrmaMode == 3U ? 1U : 4U);
+
 // Only group-wide inputs may select the mailbox. Each rank may tune the
 // division of its 32 receive workers independently within the compact layout.
 __aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, uint32_t low, uint32_t high,
@@ -32,7 +39,11 @@ __aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, ui
 {
     // Every source has the same number of nonempty 64-token ranges.
     // Only the number of valid records in the final range can differ.
+#ifdef DEEPEP_PAIR8_FORCE_COMPACT
+    const bool wave = false;
+#else
     const bool wave = fullArena && low > compactTokenLimit && WaveCount(low) == WaveCount(high);
+#endif
     const bool prefetch = !wave && low != high && high > 256U;
     const bool skew = prefetch && low * 2U <= high;
     uint32_t relays = 16U;
@@ -43,7 +54,17 @@ __aicore__ inline constexpr Schedule MakeSchedule(uint32_t bs, uint32_t peer, ui
         // keep the even split rather than fetching records on every retry.
         else if (bs >= 256U && bs <= 12U * 32U && peer >= 256U) relays = 20U;
     }
-    return {high <= 1U ? 0U : (high + 31U) / 32U, relays, wave, prefetch, skew && bs > 256U && fullArena};
+    bool stripe = skew && bs > 256U && fullArena;
+    if constexpr (compactS1UrmaMode == 1U || compactS1UrmaMode == 2U) {
+        stripe = fullArena;
+    } else if constexpr (compactS1UrmaMode == 3U) {
+        if (peer <= 256U && bs <= 24U * 32U) relays = 8U;
+        stripe = fullArena;
+    } else if constexpr (compactS1UrmaMode == 4U) {
+        if (peer <= 256U && bs <= 24U * 32U) relays = 8U;
+        stripe = false;
+    }
+    return {high <= 1U ? 0U : (high + 31U) / 32U, relays, wave, prefetch, stripe};
 }
 
 constexpr uint32_t blockBytes = 512, markerBytes = 32, tileRows = 128;

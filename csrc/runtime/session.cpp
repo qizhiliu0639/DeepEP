@@ -224,11 +224,19 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         if (ep16_pair8_urma) {
             // Compact11 sparse UDMA QPs (11 allocated / 8 active Jettys < 32/UDIE)
             // coexist with MTE peerMems for EP16 BS<=256 MEM + BS>256 Pure-URMA Combine.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 8U), "aclshmemx_set_qp_num(EP16 Pair8 URMA)");
+            uint32_t ep16_udma_qps = 8U;
+            if (const char* q = std::getenv("DEEPEP_EP16_UDMA_QPS")) {
+                if (std::string(q) == "16") ep16_udma_qps = 16U;
+            }
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, ep16_udma_qps), "aclshmemx_set_qp_num(EP16 Pair8 URMA)");
             if (set_masks) {
                 std::vector<uint64_t> masks(size, 0ULL);
+                const uint64_t partner_mask = (ep16_udma_qps == 16U) ? 0xffffULL : 0xffULL;
                 for (int peer = 0; peer < size; ++peer) {
-                    masks[peer] = (peer == rank) ? 0ULL : (((rank >> 2) == (peer >> 2)) ? 1ULL : 0xffULL);
+                    if (peer == rank) masks[peer] = 0ULL;
+                    else if ((rank >> 2) == (peer >> 2)) masks[peer] = 1ULL;
+                    else if (peer == (rank ^ 8)) masks[peer] = partner_mask;
+                    else masks[peer] = 0xffULL;
                 }
                 check(set_masks(masks.data(), masks.size()), "aclshmemx_set_udma_peer_qp_masks(EP16 Pair8 URMA)");
                 sparse_qp_enabled_ = true;

@@ -161,8 +161,7 @@ public:
         args_ = args;
 #ifdef DEEPEP_PAIR8_URMA_STRIPE
         const uint32_t relayWorker = core - senders;
-        constexpr uint32_t qpStride = 4U;
-        static_assert(24U / qpStride <= 8U);
+        constexpr uint32_t qpStride = Pair8Layout::compactQpStride;
         if (schedule_.stripe && relayWorker < schedule_.relays && relayWorker % qpStride == 0U) {
             const uint64_t symmetric = reinterpret_cast<uint64_t>(args->peerMems[rank_]) - uint64_t(rank_) * 1024U;
             writer_.Init(symmetric, core, rank_ ^ 8U, relayWorker / qpStride, ub_[bytes]);
@@ -328,7 +327,8 @@ private:
         UbxTransport::Sync<HardEvent::V_MTE3>(7);
         UbxTransport::Sync<HardEvent::V_MTE2>(7);
 #ifdef DEEPEP_PAIR8_URMA_STRIPE
-        if (schedule_.stripe && relayOnly && worker % 4U == 0U) ReceiveIndependent<true, true>(worker, bs, planPitch);
+        if (schedule_.stripe && relayOnly && worker % Pair8Layout::compactQpStride == 0U)
+            ReceiveIndependent<true, true>(worker, bs, planPitch);
         else
 #endif
         if (relayOnly) ReceiveIndependent<true>(worker, bs, planPitch);

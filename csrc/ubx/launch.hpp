@@ -20,7 +20,19 @@ inline void launch_combine_put(void* stream, uint32_t cores, uint32_t world, uin
         // Capacity bounds the compiled variants. The device chooses the
         // active schedule from the current Dispatch counts on each replay.
         std::string defines;
-        if (ub_bytes >= 128U * 1024U && pitch > 256U) {
+        uint32_t compact_s1_urma = 0U;
+        if (const char* s1u = std::getenv("DEEPEP_COMBINE_COMPACT_S1_URMA")) {
+            const std::string mode(s1u);
+            if (mode == "1") compact_s1_urma = 1U;
+            else if (mode == "2") compact_s1_urma = 2U;
+            else if (mode == "3") compact_s1_urma = 3U;
+            else if (mode == "4") compact_s1_urma = 4U;
+        }
+        defines += std::format("#define DEEPEP_PAIR8_COMPACT_S1_URMA {}U\n", compact_s1_urma);
+        if (const char* fc = std::getenv("DEEPEP_COMBINE_FORCE_COMPACT")) {
+            if (std::string(fc) == "1") defines += "#define DEEPEP_PAIR8_FORCE_COMPACT 1\n";
+        }
+        if (ub_bytes >= 128U * 1024U && (pitch > 256U || compact_s1_urma != 0U)) {
             defines += "#define DEEPEP_PAIR8_URMA_STRIPE 1\n";
             if (pitch > UbxCombine::Pair8Layout::compactTokenLimit) {
                 defines += "#define DEEPEP_PAIR8_WAVE_MAILBOX 1\n";
